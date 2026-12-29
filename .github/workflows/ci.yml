@@ -1,0 +1,33 @@
+name: Build and verify
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  server:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    env:
+      RUSTUP_TOOLCHAIN: "1.90.0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Install Rust
+        run: rustup toolchain install 1.90.0 --profile minimal
+      - name: Test workspace
+        run: cargo test --locked --workspace --no-fail-fast
+      - name: Build server
+        run: cargo build --locked --release -p nec-server
+      - name: Load a world and verify a saved account after restart
+        run: python ci/smoke.py target/release assets

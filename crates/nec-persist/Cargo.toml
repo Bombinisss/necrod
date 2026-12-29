@@ -1,0 +1,13 @@
+[package]
+name = "nec-persist"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+nec-world = { path = "../nec-world" }
+rusqlite = { version = "0.43.0", features = ["bundled"] }
+
+[features]
+writer-fixtures = []

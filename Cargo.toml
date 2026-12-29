@@ -1,0 +1,23 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/nec-wire",
+    "crates/nec-raknet",
+    "crates/nec-proto",
+    "crates/nec-world",
+    "crates/nec-sim",
+    "crates/nec-persist",
+    "crates/nec-game",
+    "crates/nec-lua",
+    "crates/nec-server",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license-file = "LICENSE.md"
+rust-version = "1.90"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

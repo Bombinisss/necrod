@@ -1,0 +1,9 @@
+[package]
+name = "nec-lua"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+nec-world = { path = "../nec-world" }

@@ -1,0 +1,9 @@
+/target/
+/necrod-save/
+**/*.rs.bk
+*.pcap
+*.pcapng
+*.db
+*.db-wal
+*.db-shm
+.env

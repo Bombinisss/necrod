@@ -1,0 +1,40 @@
+[package]
+name = "nec-server"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "necrod"
+path = "src/main.rs"
+
+[dependencies]
+socket2 = "0.6"
+flate2 = "1.1.11"
+rusqlite = { version = "0.43.0", features = ["bundled"] }
+nec-game = { path = "../nec-game" }
+nec-world = { path = "../nec-world" }
+nec-proto = { path = "../nec-proto" }
+nec-raknet = { path = "../nec-raknet" }
+nec-wire = { path = "../nec-wire" }
+nec-persist = { path = "../nec-persist" }
+nec-sim = { path = "../nec-sim" }
+nec-lua = { path = "../nec-lua" }
+serde = { version = "1.0.229", features = ["derive"] }
+# Restore fractional world hours and survivor timestamps exactly from saves.
+serde_json = { version = "1.0.154", features = ["float_roundtrip"] }
+bcrypt = "0.17"
+argon2 = "0.5"
+md-5 = "0.10"
+rand_core = { version = "0.6", features = ["getrandom"] }
+chrono = { version = "0.4", default-features = false, features = ["std", "clock"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Networking_WinSock"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+nec-persist = { path = "../nec-persist", features = ["writer-fixtures"] }
