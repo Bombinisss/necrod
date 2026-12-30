@@ -167,7 +167,7 @@ pub fn set_door_status(
     health: Option<i32>,
 ) -> io::Result<()> {
     let health = health.or_else(|| door_health_of(store, at, index));
-    let sheet = door_sheet(store, at, index);
+    let sheet = door_flags(store, at, index);
     store.commit(&[door_with_sheet(at, index, (open, locked, by_key, key), health, sheet)])
 }
 
@@ -181,11 +181,24 @@ pub fn door_status_write(
 }
 
 /// The curtain flags are part of IsoDoor.save, never IsoDoor.saveState.
-pub fn door_sheet(store: &dyn Store, (x, y, z): (i32, i32, i32), index: i16) -> u8 {
+pub fn door_sheet(store: &dyn Store, at: (i32, i32, i32), index: i16) -> u8 {
+    door_flags(store, at, index) & 7
+}
+
+// Keep CustomLock in the same versioned object record as the lock and sheet.
+// The upper bits never go into the native curtain byte or saveState payload.
+pub const CUSTOM_PRESENT: u8 = 8;
+pub const CUSTOM_LOCK: u8 = 16;
+
+pub fn door_flags(store: &dyn Store, (x, y, z): (i32, i32, i32), index: i16) -> u8 {
     store
         .get(&key_for(x, y, z, index))
         .filter(|v| v.len() == 16 && v[..4] == java_string_hash(DOOR).to_be_bytes())
-        .map_or(0, |v| v[15] & 7)
+        .map_or(0, |v| v[15] & (7 | CUSTOM_PRESENT | CUSTOM_LOCK))
+}
+
+pub fn custom_locked(store: &dyn Store, at: (i32, i32, i32), index: i16) -> bool {
+    door_flags(store, at, index) & CUSTOM_LOCK != 0
 }
 
 pub fn door_with_sheet(
@@ -198,8 +211,8 @@ pub fn door_with_sheet(
     let mut state = door_state(open, locked, by_key, key);
     if let Some(health) = health {
         state.extend(health.to_be_bytes());
-        if sheet & 1 != 0 {
-            state.push(sheet & 7);
+        if sheet & (1 | CUSTOM_PRESENT) != 0 {
+            state.push(sheet & (7 | CUSTOM_PRESENT | CUSTOM_LOCK));
         }
     }
     state_write(at, index, DOOR, &state)

@@ -168,6 +168,56 @@ mod tests {
     }
 
     #[test]
+    fn mechanics_requires_current_power_for_no_tool_service_and_rechecks_at_commit() {
+        let mut game = super::super::tests::stock_vehicle_game();
+        game.setup_m7_options("", None, None).unwrap();
+        game.load_services().unwrap();
+        game.login_account(1, std::net::Ipv4Addr::LOCALHOST.into(), &nec_proto::Login {
+            username: "driver".into(),
+            password: crate::game::services::FIXTURE_VERIFIER.into(),
+            client_version: "42.23.0".into(),
+            auth_type: 1,
+        }).unwrap();
+        game.mark_services_joined(1);
+        let mut arguments = vec![0, 0, 0, 3];
+        arguments.extend(b"\x01\0\x09character\x08\0\x01\0");
+        arguments.extend(b"\x01\0\x04part\x0b\0\x01\0\x07Battery");
+        arguments.extend(b"\x01\0\x08workTime\x02");
+        arguments.extend(100f64.to_be_bytes());
+        let request = TimedRequest {
+            kind: "ISUninstallVehiclePart".into(),
+            name: String::new(),
+            object: None, equip: None, wear_item: None, lock: None, health: None,
+            arguments,
+        };
+        let mut powers = nec_proto::join::PlayerCheats::default();
+        powers.0[10] = true;
+        game.restore_self_cheats(1, powers.clone());
+        assert!(!game.player_mechanics_cheat(1));
+        assert!(game.prepare_vehicle_action(1, &request).is_err());
+        game.console_command("setrole driver admin");
+        game.restore_self_cheats(1, Default::default());
+        assert!(game.has_capability(1, "UseMechanicsCheat"));
+        assert!(game.prepare_vehicle_action(1, &request).is_err());
+        game.restore_self_cheats(1, powers.clone());
+        let action = game.prepare_vehicle_action(1, &request).unwrap();
+        assert_eq!(action.duration, 20);
+        let battery = installed_item(&game.vehicles.live[&1].saved.parts["Battery"]).unwrap().id();
+        game.restore_self_cheats(1, Default::default());
+        assert!(game.commit_vehicle_action(1, &action, 1.).is_err());
+        game.restore_self_cheats(1, powers.clone());
+        game.console_command("setrole driver user");
+        assert!(game.commit_vehicle_action(1, &action, 1.).is_err());
+        assert_eq!(installed_item(&game.vehicles.live[&1].saved.parts["Battery"]).unwrap().id(), battery);
+        game.console_command("setrole driver admin");
+        game.restore_self_cheats(1, powers);
+        game.commit_vehicle_action(1, &action, 1.).unwrap();
+        assert!(game.commit_vehicle_action(1, &action, 1.).is_err());
+        let bag = ContainerId::PlayerInventory { player: 1 };
+        assert!(game.own_inventory_item(1, &bag, battery).is_some());
+    }
+
+    #[test]
     fn service_transfers_same_item_and_limits_repeat_xp_per_direction() {
         let mut game = super::super::tests::stock_vehicle_game();
         let index = game.vehicles.content.scripts["Base.CarNormal"]

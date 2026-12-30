@@ -64,9 +64,27 @@ impl Endpoint {
 #[derive(Clone, Debug, PartialEq)]
 pub(in crate::game) struct Job {
     device: Endpoint,
-    headphones: bool,
+    slot: Slot,
     insert: Option<(ContainerId, i32)>,
     previous: i32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Slot {
+    Recording,
+    Headphones,
+    Battery,
+}
+
+impl Slot {
+    fn state(self, d: &DeviceData) -> Option<i32> {
+        match self {
+            Self::Recording => Some(i32::from(d.media_index)),
+            Self::Headphones => Some(d.headphone_type),
+            Self::Battery if d.is_battery_powered => Some(if d.has_battery { 0 } else { -1 }),
+            Self::Battery => None,
+        }
+    }
 }
 
 pub(super) struct Playback {
@@ -138,12 +156,14 @@ impl Game {
     }
 
     pub(in crate::game) fn is_slot_action(request: &TimedRequest) -> bool {
-        request.kind == "ISDeviceMediaAction"
-            || (request.kind == "ISRadioAction"
-                && timed_action::arguments(&request.arguments).is_ok_and(|args| {
-                    matches!(Argument::named(&args, "mode"),Some(Argument::Text(mode))
+        matches!(
+            request.kind.as_str(),
+            "ISDeviceMediaAction" | "ISDeviceBatteryAction"
+        ) || (request.kind == "ISRadioAction"
+            && timed_action::arguments(&request.arguments).is_ok_and(|args| {
+                matches!(Argument::named(&args, "mode"),Some(Argument::Text(mode))
                     if matches!(mode.as_str(),"AddHeadphones"|"RemoveHeadphones"))
-                }))
+            }))
     }
 
     pub(in crate::game) fn prepare_device_action(
@@ -154,7 +174,19 @@ impl Game {
         let args =
             timed_action::arguments(&req.arguments).map_err(|_| "invalid device arguments")?;
         let named = |key| Argument::named(&args, key);
-        let headphones = req.kind == "ISRadioAction";
+        let slot = match req.kind.as_str() {
+            "ISRadioAction" => Slot::Headphones,
+            "ISDeviceMediaAction" => Slot::Recording,
+            "ISDeviceBatteryAction" => {
+                if !matches!(named("character"), Some(Argument::Player(id, 0)) if self.wire_player_is(actor, *id))
+                {
+                    return Err("wrong battery actor");
+                }
+                Slot::Battery
+            }
+            _ => return Err("unknown device operation"),
+        };
+        let headphones = slot == Slot::Headphones;
         let remove = if headphones {
             match named("mode") {
                 Some(Argument::Text(mode)) if mode == "AddHeadphones" => false,
@@ -178,9 +210,11 @@ impl Game {
                     .enumerate()
                     .find_map(|(i, &sprite)| {
                         let d = self.placed_device(at, i, sprite)?;
-                        (d.media_type == 1).then_some(Endpoint::Placed(at, i, sprite))
+                        // IsoGridSquare.getDeviceData resolves the first wave signal.
+                        (slot == Slot::Battery || d.media_type == 1)
+                            .then_some(Endpoint::Placed(at, i, sprite))
                     })
-                    .ok_or("no tape player")?
+                    .ok_or("no matching radio or television")?
             }
             Some(Argument::Number(n)) if !headphones && *n == (*n as i32) as f64 => {
                 Endpoint::Held(actor, *n as i32)
@@ -189,11 +223,7 @@ impl Game {
             _ => return Err("invalid device"),
         };
         let d = self.read_device(device).ok_or("missing device")?;
-        let previous = if headphones {
-            d.headphone_type
-        } else {
-            d.media_index as i32
-        };
+        let previous = slot.state(&d).ok_or("device lacks this slot")?;
         if (previous >= 0) != remove {
             return Err("device slot changed");
         }
@@ -207,12 +237,16 @@ impl Game {
             self.resolve_container_player(actor, &mut container);
             Some((container, *id))
         };
-        Ok(Job {
+        let job = Job {
             device,
-            headphones,
+            slot,
             insert,
             previous,
-        })
+        };
+        if slot == Slot::Battery {
+            self.check_radio_battery(actor, &job)?;
+        }
+        Ok(job)
     }
 
     pub(in crate::game) fn finish_device_action(
@@ -228,14 +262,11 @@ impl Game {
             return Err(bad);
         }
         let mut d = self.read_device(endpoint).ok_or(Reject::NotInSource)?;
-        if job.previous
-            != if job.headphones {
-                d.headphone_type
-            } else {
-                d.media_index as i32
-            }
-        {
+        if job.slot.state(&d) != Some(job.previous) {
             return Err(bad);
+        }
+        if job.slot == Slot::Battery {
+            return self.change_radio_battery(actor, job, d);
         }
         let mut edits = vec![];
         if let Some((container, id)) = job.insert {
@@ -248,7 +279,7 @@ impl Game {
                 .info(item.registry_id())
                 .ok_or(Reject::NotInSource)?
                 .full_type;
-            if job.headphones {
+            if job.slot == Slot::Headphones {
                 d.headphone_type = match name.as_str() {
                     "Base.Headphones" => 0,
                     "Base.Earbuds" => 1,
@@ -272,7 +303,7 @@ impl Game {
                 insert: None,
             });
         } else {
-            let name = if job.headphones {
+            let name = if job.slot == Slot::Headphones {
                 if d.headphone_type == 0 {
                     "Base.Headphones"
                 } else {
@@ -294,7 +325,7 @@ impl Game {
                 .inventory
                 .build_item(registry, id)
                 .ok_or(Reject::NotInSource)?;
-            if job.headphones {
+            if job.slot == Slot::Headphones {
                 d.headphone_type = -1
             } else {
                 item.set_recorded_media(d.media_index)
@@ -325,7 +356,7 @@ impl Game {
         let hands = self.hands_after_edits(actor, &edits);
         self.publish_item_edits(actor, edits);
         self.publish_edited_hands(actor, hands);
-        if job.headphones {
+        if job.slot == Slot::Headphones {
             endpoint.send(self, 6, &d.headphone_type.to_be_bytes(), true)
         } else {
             if d.media_index < 0 {
@@ -333,6 +364,137 @@ impl Game {
             }
             endpoint.send(self, 7, &slot_data(&d), true);
         }
+        Ok(())
+    }
+
+    // RWMPower uses a separate 30-unit action. It is not the crafting recipe.
+    fn check_radio_battery(&mut self, actor: i16, job: &Job) -> Result<Option<f32>, &'static str> {
+        if self.dead.contains(&actor) || self.pending_player_deaths.contains_key(&actor) {
+            return Err("unavailable operator");
+        }
+        match job.device {
+            Endpoint::Held(owner, id) => {
+                let item = self
+                    .own_inventory_item(actor, &carried(actor), id)
+                    .ok_or("missing radio")?;
+                if actor != owner
+                    || !self
+                        .inventory
+                        .catalog()
+                        .info(item.registry_id())
+                        .is_some_and(|i| i.script.kind == "radio")
+                {
+                    return Err("invalid inventory radio");
+                }
+            }
+            Endpoint::Placed((x, y, z), ..) => {
+                let site = ContainerId::Floor {
+                    x,
+                    y,
+                    z: z as i8,
+                    squares: vec![],
+                };
+                if !self.near_site(actor, (x, y, z), 4.)
+                    || !self.services.house_container_allowed(actor, &site)
+                {
+                    return Err("inaccessible radio");
+                }
+            }
+        }
+        let Some((container, id)) = &job.insert else {
+            return Ok(None);
+        };
+        let cell = self
+            .own_inventory_item(actor, container, *id)
+            .ok_or("missing radio battery")?;
+        let info = self
+            .inventory
+            .catalog()
+            .info(cell.registry_id())
+            .ok_or("unknown battery")?;
+        let uses = cell
+            .base_fields()
+            .ok_or("invalid battery")?
+            .uses
+            .unwrap_or(1);
+        let delta = info.script.use_delta.ok_or("invalid battery type")?;
+        if info.full_type != "Base.Battery"
+            || !(1..=nec_game::item_build::full_uses(Some(delta))).contains(&uses)
+        {
+            return Err("invalid radio battery");
+        }
+        Ok(Some((uses as f32 * delta).min(1.0)))
+    }
+
+    fn change_radio_battery(
+        &mut self,
+        actor: i16,
+        job: Job,
+        mut d: DeviceData,
+    ) -> Result<(), Reject> {
+        let power = self
+            .check_radio_battery(actor, &job)
+            .map_err(Reject::Unsupported)?;
+        let was_on = d.is_turned_on;
+        let edit = if let Some((container, id)) = job.insert {
+            ItemEdit {
+                container,
+                remove: Some(id),
+                insert: None,
+            }
+        } else {
+            let catalog = self.inventory.catalog();
+            let reg = catalog.lookup("Base.Battery").ok_or(Reject::NotInSource)?;
+            let script = &catalog.info(reg).ok_or(Reject::NotInSource)?.script;
+            // DeviceData.getBattery truncates maxUses * power, not power / useDelta.
+            let uses = (nec_game::item_build::full_uses(script.use_delta) as f32
+                * d.power_delta.clamp(0., 1.)) as i32;
+            let id = self.inventory.allocate_container_id();
+            let battery = self
+                .inventory
+                .build_item(reg, id)
+                .ok_or(Reject::NotInSource)?;
+            let cell = self
+                .inventory
+                .catalog()
+                .with_item_uses(&battery, uses)
+                .ok_or(Reject::NotInSource)?;
+            ItemEdit {
+                container: carried(actor),
+                remove: None,
+                insert: Some(cell),
+            }
+        };
+        d.has_battery = power.is_some();
+        d.power_delta = power.unwrap_or(0.);
+        d.is_turned_on &= d.has_battery;
+        let mut edits = vec![edit];
+        let mut writes = vec![];
+        match job.device {
+            Endpoint::Held(_, id) => edits.push(
+                self.portable_update(actor, id, d.clone())
+                    .ok_or(Reject::NotInSource)?,
+            ),
+            Endpoint::Placed(at, index, sprite) => {
+                writes.push(self.device_write(at, index, sprite, &d))
+            }
+        }
+        self.inventory.apply_item_edits(&edits, writes)?;
+        edits.truncate(1);
+        let hands = self.hands_after_edits(actor, &edits);
+        self.publish_item_edits(actor, edits);
+        self.publish_edited_hands(actor, hands);
+        if let Endpoint::Placed(at, index, sprite) = job.device {
+            self.track_radio(at, index, sprite, &d);
+        }
+        let mut data = vec![u8::from(d.has_battery)];
+        data.extend(d.power_delta.to_be_bytes());
+        job.device.send(self, 2, &data, true);
+        if was_on && !d.is_turned_on {
+            self.stop_playback(job.device);
+            job.device.send(self, 0, &[0], true);
+        }
+        self.sync_carry_change(actor);
         Ok(())
     }
 
@@ -545,7 +707,7 @@ mod tests {
         game.inventory.insert_item(&carried(0), item).unwrap();
         let insert = Job {
             device,
-            headphones: false,
+            slot: Slot::Recording,
             insert: Some((carried(0), 55)),
             previous: -1,
         };
@@ -577,7 +739,7 @@ mod tests {
         );
         let eject = Job {
             device,
-            headphones: false,
+            slot: Slot::Recording,
             insert: None,
             previous: 3,
         };
@@ -594,5 +756,146 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    #[test]
+    fn power_panel_preserves_charge_and_commits_the_battery_with_the_radio() {
+        let assets = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets");
+        let data = nec_game::GameData::load_default(&assets, "Muldraugh, KY").unwrap();
+        let (store, fail) = nec_game::fixtures::store_with_failure_injection(Box::new(
+            nec_persist::MemoryStore::new(),
+        ));
+        let mut game = Game::new(data.inventory(store, 42));
+        game.set_world(data.world.clone());
+        game.prepare_character(0, "radio", 0, &[], &[], &[])
+            .unwrap();
+        game.slots.insert(0, 0);
+        let pos = (10639.5, 10271.5, 0.);
+        assert!(game.player_ready(0, pos));
+        let reg = game
+            .inventory
+            .catalog()
+            .lookup("Base.WalkieTalkie1")
+            .unwrap();
+        let radio = game.inventory.build_item(reg, 298047465).unwrap();
+        game.inventory.insert_item(&carried(0), radio).unwrap();
+        let held = Endpoint::Held(0, 298047465);
+        let decode = |hex: &str| {
+            let frame: Vec<_> = (0..hex.len())
+                .step_by(2)
+                .map(|p| u8::from_str_radix(&hex[p..p + 2], 16).unwrap())
+                .collect();
+            timed_action::NetTimedAction::decode(&frame)
+                .unwrap()
+                .request
+                .unwrap()
+        };
+        // stock44 radioTakeNow/radioInsert, RWMPower on a carried, unheld radio.
+        let take = decode(concat!(
+            "080100000015495344657669636542617474657279416374696f6e000000000004010009636861",
+            "72616374657208000000010008697352656d6f7665050101000d7365636f6e646172794974656d",
+            "1b010009706172616d657465720241b1c3d7e9000000",
+        ));
+        let mut put = decode(concat!(
+            "090100000015495344657669636542617474657279416374696f6e000000000004010009636861",
+            "72616374657208000000010008697352656d6f7665050001000d7365636f6e646172794974656d",
+            "06070000190f7763010009706172616d657465720241b1c3d7e9000000",
+        ));
+        assert!(Game::is_slot_action(&take));
+        assert!(game.prepare_device_action(1, &take).is_err());
+        assert!(game.prepare_device_action(0, &put).is_err());
+        let job = game.prepare_device_action(0, &take).unwrap();
+        let baseline = game.inventory.items_in(&carried(0)).unwrap();
+        game.outbox.clear();
+        fail();
+        assert!(game.finish_device_action(0, job.clone()).is_err());
+        assert_eq!(baseline, game.inventory.items_in(&carried(0)).unwrap());
+        assert!(game.outbox.is_empty());
+        game.finish_device_action(0, job.clone()).unwrap();
+        assert!(game.finish_device_action(0, job).is_err());
+        assert!(!game.read_device(held).unwrap().has_battery);
+        let battery = game.inventory.catalog().lookup("Base.Battery").unwrap();
+        let cell = game
+            .inventory
+            .items_in(&carried(0))
+            .unwrap()
+            .into_iter()
+            .find(|it| it.registry_id() == battery)
+            .unwrap();
+        assert_eq!(cell.base_fields().unwrap().uses, Some(142));
+        let at = put
+            .arguments
+            .windows(4)
+            .position(|w| w == 420444003_i32.to_be_bytes())
+            .unwrap();
+        put.arguments[at..at + 4].copy_from_slice(&cell.id().to_be_bytes());
+        let insert = game.prepare_device_action(0, &put).unwrap();
+        let mut wrong = insert.clone();
+        wrong.insert = Some((carried(1), cell.id()));
+        assert!(game.finish_device_action(0, wrong).is_err());
+        game.finish_device_action(0, insert.clone()).unwrap();
+        assert!(game.finish_device_action(0, insert).is_err());
+        let state = game.read_device(held).unwrap();
+        assert!(state.has_battery);
+        assert_eq!(state.power_delta, 142. * 0.007);
+        assert!(game.own_inventory_item(0, &carried(0), cell.id()).is_none());
+
+        // The placed radio keeps battery presence separately from an installed empty cell.
+        let square = (10639, 10271, 0);
+        let sprite = game.site(square).unwrap().sprites[3];
+        let placed = Endpoint::Placed(square, 3, sprite);
+        let mut d = game.read_device(placed).unwrap();
+        d.is_turned_on = true;
+        d.power_delta = 0.994;
+        let key = state_key(square, 3, sprite);
+        let mut legacy = vec![1];
+        legacy.extend(d.channel.to_be_bytes());
+        legacy.extend(d.device_volume.to_be_bytes());
+        legacy.extend(d.power_delta.to_be_bytes());
+        legacy.extend(((game.world_age * 60.).floor() as i64).to_be_bytes());
+        game.inventory
+            .store_mut()
+            .commit(&[StoreWrite::put(key.clone(), legacy.clone())])
+            .unwrap();
+        assert!(game.read_device(placed).unwrap().has_battery);
+        let job = Job {
+            device: placed,
+            slot: Slot::Battery,
+            insert: None,
+            previous: 0,
+        };
+        game.positions.insert(0, (10649.5, 10271.5, 0.));
+        assert!(game.finish_device_action(0, job.clone()).is_err());
+        game.positions.insert(0, pos);
+        game.outbox.clear();
+        fail();
+        assert!(game.finish_device_action(0, job.clone()).is_err());
+        assert_eq!(
+            game.inventory.store().get(&key).unwrap().as_slice(),
+            legacy.as_slice()
+        );
+        assert!(game.outbox.is_empty());
+        game.finish_device_action(0, job.clone()).unwrap();
+        let empty = game.read_device(placed).unwrap();
+        assert!(!empty.has_battery && !empty.is_turned_on && empty.power_delta == 0.);
+        assert!(game.finish_device_action(0, job).is_err());
+        let cell = game
+            .inventory
+            .items_in(&carried(0))
+            .unwrap()
+            .into_iter()
+            .find(|it| it.registry_id() == battery)
+            .unwrap();
+        assert_eq!(cell.base_fields().unwrap().uses, Some(141));
+        let put = Job {
+            device: placed,
+            slot: Slot::Battery,
+            insert: Some((carried(0), cell.id())),
+            previous: -1,
+        };
+        game.finish_device_action(0, put).unwrap();
+        let loaded = game.read_device(placed).unwrap();
+        assert!(loaded.has_battery && !loaded.is_turned_on);
+        assert_eq!(loaded.power_delta, 141. * 0.007);
     }
 }

@@ -1,5 +1,5 @@
-//! ISPlace3DItemCursor uses ISDropWorldItemAction, not an inventory transfer.
-use super::{ground_add_packet, inventory, ContainerId, Game, PacketType, Reject, Target};
+//! Native 3D placement and dropping an item through a vehicle door.
+use super::{inventory, ContainerId, Game, PacketType, Reject, Target};
 use nec_game::inventory::ItemEdit;
 use nec_proto::item::ItemRecord;
 use nec_proto::timed_action::{arguments, Argument, DURATION_UNIT_MS};
@@ -10,6 +10,7 @@ pub(super) struct Job {
     at: (i32, i32, i8),
     offset: (f32, f32, f32),
     rotation: f32,
+    door: Option<(i16, String)>,
     pub duration: i64,
 }
 
@@ -43,7 +44,7 @@ impl Game {
                     })
             });
         nec_game::transaction::TransferTiming {
-            instant: self.instant_transfer_enabled(actor),
+            instant: self.instant_actions_enabled(actor),
             dextrous: self.player_has_trait(actor, "dextrous"),
             all_thumbs: self.player_has_trait(actor, "allthumbs"),
             awkward_gloves: gloves,
@@ -54,6 +55,7 @@ impl Game {
         &mut self,
         actor: i16,
         bytes: &[u8],
+        from_vehicle: bool,
     ) -> Result<Job, &'static str> {
         let args = arguments(bytes).map_err(|_| "invalid placement arguments")?;
         let named = |key| Argument::named(&args, key);
@@ -64,7 +66,7 @@ impl Game {
         if !self.wire_player_is(actor, *player) {
             return Err("wrong placement owner");
         }
-        let Some(Argument::Square(x, y, z)) = named("sq") else {
+        let Some(Argument::Square(x, y, z)) = named(if from_vehicle { "dropSquare" } else { "sq" }) else {
             return Err("missing placement square");
         };
         let number = |key, min, max| {
@@ -74,15 +76,33 @@ impl Game {
                 .map(|v| v as f32)
                 .ok_or("invalid placement coordinate")
         };
-        let mut job = Job {
-            item: *id,
-            at: (*x, *y, *z),
-            offset: (
+        let (door, offset, rotation) = if from_vehicle {
+            let (Some(Argument::Vehicle(vehicle)), Some(Argument::Part(id, name))) =
+                (named("vehicle"), named("door")) else {
+                return Err("missing vehicle door");
+            };
+            if vehicle != id {
+                return Err("door belongs to a different vehicle");
+            }
+            // Lua chooses the heading on the server. IsoWorldInventoryObject
+            // randomizes each zero horizontal offset to a thousandth of a tile.
+            let mut rng = nec_game::loot::Rng::new(crate::server_nanos() as u64 ^ *id as u64);
+            (Some((*vehicle, name.clone())),
+             (rng.below(1000) as f32 / 1000.0, rng.below(1000) as f32 / 1000.0, 0.0),
+             rng.below(360) as f32)
+        } else {
+            (None, (
                 number("xoffset", 0.0, 1.0)?,
                 number("yoffset", 0.0, 1.0)?,
                 number("zoffset", 0.0, 1.0)?,
-            ),
-            rotation: number("rotation", -360.0, 360.0)?,
+            ), number("rotation", -360.0, 360.0)?)
+        };
+        let mut job = Job {
+            item: *id,
+            at: (*x, *y, *z),
+            door,
+            offset,
+            rotation,
             duration: 0,
         };
         let (item, _, _) = self
@@ -100,8 +120,12 @@ impl Game {
     ) -> Result<(ItemRecord, ContainerId, i32), Reject> {
         let (x, y, z) = job.at;
         let at = (x, y, i32::from(z));
+        let reachable = match &job.door {
+            Some((id, door)) => self.passenger_drop_square(actor, *id, door) == Some(job.at),
+            None => self.can_reach_ignition_tile(actor, at),
+        };
         if self.dead.contains(&actor)
-            || !self.can_reach_ignition_tile(actor, at)
+            || !reachable
             || !self.house_interaction_allowed(actor, x, y)
         {
             return Err(Reject::Unsupported("unreachable placement square"));
@@ -127,7 +151,9 @@ impl Game {
             .inventory
             .catalog()
             .info(item.registry_id())
-            .is_some_and(|info| info.script.kind == "normal")
+            .is_some_and(|info| info.script.kind == "normal"
+                || (job.door.is_some() && matches!(info.script.kind.as_str(),
+                    "weapon" | "food" | "clothing" | "literature" | "drainable" | "container")))
         {
             return Err(Reject::Unsupported("unsupported placement item type"));
         }
@@ -170,8 +196,7 @@ impl Game {
                 insert: Some(item.clone()),
             },
         ];
-        self.inventory
-            .commit_item_edits_with_floor_offset(&edits, Vec::new(), job.offset)?;
+        self.inventory.commit_placed_item(&edits, job.offset)?;
         self.push(
             Target::Player(actor),
             PacketType::RemoveInventoryItemFromContainer,
@@ -183,7 +208,17 @@ impl Game {
         self.push(
             Target::Near,
             PacketType::AddItemToMap,
-            ground_add_packet(self.inventory.world_hours(), x, y, i32::from(z), index, job.offset, item),
+            nec_proto::world_item::AddItemToMap {
+                object: nec_proto::world_item::WorldItemObject {
+                    drop_time: self.inventory.world_hours(),
+                    bits: 1,
+                    ..nec_proto::world_item::WorldItemObject::dropped(item, job.offset)
+                },
+                x, y, z: i32::from(z),
+                object_index: index,
+                is_special_object: false,
+                is_world_object: true,
+            }.encode(),
         );
         self.transferred_attachment_links(actor, &[job.item]);
         self.sync_carry_change(actor);
@@ -316,6 +351,8 @@ mod tests {
         let saved = game.inventory.floor_items_in_chunk(7447 / 8, 8320 / 8);
         let floor = &saved.iter().find(|(at, _)| *at == (7, 0, 0)).unwrap().1;
         assert_eq!(floor.len(), 1);
+        assert!(floor[0].ignore_remove_sandbox);
+        assert_eq!(map.object.bits & 1, 1);
         assert_eq!(floor[0].offset, (0.45, 0.55, 0.25));
         assert_eq!(floor[0].record, map.object.item);
         game.on_net_timed_action(peer, 1, &wire);

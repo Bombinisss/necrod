@@ -264,20 +264,51 @@ impl Game {
     }
 
     pub(super) fn update_reanimations(&mut self) {
+        self.advance_reanimations(None);
+    }
+
+    // A native debug request targets exactly one existing body. Stage the
+    // descriptor in the same commit that retires it, never a separate timer.
+    pub(super) fn raise_editor_body(
+        &mut self,
+        id: i16,
+        body: &nec_proto::lifecycle::SavedHumanCorpse<'_>,
+    ) -> bool {
+        if self.zombies.len() >= nec_game::zombies::MAX_LIVE_ZOMBIES
+            || self.reanimations.raised_for_source(id).is_some()
+        {
+            return false;
+        }
+        let origin = Origin {
+            position: body.position,
+            angle: body.angle,
+            deadline: self.world_age as f32,
+            female: body.female,
+            visual: body.visual.to_vec(),
+        };
+        self.advance_reanimations(Some((id, origin, body.crawling, body.fall_on_front)));
+        self.reanimations.raised_for_source(id).is_some()
+    }
+
+    fn advance_reanimations(&mut self, forced: Option<(i16, Origin, bool, bool)>) {
         self.reanimations
             .recent_player_deaths
             .retain(|_, until| *until > self.world_age);
-        let pending: Vec<_> = self
-            .reanimations
-            .entries
-            .iter()
-            .filter_map(|(&id, entry)| {
-                matches!(entry.phase, Phase::Waiting)
-                    .then_some((id, &entry.origin))
-                    .filter(|(_, origin)| f64::from(origin.deadline) <= self.world_age)
-                    .map(|(id, origin)| (id, origin.clone()))
-            })
-            .collect();
+        let forced_pose = forced.as_ref().map(|(_, _, crawl, front)| (*crawl, *front));
+        let pending: Vec<_> = if let Some((id, origin, _, _)) = forced {
+            vec![(id, origin)]
+        } else {
+            self.reanimations
+                .entries
+                .iter()
+                .filter_map(|(&id, entry)| {
+                    matches!(entry.phase, Phase::Waiting)
+                        .then_some((id, &entry.origin))
+                        .filter(|(_, origin)| f64::from(origin.deadline) <= self.world_age)
+                        .map(|(id, origin)| (id, origin.clone()))
+                })
+                .collect()
+        };
         for (body_id, origin) in pending {
             let Some(id) = self.next_reanimated_zombie_id(None) else {
                 break;
@@ -312,7 +343,10 @@ impl Game {
             });
             // Stock's first reanimation snapshot has Lunger, ReanimatedPlayer,
             // OnFloor and CanWalk set. The owner then simulates the get-up.
-            packet.boolean_variables = Some(0x0522);
+            packet.boolean_variables = Some(match forced_pose {
+                Some((crawl, front)) => 0x0122 | (if crawl { 8 } else { 0x400 }) | (i16::from(front) << 12),
+                None => 0x0522,
+            });
             packet.walk_type = 1;
             packet.skin_texture_index = 1;
             let entity = Box::new(Entity {
@@ -322,10 +356,7 @@ impl Game {
                 links,
             });
             let mut next = self.reanimations.clone();
-            let entry = next
-                .entries
-                .get_mut(&body_id)
-                .expect("scheduled corpse exists");
+            let entry = next.entries.entry(body_id).or_insert(Entry { origin, phase: Phase::Waiting });
             let descriptor = self.reanimated_descriptor(entry, &entity);
             entry.phase = Phase::Raised(entity);
             next.live.insert(id, body_id);

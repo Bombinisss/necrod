@@ -14,6 +14,7 @@ const TRAITS: &str = "character_traits.txt";
 type Boosts = BTreeMap<String, i32>;
 #[derive(Debug, Clone)]
 struct Definition {
+    ui_name: String,
     boosts: Boosts,
     recipes: Vec<String>,
 }
@@ -51,6 +52,17 @@ impl Default for Rules {
 }
 
 impl Rules {
+    pub fn has_trait_definition(&self, name: &str) -> bool {
+        name.starts_with("base:") && self.traits.contains_key(definition_id(name))
+    }
+
+    pub fn profession_label<'a>(&'a self, name: &'a str) -> &'a str {
+        self.professions.get(definition_id(name))
+            .map(|definition| definition.ui_name.as_str())
+            .filter(|label| !label.is_empty())
+            .unwrap_or(name)
+    }
+
     pub fn has_profession(&self, name: &str) -> bool {
         self.professions.contains_key(definition_id(name))
     }
@@ -61,6 +73,13 @@ impl Rules {
             let characters = media.join(CHARACTERS);
             if let Ok(text) = std::fs::read_to_string(characters.join(PROFESSIONS)) {
                 rules.professions = definitions(&text, "CharacterProfession");
+            }
+            if let Ok(labels) = crate::language::read(media, "UI.json") {
+                for profession in rules.professions.values_mut() {
+                    if let Some(label) = labels.get(&profession.ui_name) {
+                        profession.ui_name.clone_from(label);
+                    }
+                }
             }
             if let Ok(text) = std::fs::read_to_string(characters.join(TRAITS)) {
                 rules.traits = definitions(&text, "CharacterTrait");
@@ -158,18 +177,34 @@ impl Rules {
         skill: &str,
         raw: f32,
     ) {
+        let boost = self.sources(profession, &condition.traits)
+            .filter_map(|source| source.boosts.get(skill))
+            .sum::<i32>();
+        self.award_with_boost(condition, skill, raw, boost);
+    }
+
+    /// Stock XP.AddXP reads the descriptor's existing boost map. Changing
+    /// profession after creation does not replace that map.
+    pub fn award_for_descriptor(
+        &self,
+        condition: &mut Condition,
+        descriptor: &[u8],
+        skill: &str,
+        raw: f32,
+    ) {
+        let Some(boosts) = nec_proto::player::survivor_desc_skill_boosts(descriptor) else {
+            return self.award(condition, None, skill, raw);
+        };
+        self.award_with_boost(condition, skill, raw, boosts.get(skill).copied().unwrap_or(0));
+    }
+
+    fn award_with_boost(&self, condition: &mut Condition, skill: &str, raw: f32, boost: i32) {
         if raw == 0.0 {
             return;
         }
         let passive = matches!(skill, "Strength" | "Fitness");
         let speed_reducible = !passive && skill != "Sprinting";
-        let boost = if passive {
-            0
-        } else {
-            self.sources(profession, &condition.traits)
-                .filter_map(|source| source.boosts.get(skill))
-                .sum::<i32>()
-        };
+        let boost = if passive { 0 } else { boost };
         let mut factor = match boost {
             ..=0 if speed_reducible => 0.25,
             1 if skill == "Sprinting" => 1.25,
@@ -290,7 +325,8 @@ fn definitions(text: &str, label: &str) -> Definitions {
                 .filter(|value| !value.is_empty())
                 .map(str::to_owned)
                 .collect();
-            result.insert(definition_id(id).to_owned(), Definition { boosts, recipes });
+            let ui_name = attribute(&definition, "UIName").unwrap_or_default().to_owned();
+            result.insert(definition_id(id).to_owned(), Definition { ui_name, boosts, recipes });
         }
     }
     result

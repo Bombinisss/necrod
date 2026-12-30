@@ -961,15 +961,41 @@ impl Game {
         &mut self,
         actor: Option<i16>,
         at: At,
-        index: i8,
+        sync: &SyncIsoObject,
     ) -> bool {
-        let Some((_, row)) = self.dynamic_object(at, i32::from(index)) else {
+        let index = sync.index;
+        let Some((local, row)) = self.dynamic_object(at, i32::from(index)) else {
             return false;
         };
         let Form::Generator(generator) = &row.form else {
             return false;
         };
         let state = generator.state();
+        // IsoGenerator.setFuel sends the entire class-22 sync. Accept only the
+        // fuel field of an authorized edit against the current saved state.
+        // Stale condition, power and cable flags must never overwrite gameplay.
+        if actor.is_some_and(|id| {
+            self.has_capability(id, "UseDebugContextMenu")
+                && !self.dead.contains(&id)
+                && !self.pending_player_deaths.contains_key(&id)
+                && self.near_site(id, at, 24.0)
+                && self.house_interaction_allowed(id, at.0, at.1)
+        }) && sync.state == 0 && sync.body.len() == 10 && sync.body[4..] == state.encode()[4..] {
+            let fuel = f32::from_be_bytes(sync.body[..4].try_into().unwrap());
+            if (0.0..=CAPACITY).contains(&fuel) && state.fuel != fuel {
+                let mut rows = self.objects_on_site(at);
+                let Form::Generator(next) = &mut rows[local].form else { return false };
+                next.fuel = fuel;
+                if fuel == 0.0 {
+                    next.activated = false;
+                }
+                let updated = next.state();
+                if self.commit_topology(at, rows, &[], vec![]).is_ok() {
+                    self.broadcast_generator_state(at, index, updated);
+                    return true;
+                }
+            }
+        }
         if let Some(actor) = actor.filter(|actor| self.generator_access(*actor, at)) {
             self.push(
                 Target::Player(actor),
@@ -1884,6 +1910,89 @@ pub(super) mod tests {
         game.commit_topology(at, vec![], &[], vec![]).unwrap();
         game.prepare_room_generators(wx, wy, &chunk).unwrap();
         assert!(game.object_rows(at).is_empty());
+    }
+
+    fn editor_fixture(store: Box<dyn nec_persist::Store>) -> (Game, At) {
+        let data = media_data();
+        let mut game = open(&data, store);
+        game.setup_m7_options("", None, None).unwrap();
+        game.load_services().unwrap();
+        let login = nec_proto::Login {
+            username: "generator-owner".into(),
+            password: crate::game::services::FIXTURE_VERIFIER.into(),
+            client_version: "42.23.0".into(),
+            auth_type: 1,
+        };
+        game.login_account(ACTOR, std::net::Ipv4Addr::LOCALHOST.into(), &login).unwrap();
+        game.mark_services_joined(ACTOR);
+        game.slots.insert(ACTOR, 0);
+        game.sandbox.generator_spawning = 1;
+        let at = (10807, 10420, 0);
+        let (wx, wy) = (at.0 / 8, at.1 / 8);
+        let chunk = data.world.chunk(wx, wy).unwrap();
+        game.prepare_authored_generators(wx, wy, &chunk).unwrap();
+        game.positions.insert(ACTOR, (10806., 10421., 0.));
+        (game, at)
+    }
+
+    #[test]
+    fn generator_recipe_and_instant_powers_are_independent_and_rechecked_at_completion() {
+        let (mut game, at) = editor_fixture(Box::new(nec_persist::MemoryStore::new()));
+        let plug = [
+            ("generator", Argument::Object(ObjectRef { x: at.0, y: at.1, z: 0, index: 1 })),
+            ("plug", Argument::Bool(true)),
+        ];
+        let both = [0, 0, 0, 0, 0, 2, 4, 13];
+        let instant = [0, 0, 0, 0, 0, 1, 13];
+        game.on_role_packet(ACTOR, PacketType::Cheats, &both);
+        assert!(!game.knows_generator(ACTOR) && !game.instant_actions_enabled(ACTOR));
+        game.console_command("setrole generator-owner admin");
+        game.on_role_packet(ACTOR, PacketType::Cheats, &instant);
+        assert!(game.instant_actions_enabled(ACTOR));
+        assert_eq!(send_action(&mut game, "ISPlugGenerator", &plug).state, TransactionState::Reject);
+        game.on_role_packet(ACTOR, PacketType::Cheats, &[0, 0, 0, 0, 0, 1, 4]);
+        let accepted = send_action(&mut game, "ISPlugGenerator", &plug);
+        assert_eq!(accepted.duration, Some(6000));
+        game.on_role_packet(ACTOR, PacketType::Cheats, &instant);
+        assert_eq!(complete(&mut game, accepted), TransactionState::Reject);
+        assert!(!placed(&game, at).connected);
+        game.on_role_packet(ACTOR, PacketType::Cheats, &both);
+        let accepted = send_action(&mut game, "ISPlugGenerator", &plug);
+        assert_eq!(accepted.duration, Some(20));
+        assert_eq!(complete(&mut game, accepted), TransactionState::Done);
+        assert!(placed(&game, at).connected);
+        game.console_command("setrole generator-owner user");
+        assert!(!game.knows_generator(ACTOR) && !game.instant_actions_enabled(ACTOR));
+        assert!(game.read_generator_manual(ACTOR).is_none());
+    }
+
+    #[test]
+    fn editor_generator_sync_changes_fuel_only_after_commit() {
+        let (store, fail) = store_with_failure_injection(Box::new(nec_persist::MemoryStore::new()));
+        let (mut game, at) = editor_fixture(store);
+        let before = placed(&game, at).state();
+        let updated = GeneratorSync { fuel: 4.5, ..before };
+        let send = |g: &mut Game, state| g.on_sync_iso_object(
+            "127.0.0.1:16261".parse().unwrap(), Some(ACTOR), &generator_sync(at, 1, state));
+        send(&mut game, updated);
+        assert_eq!(placed(&game, at).state(), before);
+        game.console_command("setrole generator-owner admin");
+        assert!(game.has_capability(ACTOR, "UseDebugContextMenu"));
+        for invalid in [
+            GeneratorSync { fuel: f32::NAN, ..before },
+            GeneratorSync { fuel: 10.1, ..before },
+            GeneratorSync { condition: 20, ..updated },
+            GeneratorSync { connected: true, ..updated },
+            GeneratorSync { activated: true, ..updated },
+        ] {
+            send(&mut game, invalid);
+            assert_eq!(placed(&game, at).state(), before);
+        }
+        fail();
+        send(&mut game, updated);
+        assert_eq!(placed(&game, at).state(), before);
+        send(&mut game, updated);
+        assert_eq!(placed(&game, at).state(), updated);
     }
 
     #[test]

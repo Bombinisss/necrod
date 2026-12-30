@@ -37,8 +37,8 @@ fn rows<'a>(src: &'a str, list: &str) -> impl Iterator<Item = &'a str> {
     })
 }
 
-pub(super) fn parts(src: &str, labels: &serde_json::Value, key: &str) -> Vec<Part> {
-    let direct = format!("{key}.parts");
+pub(super) fn parts(src: &str, labels: &serde_json::Value, key: &str, category: &str) -> Vec<Part> {
+    let direct = format!("{key}.{category}");
     let prefix = format!("{direct} = {direct} or ");
     let list = src
         .lines()
@@ -103,7 +103,9 @@ impl Game {
         let def = record.parts(species);
         let carcass = record.carcass.as_ref().ok_or("missing carcass")?;
         let hanging = matches!(record.place, super::Place::Hook(_));
-        let ground = !hanging && def.offset.is_some();
+        // getAnimalBones calls addAnimalPart without the fromGround penalty.
+        let bones = !hanging && (record.editor_skeleton || carcass.exhausted());
+        let ground = !bones && !hanging && def.offset.is_some();
         let size = if hanging {
             record.hook_size(species)
         } else {
@@ -120,7 +122,7 @@ impl Game {
         let ratio = record.meat_ratio();
         let mut rng = Rng::new(self.zombie_seed ^ carcass.death_age.to_bits() ^ carcass.id as u64);
         let mut out = Vec::new();
-        for part in &def.parts {
+        for part in if bones { &def.bones } else { &def.parts } {
             let mut first = Some(self.animal_reward(actor, &part.item)?);
             let food = first
                 .as_ref()

@@ -97,6 +97,9 @@ impl Game {
         }
         self.bodies.insert(id, body);
         self.sync_validation_xp(id);
+        let actor = caller.and_then(|id| self.services.online.get(&id))
+            .map_or("admin", |p| p.username.as_str());
+        self.append_server_log("admin.log", &format!("{actor} added {amount:?} {skill} xp's to {username}"));
         Some(format!("Added {amount:?} {skill} xp's to {username}"))
     }
 }

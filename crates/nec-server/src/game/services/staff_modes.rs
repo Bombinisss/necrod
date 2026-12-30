@@ -93,6 +93,7 @@ impl Game {
         let player = &self.services.online[&id];
         let username = player.username.clone();
         let mut flags = if named { player.admin_flags } else { player.extra };
+        let previous = flags;
         let other = if named { player.extra } else { player.admin_flags };
         let enabled = explicit.unwrap_or(flags[flag] == 0);
         let was_god = self.player_god_mode(id);
@@ -114,10 +115,17 @@ impl Game {
             player.extra = flags;
             PacketType::Cheats
         };
+        if previous != flags && !self.commit_power_profile(id, flag == GOD && enabled, false) {
+            let player = self.services.online.get_mut(&id)?;
+            if named {
+                player.admin_flags = previous;
+            } else {
+                player.extra = previous;
+            }
+            return Some("Unable to update player.".into());
+        }
         self.push(Target::Near, kind, body);
-        if flag == GOD && enabled {
-            self.restore_god_mode_health(id);
-        } else if flag == GOD && was_god {
+        if flag == GOD && was_god && !enabled {
             self.god_disabled(id);
         }
         let status = match (flag, enabled) {

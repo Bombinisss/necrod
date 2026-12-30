@@ -420,7 +420,8 @@ impl Game {
         }
         let max = data.get_num("maxHealth")? as i32;
         let health = data.get_num("health")? as i32;
-        if health <= 0 || health > max {
+        // A novice using Build Cheat can build an intact 0/0 pillar.
+        if health < 0 || health > max || (health == 0 && max != 0) {
             return None;
         }
         Some((
@@ -602,5 +603,11 @@ mod tests {
         assert_eq!((hp, max, moved.offset), (1000, 1200, (0, -5)));
         assert_eq!(moved.charge, l.charge);
         assert!(moved.installed && !moved.active && moved.delta == 0.0);
+        for (health, max_health, valid) in [(0, 0, true), (0, 300, false), (-1, 0, false), (1, 0, false)] {
+            let pillar = Object { health, max_health, ..row.clone() };
+            let packed = l.pack(&pillar, &item, "Base.Battery").unwrap();
+            let restored = g.unpack_pillar(&packed, north);
+            assert_eq!(restored.map(|(_, hp, max)| (hp, max)), valid.then_some((health, max_health)));
+        }
     }
 }

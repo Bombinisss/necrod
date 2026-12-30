@@ -4,6 +4,9 @@ use nec_game::inventory::ItemEdit;
 use nec_proto::inventory::{self, ContainerId, StaffItem};
 use nec_proto::item::ItemRecord;
 use nec_proto::PacketType::{self, *};
+use std::collections::HashSet;
+
+type GroundRemoval = ((i32, i32, i32), i16);
 
 impl Game {
     pub(crate) fn staff_inventory(&mut self, sender: i16, kind: PacketType, bytes: &[u8]) {
@@ -76,6 +79,9 @@ impl Game {
             remove: Some(old.id()),
             insert: None,
         }];
+        // Stock ItemContainer.Remove detaches the old instance from both
+        // hands even when Update adds a replacement with the same ID.
+        let hands = self.hands_after_edits(player, &edits);
         let mut recipient = None;
         match &action {
             StaffItem::TakeType { slot, .. } | StaffItem::TakeId { slot, .. } => {
@@ -102,16 +108,39 @@ impl Game {
                 if item.registry_id() != old.registry_id() {
                     return None;
                 }
-                edits[0].insert = Some(item.clone());
+                // The editor changes the pack itself. Its embedded contents
+                // can predate an independent transfer or a nested item edit.
+                let info = self.inventory.catalog().info(old.registry_id())?;
+                let mut updated = if info.script.kind == "container" {
+                    item.with_bag(&old.bag()?)?
+                } else {
+                    item.clone()
+                };
+                crate::game::health::armor::sync_edited_stains(&mut updated, info)?;
+                edits[0].insert = Some(updated);
             }
             StaffItem::Remove(_) => {}
         }
-        let hands = self.hands_after_edits(player, &edits);
         let profile = self.profile_write_with_hands(player, self.bodies.get(&player)?, hands)?;
-        let committed = self
-            .inventory
-            .commit_item_edits(&edits, vec![profile])
-            .ok()?;
+        let worn_edit = edits[0].insert.as_ref().and_then(|replacement| {
+            let worn = self.worn_garments.get(&player)?;
+            let slot = worn.iter().position(|g| g.item_id == old.id())?;
+            Some((replacement, slot))
+        });
+        let committed = if let Some((replacement, slot)) = worn_edit {
+            // Keep the live worn instance until an actual clothing action.
+            // Saving the replacement must not silently equip it on rejoin.
+            let mut inv = self.inventory.player_inventory(player)?;
+            *inv.items.iter_mut().find(|i| i.id() == old.id())? = replacement.clone();
+            let mut worn = self.worn_garments[&player].clone();
+            worn[slot].detached = true;
+            let indices = crate::game::saved_worn_indices(&inv.items, &worn);
+            self.inventory.set_player_wear(player, inv, &indices, vec![profile]).ok()?;
+            self.worn_garments.insert(player, worn);
+            edits
+        } else {
+            self.inventory.commit_item_edits(&edits, vec![profile]).ok()?
+        };
         if let Some(caller) = recipient {
             let grant = &committed[1];
             self.push(
@@ -127,6 +156,7 @@ impl Game {
                 ReplaceInventoryItemInContainer,
                 inventory::replace_item(&source, old.id(), replacement),
             );
+            self.publish_edited_hands(player, hands);
         } else {
             self.publish_consumed_worn(player, &[old.id()]);
             self.publish_edited_hands(player, hands);
@@ -148,6 +178,17 @@ impl Game {
 
     fn debug_remove_items(&mut self, sender: i16, bytes: &[u8]) -> Option<()> {
         let (container, ids) = inventory::decode_remove_items(bytes).ok()?;
+        if let ContainerId::Floor { x, y, z, squares } = &container {
+            let sites = if squares.is_empty() { &[(*x, *y)][..] } else { squares.as_slice() };
+            let mut selected: HashSet<_> = ids.iter().copied().collect();
+            let removed = self.erase_ground(sender, *z, sites.iter().copied(), Some(&mut selected))?;
+            // Unmatched IDs remain in the set. Only the first occurrence of
+            // each consumed ID is successful.
+            let missing = ids.into_iter().filter(|id| !selected.insert(*id));
+            self.relay_debug_removal(sender, *x, *y, bytes, missing.collect());
+            self.publish_ground_removals(removed);
+            return Some(());
+        }
         let mut available: std::collections::HashSet<_> = self
             .inventory
             .items_in(&container)
@@ -177,10 +218,14 @@ impl Game {
             | ContainerId::ObjectContainer { x, y, .. }
             | ContainerId::IsoObject { x, y, .. }
             | ContainerId::ObjectInVehicle { x, y, .. }
-            | ContainerId::Vehicle { x, y, .. }
-            | ContainerId::Floor { x, y, .. } => (*x, *y),
+            | ContainerId::Vehicle { x, y, .. } => (*x, *y),
             _ => (0, 0),
         };
+        self.relay_debug_removal(sender, x, y, bytes, missing);
+        Some(())
+    }
+
+    fn relay_debug_removal(&mut self, sender: i16, x: i32, y: i32, bytes: &[u8], missing: Vec<i32>) {
         for viewer in self.zombie_connections() {
             if self.connection_owner(viewer.id) != sender && viewer.in_range_of(x as f32, y as f32)
             {
@@ -202,13 +247,95 @@ impl Game {
                 out,
             );
         }
+    }
+
+    pub(in crate::game) fn remove_world_items(
+        &mut self, actor: i16, command: &nec_proto::table::Command,
+    ) -> Option<()> {
+        let z = i8::try_from(command.integer("z")?).ok()?;
+        let removed = match command.verb.as_str() {
+            "removeWorldItem" if self.has_capability(actor, "EditItem") => {
+                let at = (command.integer("x")?, command.integer("y")?);
+                let mut selected = HashSet::from([command.integer("id")?]);
+                self.erase_ground(actor, z, [at], Some(&mut selected))?
+            }
+            "removeWorldItemsInArea" if self.has_capability(actor, "UseDebugContextMenu") => {
+                let (x1, y1) = (command.integer("x1")?, command.integer("y1")?);
+                let (x2, y2) = (command.integer("x2")?, command.integer("y2")?);
+                if x1 > x2 || y1 > y2 || x2.abs_diff(x1) > 48 || y2.abs_diff(y1) > 48 {
+                    return None;
+                }
+                let sites = (x1..=x2).flat_map(|x| (y1..=y2).map(move |y| (x, y)));
+                self.erase_ground(actor, z, sites, None)?
+            }
+            _ => return None,
+        };
+        self.publish_ground_removals(removed);
         Some(())
+    }
+
+    // Both the inventory tool (305) and the object command (198) can name
+    // the same drop. Resolve IDs against current state, never a client slot.
+    // Stage the entire selection before publishing any square mutations.
+    fn erase_ground(
+        &mut self, actor: i16, z: i8, sites: impl IntoIterator<Item = (i32, i32)>,
+        mut selected: Option<&mut HashSet<i32>>,
+    ) -> Option<Vec<GroundRemoval>> {
+        if !(-32..32).contains(&z) || self.dead.contains(&actor)
+            || self.pending_player_deaths.contains_key(&actor)
+        {
+            return None;
+        }
+        let mut edits = Vec::new();
+        let mut removed = Vec::new();
+        let mut seen = HashSet::new();
+        for (x, y) in sites {
+            let at = (x, y, i32::from(z));
+            if !self.near_site(actor, at, 24.0) || !self.house_interaction_allowed(actor, x, y) {
+                return None;
+            }
+            if !seen.insert(at) {
+                continue;
+            }
+            let items = self.inventory.floor_items_at(at);
+            if items.is_empty() {
+                continue;
+            }
+            let base = self.inventory.ground_objects(x, y, at.2)?;
+            let gates = self.inventory.gate_layout(at);
+            // Descending live indices keep earlier slots valid, even with
+            // moved gate panels interleaved between loose items.
+            for (position, item) in items.into_iter().enumerate().rev() {
+                let id = item.record.id();
+                if selected.as_mut().is_some_and(|ids| !ids.remove(&id)) {
+                    continue;
+                }
+                let panels = gates.iter().filter(|(_, _, _, before)| !before.contains(&id)).count();
+                removed.push((at, i16::try_from(base + position + panels).ok()?));
+                edits.push(ItemEdit {
+                    container: ContainerId::Floor { x, y, z, squares: vec![] },
+                    remove: Some(id),
+                    insert: None,
+                });
+            }
+        }
+        if !edits.is_empty() {
+            self.inventory.commit_item_edits(&edits, vec![]).ok()?;
+        }
+        Some(removed)
+    }
+
+    fn publish_ground_removals(&mut self, removed: Vec<GroundRemoval>) {
+        for (at @ (x, y, z), index) in removed {
+            self.announce_m8_square(at, RemoveItemFromSquare,
+                inventory::encode_remove_item_from_square(x, y, z as i8, index));
+        }
     }
 }
 
 impl Game {
     fn inspect_inventory(&mut self, sender: i16, bytes: &[u8]) -> Option<()> {
-        use nec_game::{condition, inventory::Inventory};
+        use nec_game::inventory::Inventory;
         use nec_persist::Key;
         use nec_proto::{health::SavedProfile, item::ItemContainerData};
         let mut reader = nec_proto::Reader::new(bytes);
@@ -223,7 +350,7 @@ impl Game {
                     equipped.insert(item.id());
                 }
             }
-            (root, condition::carry_capacity(body))
+            (root, self.live_carry_capacity(id, body))
         } else {
             // Stock falls back to the saved primary slot without joining the character.
             let store = self.inventory.store();

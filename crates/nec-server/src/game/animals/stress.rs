@@ -139,6 +139,8 @@ impl Game {
     }
 
     pub(super) fn change_animal_stress(&self, a: &mut Record, points: f32) {
+        // IsoAnimal.changeStress checks the sign before applying gene modifiers.
+        if a.invincible && points < 0.0 { return; }
         let genes = self.animals.needs.get(&a.id).copied().unwrap_or_default();
         let factor = if points > 0.0 {
             1.0 + genes.stress.unwrap_or_default()

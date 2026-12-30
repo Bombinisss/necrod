@@ -1024,6 +1024,7 @@ impl Game {
                 .map_err(|_| "could not return corpse to ground")?;
             // The released corpse now belongs to the temporary grapple zombie.
             self.corpse_expiry.remember_zombie(id.0, drag.zombie, CorpseSquare { x, y, z, index });
+            self.corpse_expiry.released(id.0, actor);
             (id, None)
         };
         self.corpse_drags = next;

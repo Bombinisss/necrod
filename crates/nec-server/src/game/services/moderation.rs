@@ -100,6 +100,7 @@ impl Game {
             if self.commit_accounts(next).is_err() {
                 return Some("Could not save user log.".into());
             }
+            self.append_server_log("admin.log", &format!("{actor} kicked user {name}"));
             let Some(id) = target else {
                 return Some(format!("User {name} doesn't exist."));
             };
@@ -133,9 +134,12 @@ impl Game {
                 next.banned_ips
                     .insert(self.services.online[&id].address, entry.clone());
             }
-            next.banned_users.insert(key.clone(), entry);
+            next.ban_account(key.clone(), entry);
         } else {
-            next.banned_users.remove(&key);
+            if caller.is_some_and(|id| !self.effective_role(id).may_release_to(next.default_user())) {
+                return Some("You do not have sufficient rights to set this access level.".into());
+            }
+            next.unban_account(&key);
             if let Some(address) = next.banned_ips.iter().find_map(|(&address, entry)| {
                 (canonical(&entry.username) == key).then_some(address)
             }) {
@@ -153,10 +157,10 @@ impl Game {
                 self.play_at_every_player("Thunder", Some(id));
             }
         }
-        Some(format!(
-            "{actor} {} user {name}",
-            if ban { "banned" } else { "unbanned" }
-        ))
+        let action = if ban { "banned" } else { "unbanned" };
+        let message = format!("{actor} {action} user {name}");
+        self.append_server_log("admin.log", &message);
+        Some(message)
     }
 
     fn address_command(&mut self, actor: &str, verb: &str, arg: Option<&str>) -> String {
@@ -190,7 +194,9 @@ impl Game {
                 " (connection-type=UDPRakNet)"
             } else { "" };
             let action = if ban { "banned" } else { "unbanned" };
-            return format!("{actor} {action} IP {ip}{note}");
+            let message = format!("{actor} {action} IP {ip}{note}");
+            self.append_server_log("admin.log", &message);
+            return message;
         }
         // Allowed IDs are persisted even on stock direct-IP servers. This does
         // not change the authentication mechanism of the current transport.

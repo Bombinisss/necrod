@@ -262,7 +262,7 @@ impl Game {
         settled
     }
 
-    pub(super) fn publish_player_fire(&mut self, player: i16, stopped: bool) {
+    pub(in crate::game) fn publish_player_fire(&mut self, player: i16, stopped: bool) {
         let on_fire = self.player_on_fire(player);
         let id = player.to_be_bytes();
         for packet in &mut self.outbox {

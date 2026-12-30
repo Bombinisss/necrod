@@ -5,7 +5,7 @@ use super::farming::{argument_square, field, object_body};
 use super::topology::{position_square, At, Object};
 use super::{Game, Outgoing, Target};
 use nec_game::body_damage::BodyHealth;
-use nec_game::inventory::ItemEdit;
+use nec_game::inventory::{ItemEdit, Reject};
 use nec_game::loot::Rng;
 use nec_persist::{Key, StoreWrite};
 use nec_proto::classes::{LuaTable, LuaValue};
@@ -74,8 +74,11 @@ struct Cast {
     at: At,
     reach: f32,
     catch_at: f64,
+    accelerated_at: Option<f64>,
+    lure: Option<String>,
     expires: f64,
     offer: Option<ItemRecord>,
+    trash: bool,
     bite_at: Option<f64>,
     engaged_at: Option<f64>,
 }
@@ -123,6 +126,7 @@ pub(super) struct Fishing {
     size_ranges: HashMap<String, FishSizeRange>,
     models: HashSet<String>,
     lures: HashMap<String, Lure>,
+    trash_items: Vec<String>,
     net_rewards: Vec<String>,
     baited_net_rewards: Vec<String>,
     splash: HashMap<i16, u64>,
@@ -223,6 +227,7 @@ impl Fishing {
                     .map(|(name, _)| name.to_owned());
                 if let Some(reward) = reward {
                     match list {
+                        "trashItems" => next.trash_items.push(reward),
                         "fishNet" => next.net_rewards.push(reward),
                         "fishNetWithBait" => next.baited_net_rewards.push(reward),
                         _ => {}
@@ -235,6 +240,7 @@ impl Fishing {
 
     fn replace_properties(&mut self, next: Self) {
         self.species = next.species;
+        self.trash_items = next.trash_items;
         self.size_ranges = next.size_ranges;
         self.net_rewards = next.net_rewards;
         self.baited_net_rewards = next.baited_net_rewards;
@@ -246,6 +252,7 @@ impl Fishing {
             let text = std::fs::read_to_string(media.join("lua/shared/Fishing/fishing_properties.lua"))?;
             let parsed = Self::properties(&text);
             if parsed.species.is_empty() || parsed.lures.is_empty() || parsed.net_rewards.is_empty()
+                || parsed.trash_items.is_empty()
                 || parsed.baited_net_rewards.is_empty() || parsed.size_ranges.values().any(|r|
                     !(r.max > r.min && r.max <= 10000. && r.min >= 0. && r.factor > 0. && r.kg > 0.)) {
                 return Err(io::Error::other("invalid fishing properties"));
@@ -305,7 +312,7 @@ enum Operation {
     Equip(ItemRef, ItemRef),
     AttachLure(ItemRef, ItemRef),
     RemoveLure(ItemRef),
-    Pickup { rod: i32, fish: i32, drop: bool },
+    Pickup { rod: i32, fish: i32, deadline: Option<u64> },
     Place(At, String, ItemRef),
     Bait(NetRef, ItemRef),
     Check(NetRef),
@@ -320,6 +327,21 @@ pub(super) struct Job {
 }
 
 impl Job {
+    pub(super) fn start(&mut self, now: u64, adjusted: i64) -> u64 {
+        let duration = adjusted.max(0) as u64;
+        if let Operation::Pickup { deadline, .. } = &mut self.operation {
+            *deadline = Some(now.saturating_add(duration));
+            // PickupFishUpdate runs every 100 ms. Inventory changes at
+            // 80% for a fish or 70% for trash, before the final Done.
+            // Stock can lose the catch when the 20 ms override beats the
+            // first event. Finish no later than Done to keep the item.
+            let tenths = if self.duration == 267 * 20 { 8 } else { 7 };
+            duration.saturating_mul(tenths).div_ceil(1000).saturating_mul(100).min(duration)
+        } else {
+            duration
+        }
+    }
+
     pub fn handles(kind: &str) -> bool {
         matches!(
             kind,
@@ -654,11 +676,17 @@ impl Game {
                     || !self.house_interaction_allowed(actor, at.0, at.1)
                     || self.fishing.active.contains_key(&actor)
                     || self.fishing.species.is_empty()
-                    || self.held_fishing_rod(actor, rod).is_none()
+                    || self.fishing.trash_items.is_empty()
                 {
                     return false;
                 }
+                let Some(item) = self.held_fishing_rod(actor, rod) else { return false };
+                // Bobber caches its lure for the lifetime of this cast.
+                let lure = item.mod_data().and_then(|d| d.get_str("fishing_Lure").map(str::to_owned));
                 let age = self.world_age;
+                // FishingRod.cast waits 85 multiplier units, Bobber.new another 100.
+                let accelerated_at = self.player_fishing_cheat(actor)
+                    .then(|| age + self.fishing_hours(85.0 + 100.0));
                 let weather = if self.precipitation() > 0.05 {
                     0.8
                 } else {
@@ -683,8 +711,11 @@ impl Game {
                         at,
                         reach,
                         catch_at: age + 0.05 * weather * chum,
+                        accelerated_at,
+                        lure,
                         expires: age + 0.8,
                         offer: None,
+                        trash: false,
                         bite_at: None,
                         engaged_at: None,
                     },
@@ -722,9 +753,12 @@ impl Game {
             let (Ok(value @ 0..=1), Ok(())) = (r.i32(), r.finish()) else {
                 return;
             };
+            let nibble_window = self.fishing_hours(360.0);
             if let Some(cast) = self.fishing.active.get_mut(&actor).filter(|cast| {
                 cast.id == id
                     && cast.offer.is_some()
+                    && (cast.engaged_at.is_some()
+                        || cast.bite_at.is_some_and(|t| self.world_age < t + nibble_window))
                     && cast_ref.is_none_or(|(rod, at)| (rod, at) == (cast.rod, cast.at))
             }) {
                 if value == 1 {
@@ -838,17 +872,61 @@ impl Game {
             nec_proto::health::perk_level(body.condition.fishing_xp, false) as usize)
     }
 
+    // GameTime.Update advances world hours by multiplier / (120 * minutes per day).
+    fn fishing_hours(&self, units: f64) -> f64 {
+        units / (120.0 * self.sandbox.minutes_per_day())
+    }
+
+    fn near_fishing_shore(&self, at: At) -> bool {
+        (-7..=7).any(|x| (-7..=7).any(|y| !self.water_tile((at.0 + x, at.1 + y, 0))))
+    }
+
+    fn expire_nibble(&mut self, actor: i16, cast: &Cast, rod: ItemRecord) {
+        if !cast.trash {
+            let mut data = rod.mod_data().unwrap_or_default();
+            if data.get_str("fishing_Lure").is_some() {
+                data.0.retain(|(key, _)| !matches!(key, LuaValue::Str(s) if s == "fishing_Lure"));
+                let Some(item) = rod.with_mod_data(&data) else { return };
+                let edit = ItemEdit {
+                    container: ContainerId::PlayerInventory { player: actor },
+                    remove: Some(cast.rod),
+                    insert: Some(item),
+                };
+                // Failed edits retry next tick. Never grant a pickup after the deadline.
+                if self.inventory.apply_item_edits(&[edit], vec![]).is_err() {
+                    return;
+                }
+                self.publish_lure_consumed(actor, cast.rod);
+            }
+        }
+        let accelerated_at = self.player_fishing_cheat(actor).then(|| {
+            let shore = if self.near_fishing_shore(cast.at) { 2.0 } else { 1.0 };
+            let close = self.positions.get(&actor).is_some_and(|&(x, y, _)| {
+                (x - cast.at.0 as f32).hypot(y - cast.at.1 as f32) < 3.0
+            });
+            self.world_age + self.fishing_hours(60.0 * shore * if close { 3.0 } else { 1.0 })
+        });
+        let active = self.fishing.active.get_mut(&actor).expect("active cast");
+        active.offer = None;
+        active.catch_at = self.world_age + 0.05;
+        active.accelerated_at = accelerated_at;
+        let mut body = packet(cast.id, 2, actor, CAST_DURATION, FISH);
+        body.push(0);
+        self.push(Target::Player(actor), PacketType::FishingAction, body);
+    }
+
     pub(super) fn tick_fishing(&mut self) {
         self.tick_fishing_schools();
         let age = self.world_age;
         let minute = self.fishing_minutes();
         let actors: Vec<_> = self.fishing.active.keys().copied().collect();
         for actor in actors {
-            let cast = self.fishing.active[&actor].clone();
-            let Some(rod) = self.held_fishing_rod(actor, cast.rod) else {
+            let rod_id = self.fishing.active[&actor].rod;
+            let Some(rod) = self.held_fishing_rod(actor, rod_id) else {
                 self.stop_fishing(actor);
                 continue;
             };
+            let cast = &self.fishing.active[&actor];
             if self.dead.contains(&actor)
                 || !self.within_cast_reach(actor, cast.at, cast.reach)
                 || age > cast.expires
@@ -856,25 +934,47 @@ impl Game {
                 self.stop_fishing(actor);
                 continue;
             }
-            if cast.offer.is_some() || age < cast.catch_at {
+            if cast.offer.is_some() {
+                if cast.engaged_at.is_none()
+                    && cast.bite_at.is_some_and(|t| age >= t + self.fishing_hours(360.0))
+                {
+                    self.expire_nibble(actor, &cast.clone(), rod);
+                }
                 continue;
             }
+            // A revoked power cannot advance an outstanding ordinary deadline.
+            let due = cast.accelerated_at.filter(|_| self.player_fishing_cheat(actor))
+                .unwrap_or(cast.catch_at);
+            if age < due {
+                continue;
+            }
+            let cast = cast.clone();
             let hash = (self.fishing.state.fish_seed as u64 ^ spot(cast.at) as u64 ^ age.to_bits())
                 .rotate_left(19);
             let level = self.fishing_level(actor);
             let mut rng = Rng::new(hash);
-            let gear = rod.mod_data().unwrap_or_default();
             let available = self.fishing.schools.fish_at(&self.fishing.state, cast.at, minute);
-            let name = if available == 0 || hash % 11 == 0 {
-                "Base.FishingTrash"
+            let species = if available == 0 || hash % 11 == 0 {
+                None
             } else {
-                let lure = gear.get_str("fishing_Lure").unwrap_or("");
+                let lure = cast.lure.as_deref().unwrap_or("");
                 self.fishing.select_species(lure, level, cast.engaged_at.is_some(), &mut rng)
-                    .unwrap_or("Base.FishingTrash")
             };
-            let Some(registry) = self.inventory.catalog().lookup(name) else {
+            let trash = species.is_none();
+            // The installed 42.23 pool still lists WaterBottleEmpty, a model
+            // without an item script. Roll uniformly among resolvable items.
+            let catalog = self.inventory.catalog();
+            let name = species.or_else(|| {
+                let mut pool = self.fishing.trash_items.iter()
+                    .filter(|item| catalog.lookup(item).is_some());
+                let count = pool.clone().count();
+                if count == 0 { return None }
+                pool.nth(rng.below(count as u32) as usize).map(String::as_str)
+            });
+            let Some((name, registry)) = name.and_then(|n| catalog.lookup(n).map(|id| (n, id))) else {
                 if let Some(cast) = self.fishing.active.get_mut(&actor) {
                     cast.catch_at = age + 0.01;
+                    cast.accelerated_at = None;
                 }
                 continue;
             };
@@ -882,11 +982,9 @@ impl Game {
             let Some(mut fish) = self.inventory.build_item(registry, id) else {
                 continue;
             };
-            let trash = name == "Base.FishingTrash";
             let mut length = 1.0;
             if !trash {
-                let near_shore = (-7..=7).any(|x| (-7..=7).any(|y|
-                    !self.water_tile((cast.at.0 + x, cast.at.1 + y, 0))));
+                let near_shore = self.near_fishing_shore(cast.at);
                 let Some(sized) = self.fishing.size_item(self.inventory.catalog(), name, &fish,
                     Some((level, near_shore)), &mut rng) else { continue };
                 (fish, length) = sized;
@@ -905,6 +1003,7 @@ impl Game {
                 .get_mut(&actor)
                 .expect("active fishing cast");
             current.offer = Some(fish.clone());
+            current.trash = trash;
             current.bite_at = Some(age);
             let fields = vec![
                 field("timer", Value::Number(0.0)),
@@ -915,9 +1014,12 @@ impl Game {
                 field("dx", Value::Number(0.0)),
                 field("dy", Value::Number(0.0)),
             ];
-            let mut body = packet(cast.id, 2, actor, CAST_DURATION, CAST | FISH);
-            put_i32(&mut body, cast.rod);
-            put_pos(&mut body, cast.at);
+            let first = cast.bite_at.is_none();
+            let mut body = packet(cast.id, 2, actor, CAST_DURATION, if first { CAST | FISH } else { FISH });
+            if first {
+                put_i32(&mut body, cast.rod);
+                put_pos(&mut body, cast.at);
+            }
             body.push(1);
             table::write_save(&fields, &mut body);
             put_i32(&mut body, fish.as_bytes().len() as i32);
@@ -995,10 +1097,9 @@ impl Game {
                     Operation::Pickup {
                         rod: cast.rod,
                         fish: fish.id(),
-                        drop: false,
+                        deadline: None,
                     },
-                    if lua_number(&fish.mod_data().unwrap_or_default(), "fishing_FishSize")
-                        .is_some()
+                    if fish.mod_data().is_some_and(|data| data.get_str("fishing_FishHandItem").is_some())
                     {
                         267
                     } else {
@@ -1138,135 +1239,7 @@ impl Game {
                 return self.change_rod_lure(actor, rod, Some(lure))
             }
             Operation::RemoveLure(rod) => return self.change_rod_lure(actor, rod, None),
-            Operation::Pickup { rod, fish, drop } => {
-                let cast = self
-                    .fishing
-                    .active
-                    .get(&actor)
-                    .cloned()
-                    .ok_or("cast is gone")?;
-                let record = cast.offer.ok_or("catch is gone")?;
-                let xp = record
-                    .mod_data()
-                    .and_then(|data| lua_number(&data, "fishing_FishSize"))
-                    .map_or(1.0, |size| (2.0 * size) as f32);
-                let minute = self.fishing_minutes();
-                let real_fish = self.inventory.catalog().lookup("Base.FishingTrash")
-                    != Some(record.registry_id());
-                if real_fish
-                    && self
-                        .fishing
-                        .schools
-                        .fish_at(&self.fishing.state, cast.at, minute)
-                        <= 0
-                {
-                    return Err("school was depleted before the catch finished");
-                }
-                if cast.rod != rod
-                    || record.id() != fish
-                    || cast.engaged_at.is_none()
-                    || !self.within_cast_reach(actor, cast.at, cast.reach)
-                {
-                    return Err("catch no longer valid");
-                }
-                let item = self
-                    .held_fishing_rod(actor, rod)
-                    .ok_or("the fishing rod is unavailable")?;
-                let mut data = item.mod_data().ok_or("missing rod gear")?;
-                // FishingRod.damageLine handles wear under tension. Trash never consumes bait.
-                let level = self.fishing_level(actor) as u32;
-                let mut rng = Rng::new(fish as u64 ^ cast.catch_at.to_bits());
-                let consumed = real_fish && data.get_str("fishing_Lure").is_some_and(|lure| {
-                    if self.fishing.lures.get(lure).is_some_and(|lure| lure.artificial) {
-                        rng.below(30 * (level + 1)) == 0
-                    } else {
-                        rng.below(20) > level
-                    }
-                });
-                if consumed {
-                    data.0.retain(
-                        |(key, _)| !matches!(key, LuaValue::Str(text) if text == "fishing_Lure"),
-                    );
-                }
-                let updated = item.with_mod_data(&data).ok_or("invalid rod mod data")?;
-                let container = ContainerId::PlayerInventory { player: actor };
-                edits.push(ItemEdit {
-                    container: container.clone(),
-                    remove: Some(rod),
-                    insert: Some(updated),
-                });
-                let ground = if drop {
-                    let at = self
-                        .positions
-                        .get(&actor)
-                        .and_then(|&(x, y, z)| position_square([x, y, z]))
-                        .filter(|&at| self.house_interaction_allowed(actor, at.0, at.1))
-                        .ok_or("catch cannot be dropped here")?;
-                    let floor = ContainerId::Floor {
-                        x: at.0,
-                        y: at.1,
-                        z: at.2 as i8,
-                        squares: Vec::new(),
-                    };
-                    let base = self
-                        .inventory
-                        .ground_objects(at.0, at.1, at.2)
-                        .ok_or("no floor for catch")?;
-                    let count = self
-                        .inventory
-                        .items_in(&floor)
-                        .map_err(|_| "invalid floor")?
-                        .len();
-                    let payload = super::ground_add_packet(
-                        self.inventory.world_hours(),
-                        at.0,
-                        at.1,
-                        at.2,
-                        (base + count) as i32,
-                        (0.5, 0.5, 0.0),
-                        record.clone(),
-                    );
-                    edits.push(ItemEdit {
-                        container: floor,
-                        remove: None,
-                        insert: Some(record),
-                    });
-                    Some((at, payload))
-                } else {
-                    edits.push(ItemEdit {
-                        container,
-                        remove: None,
-                        insert: Some(record),
-                    });
-                    None
-                };
-                let mut state = self.fishing.state.clone();
-                let school = real_fish.then(|| Schools::catch(&mut state, cast.at, minute));
-                let (body, write) = self.fishing_xp(actor, xp)?;
-                self.inventory
-                    .apply_item_edits(&edits, vec![state_write(&state)?, write])
-                    .map_err(|_| "catch commit failed")?;
-                // Keep the live rod instance. Only the server inventory needs
-                // the saved item replacement. The stock command clears its bait.
-                edits.remove(0);
-                if consumed {
-                    self.publish_lure_consumed(actor, rod);
-                }
-                self.fishing.state = state;
-                if let Some(index) = school {
-                    self.fishing
-                        .schools
-                        .cache_catch(self.fishing.state.fish_seed, index, cast.at);
-                    self.publish_fishing_school(index);
-                }
-                self.publish_fishing_xp(actor, body);
-                self.fishing.active.remove(&actor);
-                if let Some((at, body)) = ground {
-                    // Floor changes use the live world-object stream, not an inventory add.
-                    edits.pop();
-                    self.announce_m8_square(at, PacketType::AddItemToMap, body);
-                }
-            }
+            Operation::Pickup { .. } => return Err("pickup uses its own animation event"),
             Operation::Place(at, sprite, item) => {
                 self.check_net_site(actor, at)?;
                 if self.fishing.nets.contains_key(&at)
@@ -1388,11 +1361,156 @@ impl Game {
         Ok(())
     }
 
-    pub(super) fn cancel_fishing_pickup(&mut self, actor: i16, mut job: Job) {
-        if let Operation::Pickup { ref mut drop, .. } = job.operation {
-            *drop = true;
-            let _ = self.finish_fishing_action(actor, job);
+    pub(super) fn advance_fishing_pickup(
+        &mut self, actor: i16, job: &mut Job, now: u64,
+    ) -> Option<Result<Option<u64>, Reject>> {
+        let Operation::Pickup { rod, fish, deadline } = &mut job.operation else { return None };
+        let Some(end) = *deadline else { return Some(Ok(None)) };
+        Some(self.commit_catch(actor, *rod, *fish, false).map(|()| {
+            // The remaining animation is presentation only. Cancellation
+            // or a newer cast must never create a second ground copy.
+            *deadline = None;
+            end.checked_sub(now).filter(|&remaining| remaining > 0)
+        }))
+    }
+
+    pub(super) fn cancel_fishing_pickup(&mut self, actor: i16, job: Job) {
+        if let Operation::Pickup { rod, fish, deadline: Some(_) } = job.operation {
+            let _ = self.commit_catch(actor, rod, fish, true);
         }
+    }
+
+    fn commit_catch(&mut self, actor: i16, rod: i32, fish: i32, drop: bool) -> Result<(), Reject> {
+        if self.dead.contains(&actor) {
+            return Err(Reject::Unsupported("actor is dead"));
+        }
+        let mut edits = Vec::new();
+        let cast = self
+            .fishing
+            .active
+            .get(&actor)
+            .cloned()
+            .ok_or(Reject::Unsupported("cast is gone"))?;
+        let record = cast.offer.ok_or(Reject::Unsupported("catch is gone"))?;
+        let xp = record
+            .mod_data()
+            .and_then(|data| lua_number(&data, "fishing_FishSize"))
+            .map_or(1.0, |size| (2.0 * size) as f32);
+        let minute = self.fishing_minutes();
+        let real_fish = !cast.trash;
+        if real_fish
+            && self
+                .fishing
+                .schools
+                .fish_at(&self.fishing.state, cast.at, minute)
+                <= 0
+        {
+            return Err(Reject::Unsupported("school was depleted before the catch finished"));
+        }
+        if cast.rod != rod
+            || record.id() != fish
+            || cast.engaged_at.is_none()
+            || !self.within_cast_reach(actor, cast.at, cast.reach)
+        {
+            return Err(Reject::Unsupported("catch no longer valid"));
+        }
+        let item = self
+            .held_fishing_rod(actor, rod)
+            .ok_or(Reject::Unsupported("the fishing rod is unavailable"))?;
+        let mut data = item.mod_data().ok_or(Reject::Unsupported("missing rod gear"))?;
+        // FishingRod.damageLine handles wear under tension. Trash never consumes bait.
+        let level = self.fishing_level(actor) as u32;
+        let mut rng = Rng::new(fish as u64 ^ cast.catch_at.to_bits());
+        let consumed = real_fish && data.get_str("fishing_Lure").is_some_and(|lure| {
+            if self.fishing.lures.get(lure).is_some_and(|lure| lure.artificial) {
+                rng.below(30 * (level + 1)) == 0
+            } else {
+                rng.below(20) > level
+            }
+        });
+        if consumed {
+            data.0.retain(
+                |(key, _)| !matches!(key, LuaValue::Str(text) if text == "fishing_Lure"),
+            );
+        }
+        let updated = item.with_mod_data(&data).ok_or(Reject::Unsupported("invalid rod mod data"))?;
+        let container = ContainerId::PlayerInventory { player: actor };
+        edits.push(ItemEdit {
+            container: container.clone(),
+            remove: Some(rod),
+            insert: Some(updated),
+        });
+        let ground = if drop {
+            let at = self
+                .positions
+                .get(&actor)
+                .and_then(|&(x, y, z)| position_square([x, y, z]))
+                .filter(|&at| self.house_interaction_allowed(actor, at.0, at.1))
+                .ok_or(Reject::Unsupported("catch cannot be dropped here"))?;
+            let floor = ContainerId::Floor {
+                x: at.0,
+                y: at.1,
+                z: at.2 as i8,
+                squares: Vec::new(),
+            };
+            let base = self
+                .inventory
+                .ground_objects(at.0, at.1, at.2)
+                .ok_or(Reject::Unsupported("no floor for catch"))?;
+            let count = self
+                .inventory
+                .items_in(&floor)?
+                .len();
+            let payload = super::ground_add_packet(
+                self.inventory.world_hours(),
+                at.0,
+                at.1,
+                at.2,
+                (base + count) as i32,
+                (0.5, 0.5, 0.0),
+                record.clone(),
+            );
+            edits.push(ItemEdit {
+                container: floor,
+                remove: None,
+                insert: Some(record),
+            });
+            Some((at, payload))
+        } else {
+            edits.push(ItemEdit {
+                container,
+                remove: None,
+                insert: Some(record),
+            });
+            None
+        };
+        let mut state = self.fishing.state.clone();
+        let school = real_fish.then(|| Schools::catch(&mut state, cast.at, minute));
+        let (body, write) = self.fishing_xp(actor, xp).map_err(Reject::Unsupported)?;
+        self.inventory
+            .apply_item_edits(&edits, vec![state_write(&state).map_err(Reject::Unsupported)?, write])?;
+        // Keep the live rod instance. Only the server inventory needs
+        // the saved item replacement. The stock command clears its bait.
+        edits.remove(0);
+        if consumed {
+            self.publish_lure_consumed(actor, rod);
+        }
+        self.fishing.state = state;
+        if let Some(index) = school {
+            self.fishing
+                .schools
+                .cache_catch(self.fishing.state.fish_seed, index, cast.at);
+            self.publish_fishing_school(index);
+        }
+        self.publish_fishing_xp(actor, body);
+        self.fishing.active.remove(&actor);
+        if let Some((at, body)) = ground {
+            // Floor changes use the live world-object stream, not an inventory add.
+            edits.pop();
+            self.announce_m8_square(at, PacketType::AddItemToMap, body);
+        }
+        self.publish_item_edits(actor, edits);
+        Ok(())
     }
 
     fn add_fishing_chum(&mut self, actor: i16, at: At, item: ItemRef) -> Result<(), &'static str> {
@@ -1903,10 +2021,182 @@ mod tests {
     }
 
     #[test]
-    fn immediate_bite_reels_and_publishes_the_generated_catch_once() {
+    fn fishing_power_requires_current_permission_and_retries_missed_nibbles() {
+        let media = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets");
+        let data = nec_game::GameData::load(&media, "Muldraugh, KY").unwrap();
+        let (store, fail) = nec_game::fixtures::store_with_failure_injection(Box::new(MemoryStore::new()));
+        let mut game = Game::new(data.inventory(store, 20));
+        game.set_world(data.world.clone());
+        game.load_fishing(Some(&media), 20).unwrap();
+        game.console_command("adduser angler necrod-fixture");
+        let login = nec_proto::Login {
+            username: "angler".into(),
+            password: crate::game::services::FIXTURE_VERIFIER.into(),
+            client_version: "42.23.0".into(),
+            auth_type: 1,
+        };
+        game.login_account(1, "127.0.0.1".parse().unwrap(), &login).unwrap();
+        let bag = equip_captured_rod(&mut game);
+        game.player_ready(1, (10723.5, 9250.5, 0.));
+        game.mark_services_joined(1);
+        let (cast, reel, pickup) = stock_rod_requests();
+        let enable = |g: &mut Game| g.on_role_packet(1, PacketType::Cheats, &[0, 0, 0, 0, 0, 1, 8]);
+        let start = |g: &mut Game| g.on_fishing_packet(1, PacketType::FishingAction, &cast, None);
+        game.world_age = 0.0;
+        enable(&mut game);
+        start(&mut game);
+        assert!(game.fishing.active[&1].accelerated_at.is_none());
+        game.stop_fishing(1);
+        game.console_command("setrole angler admin");
+        assert!(!game.player_fishing_cheat(1));
+        enable(&mut game);
+        start(&mut game);
+        let due = game.fishing.active[&1].accelerated_at.unwrap();
+        assert_eq!(due, game.world_age + 185. / (120. * game.sandbox.minutes_per_day()));
+        game.console_command("setrole angler user");
+        game.world_age = due;
+        game.tick_fishing();
+        assert!(game.fishing.active[&1].offer.is_none());
+        game.stop_fishing(1);
+        game.console_command("setrole angler admin");
+        enable(&mut game);
+        start(&mut game);
+        game.world_age = game.fishing.active[&1].accelerated_at.unwrap() - 0.00001;
+        game.tick_fishing();
+        assert!(game.fishing.active[&1].offer.is_none());
+        // Use the ordinary school and generated item. Advance just past the deadline.
+        for _ in 0..50 {
+            game.world_age += 0.00002;
+            game.tick_fishing();
+            let active = game.fishing.active.get_mut(&1).unwrap();
+            if active.offer.is_some() && !active.trash {
+                break;
+            }
+            active.offer = None;
+        }
+        let active = &game.fishing.active[&1];
+        assert!(!active.trash);
+        let fish = active.offer.as_ref().unwrap().id();
+        let rod = active.rod;
+        game.world_age += game.fishing_hours(360.0);
+        game.outbox.clear();
+        fail();
+        game.tick_fishing();
+        assert!(game.fishing.active[&1].offer.is_some());
+        assert!(game.outbox.iter().all(|m| m.kind != PacketType::FishingAction));
+        game.on_fishing_packet(1, PacketType::FishingAction, &reel, None);
+        assert!(game.fishing.active[&1].engaged_at.is_none());
+        game.tick_fishing();
+        let active = &game.fishing.active[&1];
+        assert!(active.offer.is_none());
+        let retry = active.accelerated_at.unwrap();
+        assert!(retry > game.world_age);
+        assert!(game.outbox.iter().any(|m| m.kind == PacketType::FishingAction
+            && m.target == Target::Player(1) && m.payload[12..] == [FISH, 0]));
+        assert!(game.own_inventory_item(1, &bag, rod).unwrap().mod_data().unwrap()
+            .get_str("fishing_Lure").is_none());
+        game.on_net_timed_action("127.0.0.1:16261".parse().unwrap(), 1, &pickup);
+        assert!(game.own_inventory_item(1, &bag, fish).is_none());
+        game.world_age = retry;
+        game.tick_fishing();
+        assert_ne!(game.fishing.active[&1].offer.as_ref().unwrap().id(), fish);
+        assert!(game.outbox.iter().any(|m| m.kind == PacketType::FishingAction
+            && m.payload[12..14] == [FISH, 1]));
+        game.on_fishing_packet(1, PacketType::FishingAction, &reel, None);
+        game.world_age += game.fishing_hours(400.);
+        game.tick_fishing();
+        assert!(game.fishing.active[&1].engaged_at.is_some());
+    }
+
+    #[test]
+    fn stock_trash_uses_installed_pool_and_does_not_spend_bait_or_deplete_school() {
         let media = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets");
         let data = nec_game::GameData::load(&media, "Muldraugh, KY").unwrap();
         let mut game = Game::new(data.inventory(Box::new(MemoryStore::new()), 20));
+        game.set_world(data.world.clone());
+        game.load_fishing(Some(&media), 20).unwrap();
+        assert_eq!(game.fishing.trash_items.len(), 5);
+        let missing: Vec<_> = game.fishing.trash_items.iter()
+            .filter(|name| game.inventory.catalog().lookup(name).is_none())
+            .map(String::as_str).collect();
+        assert_eq!(missing, ["Base.WaterBottleEmpty"]);
+        let bag = equip_captured_rod(&mut game);
+        let (cast, reel, pickup) = stock_rod_requests();
+        game.world_age = 0.;
+        game.on_fishing_packet(1, PacketType::FishingAction, &cast, None);
+        let active = game.fishing.active.get_mut(&1).unwrap();
+        active.lure = None; // no eligible species for this bobber
+        let rod = active.rod;
+        game.world_age = active.catch_at;
+        game.tick_fishing();
+        assert!(game.fishing.active[&1].trash);
+        let fish = game.fishing.active[&1].offer.as_ref().unwrap().clone();
+        let name = &game.inventory.catalog().info(fish.registry_id()).unwrap().full_type;
+        assert!(game.fishing.trash_items.contains(name));
+        let before = serde_json::to_vec(&game.fishing.state.schools).unwrap();
+        game.on_fishing_packet(1, PacketType::FishingAction, &reel, None);
+        game.on_net_timed_action("127.0.0.1:16261".parse().unwrap(), 1, &pickup);
+        let due = game.timed.iter().find(|job| job.online_id == 1).unwrap().due_ms;
+        game.finish_after_animals(due - 1);
+        assert!(game.own_inventory_item(1, &bag, fish.id()).is_none());
+        game.finish_after_animals(due);
+        assert!(game.own_inventory_item(1, &bag, fish.id()).is_some());
+        assert!(game.timed.iter().any(|a| a.online_id == 1 && a.due_ms > due));
+        game.stop_timed_actions(1, None);
+        assert!(!game.outbox.iter().any(|m| m.kind == PacketType::AddItemToMap));
+        assert!(game.own_inventory_item(1, &bag, fish.id()).is_some());
+        assert_eq!(game.own_inventory_item(1, &bag, rod).unwrap().mod_data().unwrap()
+            .get_str("fishing_Lure"), Some("Base.Worm"));
+        assert_eq!(serde_json::to_vec(&game.fishing.state.schools).unwrap(), before);
+    }
+
+    #[test]
+    fn stopping_before_the_pickup_event_drops_one_catch_only() {
+        let media = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets");
+        let data = nec_game::GameData::load(&media, "Muldraugh, KY").unwrap();
+        let mut game = Game::new(data.inventory(Box::new(MemoryStore::new()), 20));
+        game.set_world(data.world.clone());
+        game.load_fishing(Some(&media), 20).unwrap();
+        let bag = equip_captured_rod(&mut game);
+        let (cast, reel, pickup) = stock_rod_requests();
+        game.on_fishing_packet(1, PacketType::FishingAction, &cast, None);
+        game.world_age = game.fishing.active[&1].catch_at;
+        game.tick_fishing();
+        let id = game.fishing.active[&1].offer.as_ref().unwrap().id();
+        game.on_fishing_packet(1, PacketType::FishingAction, &reel, None);
+        let peer = "127.0.0.1:16261".parse().unwrap();
+        game.on_net_timed_action(peer, 1, &pickup);
+        let due = game.timed.iter().find(|job| job.online_id == 1).unwrap().due_ms;
+        game.finish_after_animals(due - 1);
+        game.stop_timed_actions(1, None);
+        game.stop_timed_actions(1, None);
+        game.on_net_timed_action(peer, 1, &pickup);
+        game.finish_after_animals(due + 2000);
+        let floor = ContainerId::Floor { x: 10723, y: 9250, z: 0, squares: vec![] };
+        assert_eq!(game.inventory.items_in(&floor).unwrap().iter().filter(|i| i.id() == id).count(), 1);
+        assert!(game.own_inventory_item(1, &bag, id).is_none());
+        assert!(!game.fishing.active.contains_key(&1));
+    }
+
+    #[test]
+    fn pickup_events_round_up_to_stock_ticks_and_never_exceed_done() {
+        let mut job = Job {
+            operation: Operation::Pickup { rod: 1, fish: 2, deadline: None },
+            duration: 5340,
+        };
+        assert_eq!(job.start(1000, 5340), 4300);
+        assert_eq!(job.start(1000, 20), 20);
+        job.duration = 3740;
+        assert_eq!(job.start(1000, 3740), 2700);
+        assert_eq!(job.start(1000, 20), 20);
+    }
+
+    #[test]
+    fn immediate_bite_reels_and_publishes_the_generated_catch_once() {
+        let media = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets");
+        let data = nec_game::GameData::load(&media, "Muldraugh, KY").unwrap();
+        let (store, fail) = nec_game::fixtures::store_with_failure_injection(Box::new(MemoryStore::new()));
+        let mut game = Game::new(data.inventory(store, 20));
         game.set_world(data.world.clone());
         game.load_fishing(Some(&media), 20).unwrap();
         let bag = equip_captured_rod(&mut game);
@@ -1937,9 +2227,18 @@ mod tests {
         game.on_fishing_packet(1, PacketType::FishingAction, &reel, None);
         assert!(game.fishing.active[&1].engaged_at.is_some());
         game.on_net_timed_action(peer, 1, &pickup);
-        assert!(game.timed.iter().any(|job| job.online_id == 1));
-        game.skew_ms = 6_000;
-        game.tick();
+        let due = game.timed.iter().find(|job| job.online_id == 1).unwrap().due_ms;
+        game.finish_after_animals(due - 1);
+        fail();
+        game.finish_after_animals(due);
+        assert!(game.fishing.active.contains_key(&1));
+        assert!(game.own_inventory_item(1, &bag, offered.id()).is_none());
+        assert_eq!(game.bodies[&1].condition.fishing_xp, 0.0);
+        game.finish_after_animals(due + 100);
+        assert!(game.own_inventory_item(1, &bag, offered.id()).is_some());
+        assert!(game.timed.iter().any(|a| a.online_id == 1 && a.due_ms > due));
+        game.finish_after_animals(due + 1300);
+        assert!(!game.timed.iter().any(|a| a.online_id == 1));
         let items = game.inventory.items_in(&bag).unwrap();
         assert_eq!(items.len(), 2);
         let caught = items.iter().find(|i| i.id() == offered.id()).unwrap();
@@ -1969,10 +2268,7 @@ mod tests {
 
     #[test]
     fn captured_stock_reel_and_nil_fish_pass_through_authoritative_pickup_once() {
-        let media = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../Client/media");
-        if !media.is_dir() {
-            return;
-        }
+        let media = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets");
         let data = nec_game::GameData::load(&media, "Muldraugh, KY").unwrap();
         let mut game = Game::new(data.inventory(Box::new(MemoryStore::new()), 29));
         game.set_world(data.world.clone());
@@ -2145,10 +2441,7 @@ mod tests {
 
     #[test]
     fn native_fishing_net_and_chum_use_live_object_and_stock_school_keys() {
-        let media = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../Client/media");
-        if !media.is_dir() {
-            return;
-        }
+        let media = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets");
         let data = nec_game::GameData::load(&media, "Muldraugh, KY").unwrap();
         let mut game = Game::new(data.inventory(Box::new(MemoryStore::new()), 29));
         game.set_world(data.world.clone());
@@ -2358,10 +2651,7 @@ mod tests {
 
     #[test]
     fn native_rod_bait_is_committed_once_and_stock_receives_live_lure_changes() {
-        let media = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../Client/media");
-        if !media.is_dir() {
-            return;
-        }
+        let media = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets");
         let scripts = nec_game::scripts::scan(&media.join("scripts")).unwrap();
         let inventory = Inventory::new(
             Box::new(nec_game::fixtures::FakeMap),
@@ -2471,8 +2761,11 @@ mod tests {
                 at,
                 reach: 19.0,
                 catch_at: game.world_age,
+                accelerated_at: None,
+                lure: None,
                 expires: game.world_age + 1.0,
                 offer: None,
+                trash: false,
                 bite_at: None,
                 engaged_at: None,
             },

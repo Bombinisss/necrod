@@ -1,5 +1,6 @@
 use super::{consumption, refused, Game, ItemEdit, ItemRef, ObjectRef, Reject};
 use nec_game::{body_damage::coverage, scripts::ItemScript};
+use nec_world::map::SurfaceMark;
 use nec_proto::{
     classes::ClothingTail,
     health::WETNESS,
@@ -11,12 +12,13 @@ use nec_proto::{
 #[cfg(test)]
 mod tests;
 
-pub(in crate::game) const TOWEL_STEP_MS: u64 = 200;
+const TOWEL_STEP_MS: u64 = 200;
 const CLEANER_PER_STAIN: f32 = 0.0999;
+const GRAFFITI_PETROL: f32 = 1.24999;
 
 #[derive(Debug, Clone, PartialEq)]
 enum Kind {
-    CleanBlood((i32, i32, i32), ItemRef),
+    CleanSurface((i32, i32, i32), ItemRef, SurfaceMark),
     Wring(ItemRef),
     WashClothing {
         item: ItemRef,
@@ -37,12 +39,17 @@ impl Job {
     pub(in crate::game) fn handles(kind: &str) -> bool {
         matches!(
             kind,
-            "ISCleanBlood" | "ISWringClothing" | "ISWashClothing" | "ISWashYourself" | "ISDryMyself"
+            "ISCleanBlood" | "ISCleanGraffiti" | "ISWringClothing" | "ISWashClothing" | "ISWashYourself" | "ISDryMyself"
         )
     }
 
     pub(in crate::game) fn is_towel(&self) -> bool {
         matches!(self.kind, Kind::Towel(_))
+    }
+
+    pub(in crate::game) fn start_towel(&mut self, duration: i64) -> u64 {
+        self.duration = duration;
+        duration.clamp(0, TOWEL_STEP_MS as i64) as u64
     }
 
     pub(in crate::game) fn adjusts_own_duration(&self) -> bool {
@@ -67,7 +74,7 @@ impl Game {
         if !self.bodies.contains_key(&actor) || self.dead.contains(&actor) {
             return Err("laundry action requires a living player");
         }
-        if request.kind == "ISCleanBlood" {
+        if matches!(request.kind.as_str(), "ISCleanBlood" | "ISCleanGraffiti") {
             let Some(Argument::Square(x, y, z)) = Argument::named(&args, "square") else {
                 return Err("missing cleaning square");
             };
@@ -77,8 +84,9 @@ impl Game {
             let at = (*x, *y, i32::from(*z));
             let mut cleaner = ItemRef { container: container.clone(), id: *id };
             self.resolve_container_player(actor, &mut cleaner.container);
-            self.clean_blood_item(actor, at, &cleaner).map_err(|_| "invalid cleaning supplies or square")?;
-            return Ok(Job { duration: 150 * DURATION_UNIT_MS, kind: Kind::CleanBlood(at, cleaner) });
+            let mark = if request.kind == "ISCleanGraffiti" { SurfaceMark::Graffiti } else { SurfaceMark::Grime };
+            self.cleaning_item(actor, at, &cleaner, mark).map_err(|_| "invalid cleaning supplies or square")?;
+            return Ok(Job { duration: 150 * DURATION_UNIT_MS, kind: Kind::CleanSurface(at, cleaner, mark) });
         }
         if request.kind == "ISWashYourself" {
             let Some(Argument::Object(sink)) = Argument::named(&args, "sink") else {
@@ -170,17 +178,35 @@ impl Game {
         })
     }
 
-    fn clean_blood_item(
+    fn has_petrol_supply(&self, items: &[ItemRecord]) -> bool {
+        items.iter().any(|item| {
+            self.inventory_fluid(item).is_some_and(|fluid| {
+                fluid.reported_amount() >= GRAFFITI_PETROL
+                    && fluid.ingredients().any(|(name, amount)| name == Some("Petrol") && amount > 0.0)
+            }) || item.bag().is_some_and(|bag| self.has_petrol_supply(&bag.contents.items))
+        })
+    }
+
+    fn cleaning_item(
         &mut self,
         actor: i16,
         at: (i32, i32, i32),
         cleaner: &ItemRef,
+        mark: SurfaceMark,
     ) -> Result<(ItemRecord, nec_proto::fluid::FluidContainer), Reject> {
         // ISCleanBlood checks the main inventory for the tool and allows a nested cleaner.
         if !self.near_site(actor, at, 3.0) || !self.house_interaction_allowed(actor, at.0, at.1)
-            || self.site(at).is_none()
         {
             return Err(Reject::Unsupported("cleaning square is unavailable"));
+        }
+        let square = self.site(at).ok_or(Reject::NotInSource)?;
+        if mark == SurfaceMark::Graffiti {
+            let tiles = self.map.as_ref().ok_or(Reject::NotInSource)?.tiles();
+            if !square.floor_overlays.iter().chain(&square.object_attachments)
+                .any(|(_, sprites)| sprites.iter().any(|&sprite| tiles.is_graffiti(sprite)))
+            {
+                return Err(Reject::NotInSource);
+            }
         }
         let items = self.inventory.items_in(&ContainerId::PlayerInventory { player: actor })?;
         if !items.iter().any(|item| item.condition() != Some(0)
@@ -193,12 +219,26 @@ impl Game {
         let item = self.own_inventory_item(actor, &cleaner.container, cleaner.id)
             .ok_or(Reject::NotInSource)?;
         let mut fluid = self.inventory_fluid(&item).ok_or(Reject::NotInSource)?;
-        if !fluid.ingredients().any(|(name, amount)| amount > 0.0
-            && matches!(name, Some("Bleach" | "CleaningLiquid")))
-        {
-            return Err(Reject::NotInSource);
-        }
-        fluid.consume(0.24999).ok_or(Reject::NotInSource)?;
+        match mark {
+            SurfaceMark::Grime => {
+                if !fluid.ingredients().any(|(name, amount)| amount > 0.0
+                    && matches!(name, Some("Bleach" | "CleaningLiquid")))
+                {
+                    return Err(Reject::NotInSource);
+                }
+                fluid.consume(0.24999)
+            }
+            SurfaceMark::Graffiti => {
+                // isValid searches recursively for a qualifying supply. The menu
+                // selects the first petrol bottle, which may be smaller than that.
+                if !fluid.ingredients().any(|(name, amount)| name == Some("Petrol") && amount > 0.0)
+                    || (fluid.reported_amount() < GRAFFITI_PETROL && !self.has_petrol_supply(&items))
+                {
+                    return Err(Reject::NotInSource);
+                }
+                fluid.adjust_amount(fluid.reported_amount() - GRAFFITI_PETROL)
+            }
+        }.ok_or(Reject::NotInSource)?;
         let changed = fluid.write_item(&item).ok_or(Reject::NotInSource)?;
         Ok((changed, fluid))
     }
@@ -212,18 +252,29 @@ impl Game {
             return Err(Reject::NotInSource);
         }
         match &job.kind {
-            Kind::CleanBlood(at, cleaner) => {
-                let (item, fluid) = self.clean_blood_item(actor, *at, cleaner)?;
+            Kind::CleanSurface(at, cleaner, mark) => {
+                let (item, fluid) = self.cleaning_item(actor, *at, cleaner, *mark)?;
                 let info = self.inventory.catalog().info(item.registry_id()).ok_or(Reject::NotInSource)?;
-                let (packet, payload) = consumption::fluid_item_update(
-                    actor, &cleaner.container, &item, &info.script, &fluid,
-                );
-                let mut writes = self.remove_blood_writes(*at, false);
-                let grime = self.stage_grime_cleanup(*at, &mut writes)?;
+                let (packet, payload, mut writes) = match mark {
+                    SurfaceMark::Grime => {
+                        let (packet, payload) = consumption::fluid_item_update(
+                            actor, &cleaner.container, &item, &info.script, &fluid,
+                        );
+                        (packet, payload, self.remove_blood_writes(*at, false))
+                    }
+                    SurfaceMark::Graffiti => (
+                        nec_proto::PacketType::ItemStats,
+                        consumption::item_stats(&cleaner.container, &item, &info.script),
+                        Vec::new(),
+                    ),
+                };
+                let changes = self.stage_surface_cleanup(*at, *mark, &mut writes)?;
                 self.inventory.apply_item_edits(&[consumption::edited(cleaner.clone(), item)], writes)?;
                 self.push(super::super::Target::Player(actor), packet, payload);
-                self.publish_remove_blood(*at, false);
-                self.publish_grime_cleanup(*at, grime);
+                if *mark == SurfaceMark::Grime {
+                    self.publish_remove_blood(*at, false);
+                }
+                self.publish_surface_cleanup(*at, *mark, changes);
                 Ok(())
             }
             Kind::Wring(reference) => {
@@ -298,7 +349,10 @@ impl Game {
         self.publish_edited_hands(actor, hands);
         self.send_condition(actor);
         self.sync_injury(actor);
-        Ok((uses > 1).then_some(TOWEL_STEP_MS))
+        // ISDryMyself uses a 1 ms event for the instant action. Stock processes
+        // one event per server update, not every elapsed millisecond. Commit a
+        // single use for a short action instead of draining the remaining towel.
+        Ok((uses > 1 && job.duration > TOWEL_STEP_MS as i64).then_some(TOWEL_STEP_MS))
     }
 
     fn laundry_item(&mut self, reference: &ItemRef) -> Result<(ItemRecord, ItemScript), Reject> {

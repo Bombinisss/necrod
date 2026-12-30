@@ -102,7 +102,7 @@ impl Game {
             self.hands.insert(actor, hands);
             self.send_equip(actor, Target::OthersOfPlayer(actor));
         }
-        self.publish_fire_consumption(actor, edits);
+        self.publish_consumed_items(actor, edits);
         Ok(())
     }
 

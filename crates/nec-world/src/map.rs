@@ -260,13 +260,43 @@ pub struct BuildingId {
     pub index: usize,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SurfaceMark {
+    Grime,
+    Graffiti,
+}
+
+impl SurfaceMark {
+    pub fn matches(self, tiles: &crate::TileTable, sprite: i32) -> bool {
+        match self {
+            Self::Grime => tiles.is_grime(sprite),
+            Self::Graffiti => tiles.is_graffiti(sprite),
+        }
+    }
+}
+
 #[derive(Default)]
 struct PanelLayout {
-    cleaned: std::collections::HashSet<(u8, u8, i32)>,
+    editor: Option<Arc<HashMap<(u8, u8, i32), EditorTiles>>>,
+    cleaned: HashMap<(u8, u8, i32), [bool; 2]>,
     floors: HashMap<(u8, u8, i32), i32>,
     dirt_edges: HashMap<(u8, u8, i32), Vec<i32>>,
     revision: usize,
     squares: HashMap<(u8, u8, i32), Vec<u8>>,
+}
+
+#[derive(Clone, Default)]
+struct EditorTiles {
+    added: Vec<i32>,
+    replacements: HashMap<usize, (i32, i32)>,
+}
+
+impl EditorTiles {
+    fn resolve(&self, slot: usize, sprite: i32) -> i32 {
+        self.replacements.get(&slot)
+            .filter(|(original, _)| *original == sprite)
+            .map_or(sprite, |&(_, current)| current)
+    }
 }
 
 mod room_index;
@@ -578,6 +608,37 @@ impl WorldMap {
         }
     }
 
+    /// Brush-created doors and windows use normal map-object state and keys.
+    /// Keep their original slots even after demolition, like the lotpack.
+    pub fn set_editor_tiles(&self, (x, y, z): (i32, i32, i32), sprites: Vec<i32>) {
+        let mut chunks = self.panels.write().unwrap_or_else(|e| e.into_inner());
+        let layout = chunks.entry((x.div_euclid(8), y.div_euclid(8))).or_default();
+        let editor = Arc::make_mut(layout.editor.get_or_insert_with(Default::default));
+        let key = (x.rem_euclid(8) as u8, y.rem_euclid(8) as u8, z);
+        let row = editor.entry(key).or_default();
+        if row.added != sprites {
+            row.added = sprites;
+            layout.revision += 1;
+        }
+    }
+
+    /// Stable import slots survive a neighboring object's removal. A changed
+    /// map with a different source tile must never inherit the old edit.
+    pub fn replace_editor_sprites(&self, edits: &[((i32, i32, i32), usize, i32, i32)]) {
+        let mut chunks = self.panels.write().unwrap_or_else(|e| e.into_inner());
+        for &((x, y, z), slot, original, current) in edits {
+            let layout = chunks.entry((x.div_euclid(8), y.div_euclid(8))).or_default();
+            let editor = Arc::make_mut(layout.editor.get_or_insert_with(Default::default));
+            let row = editor.entry((x.rem_euclid(8) as u8, y.rem_euclid(8) as u8, z)).or_default();
+            if original == current {
+                row.replacements.remove(&slot);
+            } else {
+                row.replacements.insert(slot, (original, current));
+            }
+            layout.revision += 1;
+        }
+    }
+
     /// Remove a constructed landing and invalidate the streamed chunk layout.
     pub fn clear_built_floor(&self, (x, y, z): (i32, i32, i32)) {
         let mut chunks = self.panels.write().unwrap_or_else(|e| e.into_inner());
@@ -611,10 +672,12 @@ impl WorldMap {
         }
     }
 
-    pub fn clean_grime(&self, (x, y, z): (i32, i32, i32)) {
+    pub fn clean_surface(&self, (x, y, z): (i32, i32, i32), mark: SurfaceMark) {
         let mut chunks = self.panels.write().unwrap_or_else(|e| e.into_inner());
         let layout = chunks.entry((x.div_euclid(8), y.div_euclid(8))).or_default();
-        if layout.cleaned.insert((x.rem_euclid(8) as u8, y.rem_euclid(8) as u8, z)) {
+        let flags = layout.cleaned.entry((x.rem_euclid(8) as u8, y.rem_euclid(8) as u8, z)).or_default();
+        if !flags[mark as usize] {
+            flags[mark as usize] = true;
             layout.revision += 1;
         }
     }
@@ -712,9 +775,12 @@ impl WorldMap {
             }
             if let Some(layout) = chunks.get(&(wx, wy)) {
                 for square in &mut chunk.squares {
-                    if layout.cleaned.contains(&(square.x, square.y, square.z)) {
+                    if let Some(flags) = layout.cleaned.get(&(square.x, square.y, square.z)) {
                         for (_, layers) in square.floor_overlays.iter_mut().chain(&mut square.object_attachments) {
-                            layers.retain(|&id| !self.tiles.is_grime(id));
+                            layers.retain(|&id| {
+                                !(flags[SurfaceMark::Grime as usize] && self.tiles.is_grime(id)
+                                    || flags[SurfaceMark::Graffiti as usize] && self.tiles.is_graffiti(id))
+                            });
                         }
                         square.object_attachments.retain(|(_, layers)| !layers.is_empty());
                         square.floor_overlays.take_if(|(_, layers)| layers.is_empty());
@@ -815,6 +881,12 @@ impl WorldMap {
     }
 
     fn read_chunk(&self, wx: i32, wy: i32, live: bool, resolve_plants: bool, forest: Option<&ForestLayout>) -> ChunkLookup {
+        let editor = if live {
+            self.panels.read().unwrap_or_else(|e| e.into_inner()).get(&(wx, wy))
+                .and_then(|layout| layout.editor.clone())
+        } else {
+            None
+        };
         let cell_x = wx.div_euclid(CELL_CHUNKS as i32);
         let cell_y = wy.div_euclid(CELL_CHUNKS as i32);
         let cell = match self.cell(cell_x, cell_y) {
@@ -828,6 +900,16 @@ impl WorldMap {
                     return ChunkLookup::NoMap;
                 };
                 let mut chunk = generate(wx, wy);
+                if let Some(editor) = editor {
+                    for sq in &mut chunk.squares {
+                        if let Some(extra) = editor.get(&(sq.x, sq.y, sq.z)) {
+                            sq.sprites.extend_from_slice(&extra.added);
+                            for (i, sprite) in sq.sprites.iter_mut().enumerate() {
+                                *sprite = extra.resolve(i, *sprite);
+                            }
+                        }
+                    }
+                }
                 let removed = self.removed_objects.read().unwrap_or_else(|e| e.into_inner());
                 if let Some(entries) = removed.get(&(wx, wy)) {
                     for sq in &mut chunk.squares {
@@ -963,11 +1045,12 @@ impl WorldMap {
                 let change = generated.and_then(|layout| layout.vegetation.get(&(at.0, at.1)));
                 let ground = generated.and_then(|layout| layout.floors.get(&(at.0, at.1)));
                 let mut next = 0;
+                let edits = editor.as_ref().and_then(|e| e.get(&(square.x, square.y, square.z)));
                 sprites = sprites
                     .into_iter()
                     .enumerate()
                     .filter_map(|(legacy, sprite)| {
-                        let authored = sprite;
+                        let authored = edits.map_or(sprite, |row| row.resolve(legacy, sprite));
                         let sprite = ground.filter(|(source, _)| *source == authored)
                             .map_or(authored, |(_, replacement)| *replacement);
                         // Reuse a replaceable object's slot. Protected foliage
@@ -1124,6 +1207,19 @@ impl WorldMap {
                                 }
                             }
                             moved_plant = Some((from, to));
+                        }
+                    }
+                }
+                // Project after original tile/overlay resolution, before
+                // generated objects (which have their own legacy namespace).
+                if let Some(extra) = edits {
+                    for &sprite in &extra.added {
+                        let slot = sprites.len() + removed_object_indices.len();
+                        let sprite = extra.resolve(slot, sprite);
+                        if removed.iter().any(|e| e.square == at && e.authored_index == slot && e.sprite == sprite) {
+                            removed_object_indices.push(slot);
+                        } else {
+                            sprites.push(sprite);
                         }
                     }
                 }

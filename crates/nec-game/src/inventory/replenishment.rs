@@ -162,6 +162,30 @@ mod tests {
         let before = inv.room_rolls.clone();
         inv.explore_map_storage(&sites).unwrap();
         assert_eq!(inv.room_rolls, before);
+
+        // A refill may be materialized by chunk streaming before the
+        // requester's explicit open. Neither retry should spend extra rolls.
+        let id = ContainerId::ObjectContainer {
+            x: 10639, y: 10267, z: 0, index: 1, container_index: 0,
+        };
+        for item in inv.items_in(&id).unwrap() {
+            inv.remove_item(&id, item.id()).unwrap();
+        }
+        fail_next();
+        assert!(inv.clear_container_explore(&id).is_err());
+        assert_eq!(inv.room_rolls, before);
+        assert!(inv.refill_pending.is_empty());
+        assert!(inv.clear_container_explore(&id).unwrap());
+        assert!(!inv.room_rolls.contains_key(&room));
+        fail_next();
+        assert!(inv.explore_map_storage(&sites).is_err());
+        assert_eq!(inv.refill_pending.len(), 1);
+        assert!(!inv.room_rolls.contains_key(&room));
+        inv.explore_map_storage(&sites).unwrap();
+        assert!(inv.refill_pending.is_empty());
+        let contents = inv.items_in(&id).unwrap();
+        assert_eq!(inv.open_container(&id).unwrap(), contents);
+        assert_eq!(inv.room_rolls[&room].values().sum::<u32>(), 1);
     }
 
     #[test]
@@ -310,7 +334,8 @@ impl Inventory {
                 };
                 if container == 0 && !data.explored {
                     data.explored = true;
-                    self.fill(data, (x, y, z, object, container), 0, &mut batch)?;
+                    let marker = self.refill_marker(&key, &mut batch);
+                    self.fill(data, (x, y, z, object, container), marker, &mut batch)?;
                     fills.insert(key.clone());
                 }
                 rows.push((key, value));

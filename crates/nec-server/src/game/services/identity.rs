@@ -113,7 +113,7 @@ impl Game {
             next.log(&key, "SuspiciousActivity", reason, option, 1);
         }
         if ban {
-            next.banned_users.insert(
+            next.ban_account(
                 key.clone(),
                 Ban {
                     username: actor.to_owned(),
@@ -172,17 +172,38 @@ impl Game {
         let old = self.descriptors.get(&id)?;
         let mut desc = Reader::new(old);
         let mut updated = desc.take(4).ok()?.to_vec();
-        desc.utf().ok()?;
-        desc.utf().ok()?;
+        let old_first = desc.utf().ok()?;
+        let old_last = desc.utf().ok()?;
         put_utf(&mut updated, &first);
         put_utf(&mut updated, &last);
         let torso = desc.utf().ok()?;
         put_utf(&mut updated, &torso);
         updated.extend_from_slice(desc.take(4).ok()?);
-        desc.utf().ok()?;
+        let old_profession = desc.utf().ok()?;
         put_utf(&mut updated, &profession);
         updated.extend_from_slice(desc.take(desc.remaining()).ok()?);
 
+        // ChangePlayerStatsPacket.processStats reports only the last changed
+        // field in its order. Record success only after the linked write.
+        let actor = &self.services.online.get(&sender)?.username;
+        let old_display = self.player_display_name(&target.username);
+        let audit = if muted != target.general_muted {
+            let action = if muted { "Banned" } else { "Allowed" };
+            Some(format!("{actor} {action} {display} from using /all chat"))
+        } else if display != old_display {
+            Some(format!(r#"{actor} Changed display name "{old_display}" to "{display}""#))
+        } else if old_profession.strip_prefix("base:").unwrap_or(&old_profession)
+            != profession.strip_prefix("base:").unwrap_or(&profession)
+        {
+            let label = self.experience.profession_label(&profession);
+            Some(format!("{actor} Changed {display} profession to {label}"))
+        } else if last != old_last {
+            Some(format!("{actor} Changed {display} surname in {last}"))
+        } else if first != old_first {
+            Some(format!("{actor} Changed {display} forename in {first}"))
+        } else {
+            None
+        };
         let mut accounts = self.services.accounts.clone();
         accounts.users.get_mut(&key)?.display_name =
             (!display.is_empty() && display != target.username).then_some(display);
@@ -204,6 +225,9 @@ impl Game {
             return None;
         }
         self.services.accounts = accounts;
+        if let Some(message) = audit {
+            self.append_server_log("admin.log", &message);
+        }
         let online = self.services.online.get_mut(&id)?;
         online.tag = Some((tag, colour));
         online.general_muted = muted;

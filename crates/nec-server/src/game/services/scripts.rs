@@ -397,6 +397,10 @@ mod tests {
                     // load_topology reads both tables into the same startup palette.
                     | "lua/server/BuildingObjects/PaintingReference.lua"
                     | "lua/shared/BuildingObjects/ISPaintMenu.lua"
+                    // load_topology initializes the fence transitions and repair parts.
+                    | "lua/server/Items/BentFences.lua"
+                    | "lua/server/Items/BrokenFences.lua"
+                    | "lua/shared/Moveables/ISMoveableDefinitions.lua"
                     | "lua/server/XpSystem/XPSystem_SkillBook.lua"
                     | "lua/server/Vehicles/ProfessionVehicles.lua"
                     | "lua/shared/Definitions/MakeUpDefinitions.lua"
@@ -416,6 +420,6 @@ mod tests {
             }
         }
         assert_eq!(groups.len(), 19);
-        assert_eq!(counts, [90, 100, 1, 21]);
+        assert_eq!(counts, [90, 100, 1, 24]);
     }
 }

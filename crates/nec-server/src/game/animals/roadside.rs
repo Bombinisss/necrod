@@ -147,13 +147,27 @@ impl Game {
         }
         let dam = layers[rng.below(layers.len() as u32) as usize];
         let time = 2 + rng.below(18) as i32;
+        self.animal_egg(item, dam, time)
+    }
+
+    pub(super) fn animal_egg(
+        &self,
+        item: ItemRecord,
+        dam: &Record,
+        time: i32,
+    ) -> Result<ItemRecord, &'static str> {
         let Some(fertility) = &dam.fertility else {
             return Ok(item);
         };
         let species = &self.animals.species[&dam.kind];
         let layer = species.eggs.as_ref().ok_or("no trailer egg type")?;
         let mut food = item.food().ok_or("trailer egg without food data")?;
-        let genes = Needs::read(dam, false)?;
+        let genes = self
+            .animals
+            .needs
+            .get(&dam.id)
+            .copied()
+            .map_or_else(|| Needs::read(dam, false), Ok)?;
         let size = if genes.small_eggs {
             0.1
         } else {

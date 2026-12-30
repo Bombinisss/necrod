@@ -238,7 +238,48 @@ impl Game {
         Ok(())
     }
 
+    // ISInventoryPage removes each old item separately, clears exploration,
+    // requests the contents via 134, then asks for the server's overlay.
+    pub(super) fn on_container_refill(
+        &mut self, actor: i16, command: &nec_proto::table::Command,
+    ) -> Option<()> {
+        let x = command.integer("x")?;
+        let y = command.integer("y")?;
+        let z = i8::try_from(command.integer("z")?).ok()?;
+        let index = i16::try_from(command.integer("index")?).ok()?;
+        let slot = i16::try_from(command.integer("containerIndex")?).ok()?;
+        let at = (x, y, i32::from(z));
+        if index < 0 || slot < -1 || !self.near_site(actor, at, 2.5) {
+            return None;
+        }
+        let container = ContainerId::ObjectContainer {
+            x, y, z, index, container_index: slot.max(0),
+        };
+        if !self.services.house_container_allowed(actor, &container)
+            || !self.topology.container_allowed(&container, self.map.as_deref())
+            || !self.trough_container_allowed(&container)
+            || !self.laundry_container_allowed(&container)
+        {
+            return None;
+        }
+        match command.verb.as_str() {
+            "clearContainerExplore" if self.has_capability(actor, "AddItem") => {
+                self.inventory.clear_container_explore(&container).ok()?;
+            }
+            "updateOverlaySprite" if self.inventory.is_explored(&container).ok()? => {
+                // Never accept a sprite or an item count from the client.
+                self.storage_overlay(&container, None);
+            }
+            _ => return None,
+        }
+        Some(())
+    }
+
     pub(super) fn update_storage_overlay(&mut self, id: &ContainerId, delta: isize) {
+        self.storage_overlay(id, Some(delta));
+    }
+
+    fn storage_overlay(&mut self, id: &ContainerId, delta: Option<isize>) {
         let ContainerId::ObjectContainer {
             x,
             y,
@@ -264,7 +305,9 @@ impl Game {
                 .name(sprite, sq.room.as_deref(), (x, y, z), n)
         };
         let current = name(count);
-        if current == name(count.saturating_add_signed(-delta)) {
+        if !self.storage_overlays.has(sprite)
+            || delta.is_some_and(|delta| current == name(count.saturating_add_signed(-delta)))
+        {
             return;
         }
         let packet =

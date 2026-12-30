@@ -179,7 +179,14 @@ impl Game {
     }
 
     pub(super) fn night_hutch(&self, at: At, species: &super::Species) -> Option<At> {
-        if self.animals.pens.is_empty() || !self.hutch_roosting(species)
+        if !self.hutch_roosting(species) {
+            return None;
+        }
+        self.connected_hutch(at, species, false)
+    }
+
+    pub(super) fn connected_hutch(&self, at: At, species: &super::Species, allow_closed: bool) -> Option<At> {
+        if self.animals.pens.is_empty()
             || !matches!(species.kind.as_str(), "hen" | "cockerel" | "chick" | "turkeyhen" | "gobblers" | "turkeypoult")
         {
             return None;
@@ -188,10 +195,55 @@ impl Game {
         let group = component(&self.animals.pens, id);
         self.hutch_sites().filter(|&host| {
             group.iter().any(|k| self.animals.pens[k].contains(host))
-                && self.hutch_door_open(host)
+                && (allow_closed || self.hutch_door_open(host))
                 && self.hutch_supports_species(host, &species.kind)
                 && self.free_hutch_slots(host).next().is_some()
         }).min_by_key(|&(x, y, z)| (at.0.abs_diff(x) + at.1.abs_diff(y + 1), x, y, z))
+    }
+
+    // DebugAddEnclosure.run uses the server-side player's current square.
+    // Advertise the zone only after the entire structure has been accepted.
+    pub(in crate::game) fn debug_enclosure(&mut self, actor: i16) -> Option<()> {
+        use rand_core::{OsRng, RngCore};
+        if self.dead.contains(&actor) || !self.has_capability(actor, "UseDebugContextMenu") {
+            return None;
+        }
+        let &(px, py, pz) = self.positions.get(&actor)?;
+        if !px.is_finite() || !py.is_finite() || !pz.is_finite() || pz.floor() != 0. {
+            return None;
+        }
+        let (x, y) = (px.floor() as i32, py.floor() as i32);
+        x.checked_sub(10)?;
+        y.checked_sub(10)?;
+        x.checked_add(10)?;
+        y.checked_add(10)?;
+        if self.animals.pens.values().any(|pen| {
+            pen.from.2 == 0
+                && pen.from.0 < x + 10
+                && pen.end.0 > x - 10
+                && pen.from.1 < y + 10
+                && pen.end.1 > y - 10
+        }) {
+            return None;
+        }
+        let id = (0..32)
+            .map(|_| f64::from(100_000 + OsRng.next_u32() % 9_999_999))
+            .find(|id| !self.animals.pens.contains_key(&id.to_bits()))?;
+        let mut data = vec![1, 1];
+        data.extend(id.to_be_bytes());
+        for n in [x - 10, y - 10, 0, 20, 20] {
+            data.extend(n.to_be_bytes());
+        }
+        nec_proto::services::put_utf(&mut data, "AnimalZone");
+        nec_proto::services::put_utf(&mut data, "NewZone");
+        data.extend(0_i32.to_be_bytes());
+        let (key, pen) = Pen::parse(&data)?;
+        let pen = pen?;
+        let write = StoreWrite::put(Key::Meta(format!("{PREFIX}{key}")), data.clone());
+        self.build_debug_enclosure(actor, x, y, write)?;
+        self.animals.pens.insert(key, pen);
+        self.push(Target::Near, PacketType::SyncZone, data);
+        Some(())
     }
 
     pub(super) fn load_pens(&mut self) -> std::io::Result<()> {
@@ -272,6 +324,102 @@ impl Game {
 mod tests {
     use super::*;
     use crate::game::animals::tests::with_hen;
+    #[test]
+    fn debug_enclosure_is_one_authorized_and_recoverable_edit() {
+        use nec_game::fixtures::store_with_failure_injection;
+        use nec_persist::SqliteStore;
+        use std::path::Path;
+        let assets = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets");
+        let db = std::env::temp_dir().join(format!(
+            "necrod-enclosure-{}-{}.db",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let open = || {
+            let data = nec_game::GameData::load(&assets, "Muldraugh, KY").unwrap();
+            let (store, fail) =
+                store_with_failure_injection(Box::new(SqliteStore::open(&db).unwrap()));
+            let mut game = Game::new(data.inventory(store, 42));
+            game.set_world(data.world.clone());
+            game.load_topology(Some(&assets)).unwrap();
+            game.setup_m7_options("", None, None).unwrap();
+            game.load_services().unwrap();
+            game.load_pens().unwrap();
+            let login = nec_proto::Login {
+                username: "brushuser".into(),
+                password: crate::game::services::FIXTURE_VERIFIER.into(),
+                client_version: "42.23.0".into(),
+                auth_type: 1,
+            };
+            game.login_account(0, std::net::Ipv4Addr::LOCALHOST.into(), &login)
+                .unwrap();
+            game.prepare_character(0, "brushuser", 0, &[], &[], &[])
+                .unwrap();
+            game.mark_services_joined(0);
+            game.slots.insert(0, 0);
+            game.positions.insert(0, (10599.5, 9494.5, 0.0));
+            (game, fail)
+        };
+        let (mut game, fail) = open();
+        let corner = (10589, 9484, 0);
+        let roof = (10590, 9485, 1);
+        let check = |game: &Game| {
+            assert_eq!(game.animals.pens.len(), 1);
+            let pen = game.animals.pens.values().next().unwrap();
+            assert_eq!((pen.from, pen.end), (corner, (10609, 9504)));
+            assert_eq!(game.object_rows(corner).len(), 2);
+            assert!(game
+                .animal_topology_obstacle(corner, (10589, 9483, 0))
+                .is_some());
+            assert!(game
+                .animal_topology_obstacle(corner, (10588, 9484, 0))
+                .is_some());
+            // The deck is a terrain floor. Check weather exposure through
+            // the effective map, not the extra dynamic-object overlay.
+            assert!(game.thermal_enclosure([10590, 9485, 0]).roof);
+            assert!(!game.thermal_enclosure([10596, 9485, 0]).roof);
+            assert!(game.site(roof).is_some_and(|s| !s.sprites.is_empty()));
+        };
+        game.outbox.clear();
+        assert!(game.debug_enclosure(0).is_none());
+        game.console_command("setrole brushuser admin");
+        game.outbox.clear();
+        fail();
+        assert!(game.debug_enclosure(0).is_none());
+        assert!(game.outbox.is_empty());
+        assert!(game.animals.pens.is_empty());
+        assert!(game.object_rows(corner).is_empty());
+        assert!(!game.thermal_enclosure([10590, 9485, 0]).roof);
+        game.debug_enclosure(0).unwrap();
+        check(&game);
+        let adds: Vec<_> = game
+            .outbox
+            .iter()
+            .filter(|p| p.kind == PacketType::AddItemToMap)
+            .collect();
+        assert_eq!(adds.len(), 120);
+        assert_eq!(adds.iter().filter(|p| p.payload.len() == 584).count(), 80);
+        assert_eq!(
+            game.outbox
+                .iter()
+                .filter(|p| p.kind == PacketType::SyncZone)
+                .count(),
+            1
+        );
+        game.outbox.clear();
+        assert!(game.debug_enclosure(0).is_none());
+        assert!(game.outbox.is_empty());
+        let id = *game.animals.pens.keys().next().unwrap();
+        drop(game);
+        let restored = open().0;
+        check(&restored);
+        assert!(restored.animals.pens.contains_key(&id));
+        drop(restored);
+        std::fs::remove_file(db).unwrap();
+    }
     fn pen(id: f64, x: i32, y: i32) -> Vec<u8> {
         let mut data = vec![1, 1];
         data.extend(id.to_be_bytes());
@@ -546,7 +694,19 @@ mod tests {
         game.hutch_change(1, host, "door").unwrap();
         game.world_age = 5.;
         assert_eq!(game.night_hutch(at, &hen), None);
+        let mut forced = game.newborn_animal(70, "hen".into(), at, game.world_age);
+        forced.forced_hutch = Some((host, 7.));
+        assert_eq!(game.return_hutch(&forced, &hen), Some(host));
+        forced.place = super::super::Place::Hutch(host);
+        assert!(!game.hutch_exit_due(&forced, &hen));
+        game.world_age = 7.;
+        assert!(!game.hutch_exit_due(&forced, &hen));
+        game.world_age += 0.001;
+        assert!(game.hutch_exit_due(&forced, &hen));
         game.world_age = 14.;
+        assert!(game.hutch_exit_due(&forced, &hen));
+        forced.forced_hutch = None;
+        assert!(!game.hutch_exit_due(&forced, &hen));
         for slot in 0..20 {
             let id = 100 + i16::from(slot);
             let mut bird = game.newborn_animal(id, "chick".into(), host, game.world_age);

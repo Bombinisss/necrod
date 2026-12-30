@@ -225,6 +225,9 @@ pub fn with_stored_state(mut body: ObjectBody, stored: &[u8]) -> ObjectBody {
             }
             if stored.len() >= 15 {
                 door.curtain = stored.get(15).copied().unwrap_or(0) & 7;
+                door.custom_lock = stored.get(15)
+                    .filter(|&&bits| bits & crate::object_state::CUSTOM_PRESENT != 0)
+                    .map(|&bits| bits & crate::object_state::CUSTOM_LOCK != 0);
                 door.health = i32::from_be_bytes(stored[11..15].try_into().expect("four health bytes"));
             }
         }

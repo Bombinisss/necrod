@@ -1542,6 +1542,9 @@ pub struct Inventory {
     pub(crate) key_names: crate::building_keys::KeyNames,
     // Like RoomDef.proceduralSpawnedContainer, these counts live for this session.
     room_rolls: replenishment::RoomRolls,
+    // Explicit resets use a fresh roll on next inspection. Ordinary first
+    // exploration keeps its coordinate seed independent of visitation order.
+    refill_pending: HashSet<TopKey>,
     // BuildingDef.keySpawned is runtime only. IsoMetaGrid saves the lock and refill hour.
     spawned_keys: HashMap<nec_world::BuildingId, usize>,
     world: Box<dyn WorldView>,
@@ -1581,6 +1584,7 @@ pub struct Inventory {
     appliance_transfer_time: Option<u64>,
     floor_incubation: floor_incubation::FloorIncubation,
     wet_floor_sites: HashSet<(i32, i32, i32)>,
+    alarm_floor_sites: HashSet<(i32, i32, i32)>,
     wet_storage: HashSet<TopKey>,
     floor_food: food_aging::FloorSettings,
     fridge_rules: food_aging::FridgeRules,
@@ -1637,6 +1641,7 @@ impl Inventory {
             hair_models: HairModels::default(),
             key_names: Default::default(),
             room_rolls: replenishment::RoomRolls::new(),
+            refill_pending: HashSet::new(),
             spawned_keys: HashMap::new(),
             seed,
             ground_enabled: true,
@@ -1661,6 +1666,7 @@ impl Inventory {
             appliance_transfer_time: None,
             floor_incubation,
             wet_floor_sites: HashSet::new(),
+            alarm_floor_sites: HashSet::new(),
             wet_storage: HashSet::new(),
             floor_food,
             fridge_rules: food_aging::FridgeRules::from_sandbox(
@@ -1672,6 +1678,11 @@ impl Inventory {
             generator_coverage: Coverage::default(),
             stats: LootStats::default(),
         }
+    }
+
+    /// None means that the requested model isn't registered for this character.
+    pub fn attached_hair_style(&self, female: bool, beard: bool, name: &str) -> Option<bool> {
+        self.hair_models.attached(female, beard, name)
     }
 
     pub(crate) fn with_hair_models(mut self, hair_models: HairModels) -> Self {
@@ -1744,7 +1755,7 @@ impl Inventory {
         }).collect()
     }
 
-    fn index_wet_items(&mut self, key: &TopKey, value: &TopVal) {
+    fn index_wet_items_and_alarms(&mut self, key: &TopKey, value: &TopVal) {
         let wet = |i: &ItemRecord| self.catalog.info(i.registry_id()).is_some_and(|info| info.script.wet);
         if let (TopKey::Square { x, y, z }, TopVal::Square(items)) = (key, value) {
             let at = (*x, *y, *z);
@@ -1752,6 +1763,12 @@ impl Inventory {
                 self.wet_floor_sites.insert(at);
             } else {
                 self.wet_floor_sites.remove(&at);
+            }
+            if items.iter().any(|i| self.catalog.info(i.record.registry_id())
+                .is_some_and(|info| matches!(info.script.kind.as_str(), "alarmclock" | "alarmclockclothing"))) {
+                self.alarm_floor_sites.insert(at);
+            } else {
+                self.alarm_floor_sites.remove(&at);
             }
         }
         let stored = match (key, value) {
@@ -1808,6 +1825,10 @@ impl Inventory {
         result
     }
 
+    pub fn alarm_floor_sites(&self) -> impl Iterator<Item = (i32, i32, i32)> + '_ {
+        self.alarm_floor_sites.iter().copied()
+    }
+
     pub fn wet_floor_sites(&self) -> impl Iterator<Item = (i32, i32, i32)> + '_ {
         self.wet_floor_sites.iter().copied()
     }
@@ -1854,7 +1875,7 @@ impl Inventory {
         }
         for (key, value) in tops {
             if let Some(key) = shifted(key) {
-                self.index_wet_items(&key, &value);
+                self.index_wet_items_and_alarms(&key, &value);
                 self.tops.insert(key, value);
             } else {
                 self.forget_ids(&value);
@@ -3460,6 +3481,14 @@ impl Inventory {
         }
     }
 
+    /// Top-level inventory in saved order, without cloning nested containers.
+    pub fn loaded_player_items(&self, id: i16) -> &[ItemRecord] {
+        match self.tops.get(&TopKey::Player(id)) {
+            Some(TopVal::Container(root)) => &root.items,
+            _ => &[],
+        }
+    }
+
     /// The capacity of a joined player's root ItemContainer.
     pub fn player_inventory_capacity(&self, id: i16) -> Option<i32> {
         let TopVal::Container(root) = self.tops.get(&TopKey::Player(id))? else {
@@ -4109,7 +4138,21 @@ impl Inventory {
         appearance: Vec<u8>,
         id: i16,
         inventory: &ItemContainerData,
+        batch: Vec<StoreWrite>,
+    ) -> Result<(), Reject> {
+        self.add_encoded_corpse_with_edits(square, appearance, id, inventory, batch, &[])
+    }
+
+    /// Restore a carried animal body and remove its inventory representation
+    /// in one commit, preserving IDs allocated since the body was picked up.
+    pub fn add_encoded_corpse_with_edits(
+        &mut self,
+        square: CorpseSquare,
+        appearance: Vec<u8>,
+        id: i16,
+        inventory: &ItemContainerData,
         mut batch: Vec<StoreWrite>,
+        edits: &[ItemEdit],
     ) -> Result<(), Reject> {
         let last = self
             .store
@@ -4126,7 +4169,11 @@ impl Inventory {
                 cursor.to_be_bytes().to_vec(),
             ),
         ]);
-        self.commit_inventory(batch)?;
+        if edits.is_empty() {
+            self.commit_inventory(batch)?;
+        } else {
+            self.commit_item_edits(edits, batch)?;
+        }
         self.remember_ids(&TopVal::Container(inventory.clone()));
         Ok(())
     }
@@ -4665,6 +4712,24 @@ impl Inventory {
         Ok((changed, aging.writes()))
     }
 
+    /// ClientCommands.object.clearContainerExplore follows separate, authorized
+    /// item removals. Never delete or duplicate items if a removal failed.
+    pub fn clear_container_explore(&mut self, id: &ContainerId) -> Result<bool, Reject> {
+        let ContainerId::ObjectContainer { x, y, z, .. } = *id else { return Ok(false) };
+        let Loc::Container { top, .. } = self.resolve(id)? else { return Ok(false) };
+        let TopVal::Container(mut data) = self.load_top(&top)? else { return Ok(false) };
+        if !data.explored || !data.items.is_empty() {
+            return Ok(false);
+        }
+        data.explored = false;
+        self.write_tops(vec![(top.clone(), TopVal::Container(data))])?;
+        self.refill_pending.insert(top);
+        if let Some(room) = self.world.authored_map().and_then(|m| m.room_id_at(x, y, i32::from(z))) {
+            self.room_rolls.remove(&room);
+        }
+        Ok(true)
+    }
+
     pub fn is_explored(&mut self, id: &ContainerId) -> Result<bool, Reject> {
         match self.resolve(id)? {
             Loc::Container { top, path } if path.is_empty() => match self.load_top(&top)? {
@@ -4987,6 +5052,35 @@ impl Inventory {
         offset: (f32, f32, f32),
     ) -> Result<Vec<ItemEdit>, Reject> {
         self.commit_item_edits_with_power(false, edits, records, None, |_| offset)
+    }
+
+    /// Intentional placement (including a drop through a vehicle door)
+    /// sets IsoWorldInventoryObject.ignoreRemoveSandbox on the floor entry.
+    pub fn commit_placed_item(
+        &mut self,
+        edits: &[ItemEdit],
+        offset: (f32, f32, f32),
+    ) -> Result<Vec<ItemEdit>, Reject> {
+        self.commit_item_edits_with_power(true, edits, Vec::new(), None, |_| offset)
+    }
+
+    /// Atomic tool edits and floor drops, each with its own sub-tile position.
+    pub fn commit_item_edits_with_floor_offsets(
+        &mut self,
+        edits: &[ItemEdit],
+        records: Vec<StoreWrite>,
+        offsets: &HashMap<i32, (f32, f32, f32)>,
+    ) -> Result<Vec<ItemEdit>, Reject> {
+        for edit in edits {
+            if matches!(edit.container, ContainerId::Floor { .. })
+                && edit.insert.as_ref().is_some_and(|item| !offsets.contains_key(&item.id()))
+            {
+                return Err(Reject::Unsupported("missing floor item offset"));
+            }
+        }
+        self.commit_item_edits_with_power(false, edits, records, None, |id| {
+            offsets.get(&id).copied().unwrap_or((0.5, 0.5, 0.0))
+        })
     }
 
     /// MapObjects.OnNewWithSprite fills an unexplored map fixture once.
@@ -5427,7 +5521,7 @@ impl Inventory {
                         Some((*x, *y, *z, *object, *container)),
                     TopKey::Built { .. } => match id {
                         ContainerId::ObjectContainer { x, y, z, index, container_index: 0 }
-                            if self.built_at(*x, *y, i32::from(*z), *index)
+                            if self.refill_pending.contains(top) || self.built_at(*x, *y, i32::from(*z), *index)
                                 .is_some_and(|b| b.scene_loot || b.container.as_ref()
                                     .is_some_and(|(kind, _)| matches!(kind.as_str(), "plankstash" | "freezer"))) =>
                             Some((*x, *y, i32::from(*z), *index, 0)),
@@ -5458,7 +5552,8 @@ impl Inventory {
                             self.fill_corpse_bags(&mut data, outfit, [at.0 as f32, at.1 as f32, at.2 as f32], &mut batch)?;
                             self.fill_from(&mut data, at, body.persistent_outfit_id, &mut batch, outfit)?;
                         } else {
-                            self.fill(&mut data, at, 0, &mut batch)?;
+                            let marker = self.refill_marker(top, &mut batch);
+                            self.fill(&mut data, at, marker, &mut batch)?;
                         }
                         Some(batch)
                     } else {
@@ -5504,6 +5599,14 @@ impl Inventory {
             }
         }
         self.list(&loc).map(ContainerOpen::Ready)
+    }
+
+    fn refill_marker(&self, top: &TopKey, batch: &mut replenishment::LootBatch) -> i32 {
+        if self.refill_pending.contains(top) {
+            (batch.rng.next_u64() as i32) | 1
+        } else {
+            0
+        }
     }
 
     /// Roll loot into `data` (`ItemPickerJava.fillContainer`), seeded by the
@@ -6011,7 +6114,7 @@ impl Inventory {
                 .for_each(|item| self.catalog.normalize_saved_item(&mut item.record, 32)),
         }
         self.remember_ids(&loaded);
-        self.index_wet_items(key, &loaded);
+        self.index_wet_items_and_alarms(key, &loaded);
         self.tops.insert(key.clone(), loaded.clone());
         Ok(loaded)
     }
@@ -6253,6 +6356,9 @@ impl Inventory {
 
     fn install_tops(&mut self, changed: Vec<(TopKey, TopVal)>) {
         for (key, value) in changed {
+            if matches!(&value, TopVal::Container(data) if data.explored) {
+                self.refill_pending.remove(&key);
+            }
             self.remember_ids(&value);
             if let (TopKey::Player(_), TopVal::Container(data)) = (&key, &value) {
                 Self::enqueue_carried_spoilage(
@@ -6300,7 +6406,7 @@ impl Inventory {
                     states.retain(|id, _| present.contains(id));
                 }
             }
-            self.index_wet_items(&key, &value);
+            self.index_wet_items_and_alarms(&key, &value);
             self.tops.insert(key, value);
         }
     }
@@ -7618,7 +7724,7 @@ mod carry_tests {
             let mut bin = ItemContainerData::new("crate", 50);
             bin.items.push(inv.build_item(wet, id).unwrap());
             let top = TopVal::Container(bin);
-            inv.index_wet_items(&key, &top);
+            inv.index_wet_items_and_alarms(&key, &top);
             inv.tops.insert(key, top);
         };
         // Adjacent old and new keys overlap, regardless of hash iteration order.

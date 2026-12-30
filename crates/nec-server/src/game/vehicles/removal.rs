@@ -9,15 +9,36 @@ impl Game {
         centers: &[(f32, f32, f32)],
         range: f32,
     ) -> Result<(), &'static str> {
+        self.remove_matching_vehicles(|_, [x, y, z]| {
+            centers.iter().any(|&(px, py, pz)| {
+                (x - px).abs() < range && (y - py).abs() < range && (z - pz).abs() < range
+            })
+        })
+    }
+
+    pub(super) fn remove_matching_vehicles(
+        &mut self,
+        matches: impl Fn(i16, [f32; 3]) -> bool,
+    ) -> Result<(), &'static str> {
+        self.remove_vehicles_with(matches, |game, writes| {
+            game.inventory.store_mut().commit(&writes)
+                .map_err(|_| "Vehicle removal save failed")
+        }).map(drop)
+    }
+
+    /// A caller awarding salvage must commit it together with the tombstone.
+    /// No match (including an occupied target) never invokes the callback.
+    pub(super) fn remove_vehicles_with<T>(
+        &mut self,
+        matches: impl Fn(i16, [f32; 3]) -> bool,
+        commit: impl FnOnce(&mut Game, Vec<StoreWrite>) -> Result<T, &'static str>,
+    ) -> Result<Option<T>, &'static str> {
         let mut removed = BTreeSet::new();
         let mut durable = BTreeSet::new();
         let mut writes = Vec::new();
         for (&id, car) in &self.vehicles.live {
-            let [x, y, z] = car.position();
             if car.seats.iter().any(|&occupant| occupant >= 0)
-                || !centers.iter().any(|&(px, py, pz)| {
-                    (x - px).abs() < range && (y - py).abs() < range && (z - pz).abs() < range
-                })
+                || !matches(id, car.position())
             {
                 continue;
             }
@@ -33,7 +54,7 @@ impl Game {
             ));
         }
         if removed.is_empty() {
-            return Ok(());
+            return Ok(None);
         }
         for (name, _) in self
             .inventory
@@ -69,10 +90,7 @@ impl Game {
             edges.push((from, to));
         }
         let animals = self.stage_removed_trailer_animals(&durable, &mut writes)?;
-        self.inventory
-            .store_mut()
-            .commit(&writes)
-            .map_err(|_| "Vehicle removal save failed")?;
+        let result = commit(self, writes)?;
         self.finish_removed_animals(&animals);
         for (from, to) in edges {
             if let Some(car) = self.vehicles.live.get_mut(&from) {
@@ -115,6 +133,6 @@ impl Game {
                 );
             }
         }
-        Ok(())
+        Ok(Some(result))
     }
 }

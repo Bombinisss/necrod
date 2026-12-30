@@ -19,6 +19,8 @@ pub fn encode_floor_blood(position: [f32; 3], splat_type: i32) -> Vec<u8> {
 use crate::{DecodeError, Reader};
 
 mod corpse_hair;
+mod grooming;
+pub use grooming::Grooming;
 
 /// Stock `AttackCollisionCheck` (173) is sent once at attack impact, including misses.
 pub struct AttackCollisionCheck {
@@ -227,6 +229,11 @@ pub fn merge_human_stains(saved: &[u8], reported: &[u8]) -> Option<Vec<u8>> {
 /// Mark one hole in the packed stock visual without changing the other fields.
 pub fn with_human_visual_hole(bytes: &[u8], part: usize) -> Option<Vec<u8>> {
     with_human_visual_mark(bytes, 2, part, |_| u8::MAX)
+}
+
+/// Health-panel removal only clears the selected skin mark, never worn items.
+pub fn clear_human_visual_stain(bytes: &[u8], part: usize, dirt: bool) -> Option<Vec<u8>> {
+    with_human_visual_mark(bytes, usize::from(dirt), part, |_| 0)
 }
 
 pub fn with_human_visual_stain(bytes: &[u8], part: usize, dirt: bool) -> Option<Vec<u8>> {
@@ -946,6 +953,7 @@ pub struct SavedHumanCorpse<'a> {
     pub initial_rot: u8,
     pub rot: u8,
     visual_offset: usize,
+    posture_offset: usize,
     pub position: [f32; 3],
     pub female: bool,
     pub persistent_outfit_id: i32,
@@ -969,6 +977,13 @@ impl DeadBody<'_> {
         // The flags byte and skeleton boolean immediately precede the angle.
         let flags = &mut appearance[angle - 2];
         *flags = (*flags & !1) | u8::from(front);
+        Ok(())
+    }
+
+    pub fn set_saved_posture(appearance: &mut [u8], crawling: bool, fake_dead: bool) -> Result<(), DecodeError> {
+        let offset = Self::saved_human(appearance)?
+            .ok_or(DecodeError::BadItem("human corpse required"))?.posture_offset;
+        appearance[offset..offset + 2].copy_from_slice(&[crawling.into(), fake_dead.into()]);
         Ok(())
     }
 
@@ -1005,6 +1020,7 @@ impl DeadBody<'_> {
         reader.u8()?; // Animal rot stage.
         reader.utf()?;
         reader.utf()?;
+        body.posture_offset = reader.consumed();
         body.crawling = reader.bool()?;
         body.fake_dead = reader.bool()?;
         Ok(Some((body, angle_offset)))
@@ -1048,6 +1064,7 @@ impl DeadBody<'_> {
             initial_rot: 0,
             rot: visual[skin_offset + 1],
             visual_offset: head.consumed() - visual.len(),
+            posture_offset: 0,
             position,
             female,
             persistent_outfit_id,

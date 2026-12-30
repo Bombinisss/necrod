@@ -3,6 +3,78 @@ use nec_game::inventory::ItemCatalog;
 use nec_proto::lifecycle::{HitTarget, PlayerHit};
 
 #[test]
+fn refill_container_rechecks_access_and_preserves_items_on_failed_removal() {
+    use nec_proto::table::{Command, Value};
+    let media = nec_game::find_media_dir().unwrap();
+    let data = nec_game::GameData::load(&media, "Muldraugh, KY").unwrap();
+    let (store, fail) = nec_game::fixtures::store_with_failure_injection(Box::new(MemoryStore::new()));
+    let mut game = Game::new(data.inventory(store, 4242));
+    game.set_world(data.world.clone());
+    bind(&mut game, 1, "Alice", "admin");
+    bind(&mut game, 2, "Bob", "user");
+    let near = (10621.5, 9442.5, 0.0);
+    for actor in [1, 2] {
+        game.positions.insert(actor, near);
+        game.slots.insert(actor, 0);
+    }
+    let counter = ContainerId::ObjectContainer {
+        x: 10621, y: 9441, z: 0, index: 1, container_index: 0,
+    };
+    let command = |slot, index| {
+        let cmd = Command {
+            slot,
+            module: "object".into(),
+            verb: "clearContainerExplore".into(),
+            args: [("x", 10621.0), ("y", 9441.0), ("z", 0.0), ("index", 1.0),
+                   ("containerIndex", index)]
+                .into_iter().map(|(k, v)| (Value::Text(k.into()), Value::Number(v))).collect(),
+        };
+        let mut bytes = vec![slot];
+        bytes.extend(cmd.encode_server());
+        bytes
+    };
+    let first = game.inventory.open_container(&counter).unwrap();
+    assert!(!first.is_empty());
+    let request = command(0, 0.0);
+    game.on_client_command(1, &request);
+    assert!(game.inventory.is_explored(&counter).unwrap());
+    assert_eq!(game.inventory.items_in(&counter).unwrap(), first);
+    for item in &first {
+        game.inventory.remove_item(&counter, item.id()).unwrap();
+    }
+    game.on_client_command(2, &request);
+    game.on_client_command(1, &command(1, 0.0));
+    game.on_client_command(1, &command(0, 1.0));
+    game.on_client_command(1, &command(0, -2.0));
+    game.on_client_command(1, &command(0, 0.5));
+    game.positions.insert(1, (10630.5, 9442.5, 0.0));
+    game.on_client_command(1, &request);
+    assert!(game.inventory.is_explored(&counter).unwrap());
+    game.positions.insert(1, near);
+    fail();
+    game.on_client_command(1, &request);
+    assert!(game.inventory.is_explored(&counter).unwrap());
+    game.on_client_command(1, &command(0, -1.0));
+    game.on_client_command(1, &request);
+    assert!(!game.inventory.is_explored(&counter).unwrap());
+    fail();
+    assert!(game.inventory.open_container(&counter).is_err());
+    assert!(!game.inventory.is_explored(&counter).unwrap());
+    let second = game.inventory.open_container(&counter).unwrap();
+    assert!(!second.is_empty());
+    assert!(second.iter().all(|i| first.iter().all(|old| old.id() != i.id())));
+    assert_eq!(game.inventory.open_container(&counter).unwrap(), second);
+    for item in second {
+        game.inventory.remove_item(&counter, item.id()).unwrap();
+    }
+    game.console_command("setaccesslevel Alice user");
+    assert!(!game.has_capability(1, "AddItem"));
+    game.on_client_command(1, &request);
+    assert!(game.inventory.is_explored(&counter).unwrap());
+    assert!(game.inventory.open_container(&counter).unwrap().is_empty());
+}
+
+#[test]
 fn player_event_ammunition_uses_inventory_and_requires_an_authorized_role_flag() {
     let media = nec_game::find_media_dir().expect("installed stock content");
     let scripts = nec_game::scripts::scan(&media.join("scripts")).unwrap();
@@ -17,6 +89,8 @@ fn player_event_ammunition_uses_inventory_and_requires_an_authorized_role_flag()
         ("user", true, "Base.Revolver_Short", 0, false, false),
         ("admin", false, "Base.Revolver_Short", 0, false, false),
         ("admin", true, "Base.Revolver_Short", 0, false, true),
+        ("admin", true, "Base.Revolver_Short", 5, false, true),
+        ("admin", true, "Base.Pistol", 0, false, true),
         ("user", false, "Base.Revolver_Short", 1, false, true),
         ("user", false, "Base.Pistol", 0, true, true),
     ];
@@ -70,6 +144,10 @@ fn player_event_ammunition_uses_inventory_and_requires_an_authorized_role_flag()
 
         let before = [1, 2].map(|id| game.inventory.items_in(&root(id)).unwrap());
         let target_body = game.bodies[&2].clone();
+        // Discovery itself includes the initial equipment. Observe only
+        // subsequent updates, as an already-present spectator would.
+        assert!(game.ensure_remote_player(2, 1));
+        assert!(game.ensure_remote_player(1, 2));
         game.outbox.clear();
         game.on_player_hit(1, &request);
         let relay = game
@@ -91,13 +169,19 @@ fn player_event_ammunition_uses_inventory_and_requires_an_authorized_role_flag()
                 relay.entries[0].target,
                 HitTarget::Player { id: 2, .. }
             ));
-            if unlimited {
-                assert_eq!(after[0], before[0], "{case}");
-            } else {
-                let weapon = after[0].iter().find(|item| item.id() == weapon_id).unwrap();
-                assert_eq!(weapon.current_ammo_count(), Some(0), "{case}");
-                assert!(!weapon.weapon().unwrap().round_chambered, "{case}");
-            }
+            let weapon = after[0].iter().find(|item| item.id() == weapon_id).unwrap();
+            let remaining = (count - 1).max(0);
+            assert_eq!(weapon.current_ammo_count(), Some(remaining), "{case}");
+            assert!(!weapon.weapon().unwrap().round_chambered, "{case}");
+            let fields: Vec<_> = game.outbox.iter()
+                .filter(|m| m.kind == PacketType::SyncHandWeaponFields).collect();
+            assert_eq!(fields.len(), 1, "{case}");
+            assert_eq!(fields[0].target, Target::Player(1), "{case}");
+            let payload = &fields[0].payload;
+            assert_eq!(payload[9..13], remaining.to_be_bytes(), "{case}");
+            let spent = i32::from(item_type == "Base.Revolver_Short");
+            assert_eq!(payload[15..19], spent.to_be_bytes(), "{case}");
+            assert!(!game.outbox.iter().any(|m| m.kind == PacketType::Equip), "{case}");
         }
     }
 }

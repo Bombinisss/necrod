@@ -82,6 +82,8 @@ pub struct ItemScript {
     /// `UseDelta`, for a drainable, a weapon part and a radio. `None` when the
     /// script gives none: the class default is `1/32`.
     pub use_delta: Option<f32>,
+    /// Stock DrainableComboItem permits merging unless cantBeConsolided is set.
+    pub cannot_consolidate: bool,
     pub activated_item: bool,
     pub color_rgb: [u8; 3],
     pub can_bandage: bool,
@@ -93,6 +95,10 @@ pub struct ItemScript {
     pub reusable_bandage: bool,
     pub replace_on_use: Option<String>,
     pub replace_on_deplete: Option<String>,
+    pub icon_fluid_mask: bool,
+    pub replace_on_extinguish: Option<String>,
+    pub use_while_unequipped: bool,
+    pub sound_radius: i32,
     pub disappear_on_use: bool,
     pub keep_on_deplete: bool,
     pub item_after_cleaning: Option<String>,
@@ -517,6 +523,7 @@ impl Default for ItemScript {
             complex_reason: None,
             components: Vec::new(),
             use_delta: None,
+            cannot_consolidate: false,
             activated_item: false,
             color_rgb: [255; 3],
             learned_recipes: Vec::new(),
@@ -530,6 +537,10 @@ impl Default for ItemScript {
             reusable_bandage: false,
             replace_on_use: None,
             replace_on_deplete: None,
+            icon_fluid_mask: false,
+            replace_on_extinguish: None,
+            use_while_unequipped: false,
+            sound_radius: 0,
             disappear_on_use: true,
             keep_on_deplete: false,
             item_after_cleaning: None,
@@ -1100,6 +1111,13 @@ fn apply_item_property(script: &mut ItemScript, line: &str) {
         "Alcoholic" => script.alcoholic = value.eq_ignore_ascii_case("true"),
         "ReplaceOnUse" => script.replace_on_use = Some(value.to_owned()),
         "ReplaceOnDeplete" => script.replace_on_deplete = Some(value.to_owned()),
+        "IconFluidMask" => script.icon_fluid_mask = !value.is_empty(),
+        "ReplaceOnExtinguish" => script.replace_on_extinguish = Some(value.to_owned()),
+        "UseWhileUnequipped" => script.use_while_unequipped = value.eq_ignore_ascii_case("true"),
+        "SoundRadius" => script.sound_radius = value.parse().unwrap_or_default(),
+        key if key.eq_ignore_ascii_case("cantBeConsolided") => {
+            script.cannot_consolidate = is_true(value);
+        }
         "KeepOnDeplete" => {
             script.keep_on_deplete = is_true(value);
             script.disappear_on_use = !script.keep_on_deplete;

@@ -285,6 +285,63 @@ mod tests {
     }
 
     #[test]
+    fn know_all_recipes_does_not_grant_skills_or_overwrite_learned_recipes() {
+        let assets = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets");
+        let data = nec_game::GameData::load(&assets, "Muldraugh, KY").unwrap();
+        let mut game = Game::new(data.inventory(Box::new(MemoryStore::new()), 95));
+        game.craft_catalog = nec_game::craft_content::Catalog::load(&assets);
+        game.setup_m7_options("", None, None).unwrap();
+        game.load_services().unwrap();
+        let login = nec_proto::Login {
+            username: "crafter".into(),
+            password: crate::game::services::FIXTURE_VERIFIER.into(),
+            client_version: "42.23.0".into(),
+            auth_type: 1,
+        };
+        game.login_account(0, std::net::Ipv4Addr::LOCALHOST.into(), &login).unwrap();
+        game.prepare_character(0, "crafter", 0, &[], &[], &[]).unwrap();
+        game.slots.insert(0, 0);
+        game.mark_services_joined(0);
+        game.console_command("setrole crafter admin");
+        let name = "Base.MakeJar";
+        let mut recipe = game.craft_catalog.recipes[name].clone();
+        assert!(recipe.need_to_learn);
+        recipe.skills.clear();
+        learn_recipe(&mut game, "Generator");
+        assert_eq!(game.check_recipe_knowledge(0, name, &recipe, None),
+                   Err("crafting recipe has not been learned"));
+        game.on_role_packet(0, PacketType::Cheats, &[0, 0, 0, 0, 0, 1, 4]);
+        assert!(game.check_recipe_knowledge(0, name, &recipe, None).is_ok());
+        recipe.skills.push(("Cooking".to_owned(), 8));
+        assert_eq!(game.check_recipe_knowledge(0, name, &recipe, None),
+                   Err("crafting skill requirement not met"));
+        let bag = ContainerId::PlayerInventory { player: 0 };
+        let registry = game.inventory.catalog().lookup("Base.FarmingMag2").unwrap();
+        let book = game.inventory.build_item(registry, 111).unwrap();
+        game.inventory.insert_item(&bag, book).unwrap();
+        let read = || ReadJob {
+            reading: None,
+            item: ItemRef { container: bag.clone(), id: 111 },
+            duration: 20,
+            research: false,
+        };
+        game.outbox.clear();
+        game.finish_craft_read(0, read()).unwrap();
+        assert!(game.craft_knowledge(0).books.contains("Base.FarmingMag2"));
+        assert!(game.outbox.iter().any(|message| {
+            message.kind == PacketType::SyncPlayerFields && message.payload[2] == 4
+        }));
+        game.on_role_packet(0, PacketType::Cheats, &[0; 6]);
+        assert!(game.knows_literal_recipe(0, "Generator"));
+        assert!(!game.knows_literal_recipe(0, "MakeJar"));
+        assert_eq!(game.craft_knowledge(0).recipes.len(), 1);
+        assert!(!game.knows_literal_recipe(0, "MakeAphidsCure"));
+        game.finish_craft_read(0, read()).unwrap();
+        assert!(game.knows_literal_recipe(0, "MakeAphidsCure"));
+        assert_eq!(game.craft_knowledge(0).recipes.len(), 5);
+    }
+
+    #[test]
     fn installed_profession_and_active_trait_grants_survive_profile_reconnect() {
         let assets = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets");
         let data = nec_game::GameData::load(&assets, "Muldraugh, KY").unwrap();
@@ -1090,6 +1147,21 @@ mod tests {
                 game.on_general_action(4, &[1, 0, 0, 0]);
             }
         }
+        // A server tick between acceptance and the 20 ms instant deadline
+        // must not grant partial page credit or a temporary XP multiplier.
+        game.on_net_timed_action(peer, 4, &packet);
+        let Effect::ReadCraftBook(job) = &mut game.timed[0].effect else { panic!() };
+        assert_eq!(job.start(20, true), 20);
+        let end = game.now_ms() + 20;
+        game.timed[0].due_ms = end;
+        game.outbox.clear();
+        game.advance_skill_reading(end - 10);
+        game.advance_skill_reading(end - 1);
+        assert!(game.outbox.is_empty());
+        assert!(game.bodies[&4].condition.book_bonuses.is_empty());
+        game.on_general_action(4, &[1, 0, 0, 0]);
+        assert!(game.timed.is_empty());
+        assert!(game.inventory.items_in(&root).unwrap().contains(&book));
         game.outbox.clear();
         game.on_net_timed_action(peer, 4, &packet);
         game.timed[0].due_ms = game.now_ms();
@@ -1165,6 +1237,7 @@ mod tests {
             1,
             vec![nec_proto::equip::WornGarment {
                 item_id: 111,
+                detached: false,
                 item_type: "Base.Glasses_Reading".to_owned(),
                 location: "base:eyes".to_owned(),
                 texture_choice: 0,
@@ -7117,6 +7190,7 @@ mod tests {
 
             game.worn_garments.insert(0, vec![nec_proto::equip::WornGarment {
                 item_id: 111,
+                detached: false,
                 item_type: source.to_owned(),
                 location: "base:pants".to_owned(),
                 texture_choice: 2,
@@ -13511,6 +13585,7 @@ mod tests {
         give(&mut game, "Base.Hat_GasMask", 570, with_filter(Some("Base.GasmaskFilter"), Some(0.25), 8));
         let worn = vec![nec_proto::equip::WornGarment {
             item_id: 570,
+            detached: false,
             item_type: "Base.Hat_GasMask".to_owned(),
             location: "base:maskeyes".to_owned(),
             texture_choice: -1,
@@ -13713,6 +13788,7 @@ mod tests {
         give(&mut game, "Base.Oxygen_Tank", 342, |item| item.with_uses(4).unwrap());
         game.worn_garments.insert(0, vec![nec_proto::equip::WornGarment {
             item_id: 340,
+            detached: false,
             item_type: "Base.SCBA".to_owned(),
             location: "base:scba".to_owned(),
             texture_choice: -1,
@@ -17207,7 +17283,7 @@ impl Game {
                 .is_some_and(|info| info.script.sharpness.is_some())
     }
 
-    fn publish_crafted_condition(&mut self, actor: i16, container: &ContainerId, item: &ItemRecord) {
+    pub(in crate::game) fn publish_crafted_condition(&mut self, actor: i16, container: &ContainerId, item: &ItemRecord) {
         let Some(info) = self.inventory.catalog().info(item.registry_id()) else {
             return;
         };
@@ -17376,7 +17452,7 @@ impl Game {
     }
 
     pub(in crate::game) fn knows_literal_recipe(&self, actor: i16, name: &str) -> bool {
-        self.craft_knowledge(actor).recipes.contains(name)
+        self.player_knows_all_recipes(actor) || self.craft_knowledge(actor).recipes.contains(name)
     }
 
     pub(in crate::game) fn restore_craft_knowledge(
@@ -17538,6 +17614,9 @@ impl Game {
         info: &'a nec_game::inventory::ItemInfo,
         knowledge: &Knowledge,
     ) -> Vec<(&'a str, &'a ResearchRecipe)> {
+        if self.player_knows_all_recipes(actor) {
+            return Vec::new();
+        }
         let Some(body) = self
             .bodies
             .get(&actor)
@@ -17732,6 +17811,11 @@ impl Game {
         }
         let mut knowledge = self.craft_knowledge(actor);
         knowledge.books.insert(book.clone());
+        // ReadLiterature records the book, but learnRecipe skips knowledge
+        // already provided by Know All Recipes at completion.
+        if self.player_knows_all_recipes(actor) {
+            recipes.clear();
+        }
         knowledge.recipes.extend(recipes.iter().cloned());
         let key = self
             .craft_knowledge_key(actor)
@@ -17759,10 +17843,14 @@ impl Game {
             self.sync_carry_change(actor);
         }
         let mut update = actor.to_be_bytes().to_vec();
-        update.push(1 | 4);
-        nec_proto::services::put_i32(&mut update, recipes.len() as i32);
-        for recipe in recipes {
-            put_utf(&mut update, &recipe);
+        if recipes.is_empty() {
+            update.push(4);
+        } else {
+            update.push(1 | 4);
+            nec_proto::services::put_i32(&mut update, recipes.len() as i32);
+            for recipe in recipes {
+                put_utf(&mut update, &recipe);
+            }
         }
         nec_proto::services::put_i32(&mut update, 1);
         put_utf(&mut update, &book);
@@ -18249,7 +18337,11 @@ impl Game {
             .map(str::to_owned);
         if recipe.need_to_learn {
             let known = self.craft_knowledge(actor).recipes;
-            let learned = known.contains(recipe_name)
+            // IsoGameCharacter.isRecipeKnown(recipe, true) ignores the
+            // sandbox visibility option but still honors Know All Recipes.
+            // Keep the skill, reference book and input checks below.
+            let learned = self.player_knows_all_recipes(actor)
+                || known.contains(recipe_name)
                 || known.contains(name)
                 || translated
                     .as_ref()

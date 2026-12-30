@@ -11,6 +11,7 @@ pub enum Value {
     Bool(bool),
     Item(ItemRecord),
     Direction(u8),
+    DeadBody(i16, u8),
 }
 
 pub type Table = Vec<(Value, Value)>;
@@ -61,6 +62,7 @@ fn read_value(reader: &mut Reader<'_>, depth: u8) -> Result<Value, DecodeError> 
             Value::Item(ItemRecord::from_bytes(reader.take(size)?.to_vec())?)
         }
         5 => Value::Direction(reader.u8()?),
+        6 => Value::DeadBody(reader.i16()?, reader.u8()?),
         _ => return Err(DecodeError::BadItem("unsupported table value")),
     })
 }
@@ -100,6 +102,11 @@ fn write_value(value: &Value, out: &mut Vec<u8>) {
             out.extend_from_slice(value.as_bytes());
         }
         Value::Direction(value) => out.extend([5, *value]),
+        Value::DeadBody(id, kind) => {
+            out.push(6);
+            out.extend(id.to_be_bytes());
+            out.push(*kind);
+        }
     }
 }
 
@@ -215,4 +222,20 @@ impl Command {
     pub fn text(&self, name: &str) -> Option<&str> {
         Value::get(&self.args, name)?.as_text()
     }
+}
+
+#[test]
+fn server_command_preserves_the_stock_dead_body_reference() {
+    // Stock 42.23.0 butDrop frame 92, sent after registering body 2521.
+    let hex = "000c616e696d616c436f727073650007627574636865720100000002000006636f727073650609d9040000086f6e6c696e654944014010000000000000";
+    let bytes: Vec<_> = (0..hex.len()).step_by(2)
+        .map(|p| u8::from_str_radix(&hex[p..p + 2], 16).unwrap()).collect();
+    let mut reader = Reader::new(&bytes);
+    let command = Command::read_body(0, &mut reader).unwrap();
+    assert_eq!(command.module, "animalCorpse");
+    assert_eq!(command.verb, "butcher");
+    assert_eq!(command.integer("onlineID"), Some(4));
+    assert_eq!(Value::get(&command.args, "corpse"), Some(&Value::DeadBody(2521, 4)));
+    assert_eq!(reader.remaining(), 0);
+    assert_eq!(command.encode_server(), bytes);
 }

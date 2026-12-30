@@ -20,11 +20,14 @@ pub(super) struct Expiry {
     next_check: u64,
     // Character online IDs are session-local and aren't saved in IsoDeadBody.
     characters: HashMap<i16, i16>,
+    // Stock lastPlayerGrabbed is scoped to the released body and live session.
+    released_by: HashMap<i16, i16>,
     zombie_bodies: HashMap<i16, (i16, CorpseSquare)>,
 }
 
 impl Expiry {
     pub(super) fn remember(&mut self, body: i16, character: i16) {
+        self.released_by.remove(&body);
         self.characters.insert(body, character);
     }
 
@@ -37,7 +40,20 @@ impl Expiry {
         self.zombie_bodies.contains_key(&zombie)
     }
 
+    pub(super) fn released(&mut self, body: i16, actor: i16) {
+        self.released_by.insert(body, actor);
+    }
+
+    pub(super) fn released_by(&self, body: i16, actor: i16) -> bool {
+        self.released_by.get(&body) == Some(&actor)
+    }
+
+    pub(super) fn clear_releases(&mut self, actor: i16) {
+        self.released_by.retain(|_, owner| *owner != actor);
+    }
+
     pub(super) fn forget(&mut self, body: i16) -> Option<i16> {
+        self.released_by.remove(&body);
         let character = self.characters.remove(&body)?;
         if self.zombie_bodies.get(&character).is_some_and(|(id, _)| *id == body) {
             self.zombie_bodies.remove(&character);
@@ -105,43 +121,79 @@ impl Game {
             }) {
                 continue;
             }
-            let character = match body {
-                Some(human) => {
-                    let next = self.reanimations.cancel_waiting(id);
-                    let mut writes = vec![self.world_age_write()];
-                    if let Some(state) = &next {
-                        writes.push(state.write());
-                    }
-                    self.inventory
-                        .retire_corpse(square, writes)
-                        .map_err(|_| "Corpse save failed")?;
-                    if let Some(state) = next {
-                        self.reanimations = state;
-                    }
-                    if human.was_zombie {
-                        CHARACTER_ZOMBIE
-                    } else {
-                        CHARACTER_PLAYER
-                    }
-                }
-                None => {
-                    self.retire_ground_carcass(square, id)?;
-                    0
-                }
+            let character = match &body {
+                Some(human) if human.was_zombie => CHARACTER_ZOMBIE,
+                Some(_) => CHARACTER_PLAYER,
+                None => 0,
             };
+            self.retire_selected_body(square, id, body.is_none())?;
             self.publish_retired_body(square, id, kind, character);
         }
         Ok(())
     }
 
+    // Both Remove Item Tool (corpses) and DeadBody > Remove send one
+    // RemoveCorpseFromMap per body. Character IDs are transient and may be
+    // absent after reload. Authorize from the saved body, not the wire hint.
+    pub(crate) fn on_remove_corpse(&mut self, actor: i16, bytes: &[u8]) {
+        let [a, b, kind, _, _, 0..=3] = *bytes else { return };
+        if self.dead.contains(&actor) || self.pending_player_deaths.contains_key(&actor)
+            || !["ManipulateZombie", "ConnectWithDebug", "AnimalCheats"]
+                .iter().any(|cap| self.has_capability(actor, cap))
+        {
+            return;
+        }
+        let id = i16::from_be_bytes([a, b]);
+        let Some(record) = self.nearby_body(actor, (id, kind), 24.0) else { return };
+        let (capability, character) = match DeadBody::saved_human(&record.appearance) {
+            Ok(Some(human)) if human.was_zombie => ("ManipulateZombie", CHARACTER_ZOMBIE),
+            Ok(Some(_)) => ("ConnectWithDebug", CHARACTER_PLAYER),
+            Ok(None) => ("AnimalCheats", 3),
+            Err(_) => return,
+        };
+        let square = record.square;
+        if !self.has_capability(actor, capability)
+            || self.retire_selected_body(square, id, character == 3).is_err()
+        {
+            return;
+        }
+        let payload = self.retired_body_payload(square, id, kind, character);
+        self.announce_m8_square(
+            (square.x, square.y, square.z), PacketType::RemoveCorpseFromMap, payload,
+        );
+    }
+
+    fn retire_selected_body(
+        &mut self, square: CorpseSquare, id: i16, animal: bool,
+    ) -> Result<(), &'static str> {
+        if animal {
+            return self.retire_ground_carcass(square, id);
+        }
+        let next = self.reanimations.cancel_waiting(id);
+        let mut writes = vec![self.world_age_write()];
+        if let Some(state) = &next {
+            writes.push(state.write());
+        }
+        self.inventory.retire_corpse(square, writes).map_err(|_| "Corpse save failed")?;
+        if let Some(state) = next {
+            self.reanimations = state;
+        }
+        Ok(())
+    }
+
     pub(super) fn publish_retired_body(&mut self, square: CorpseSquare, id: i16, kind: u8, character: u8) {
+        let payload = self.retired_body_payload(square, id, kind, character);
+        self.push(Target::Near, PacketType::RemoveCorpseFromMap, payload);
+    }
+
+    fn retired_body_payload(&mut self, square: CorpseSquare, id: i16, kind: u8, character: u8) -> Vec<u8> {
         let source = self.corpse_expiry.forget(id).unwrap_or(-1);
         let mut payload = id.to_be_bytes().to_vec();
         payload.push(kind);
         payload.extend(source.to_be_bytes());
         payload.push(character);
         self.cancel_corpse_transactions(square);
-        self.push(Target::Near, PacketType::RemoveCorpseFromMap, payload);
+        payload
     }
 
     fn cancel_corpse_transactions(&mut self, square: CorpseSquare) {
@@ -393,6 +445,130 @@ mod tests {
     }
 
     #[test]
+    fn editor_posture_requires_negotiation_and_role_and_preserves_links_on_failure() {
+        use nec_proto::table::{Command, Value};
+        let mut game = super::super::tests::game();
+        let mut backing = World::new();
+        std::mem::swap(&mut game.inventory, &mut backing.inventory);
+        game.setup_m7_options("", None, None).unwrap();
+        game.load_services().unwrap();
+        let login = nec_proto::Login {
+            username: "editor".into(),
+            password: crate::game::services::FIXTURE_VERIFIER.into(),
+            client_version: "42.23.0".into(),
+            auth_type: 1,
+        };
+        game.login_account(0, std::net::Ipv4Addr::LOCALHOST.into(), &login).unwrap();
+        game.prepare_character(0, "editor", 0, &[], &[], &[]).unwrap();
+        game.mark_services_joined(0);
+        game.positions.insert(0, (65.5, 1.5, 0.));
+        let square = add(&mut game, true, 10.);
+        let appearance = |g: &Game| g.inventory.store().get(&Key::CorpseAppearance(square)).unwrap();
+        let original = appearance(&game);
+        let id = DeadBody::saved_id(&original).unwrap().0;
+        let edit = |g: &mut Game, field: &str, crawl: bool| g.negotiate_world_edit(0, &Command {
+            slot: 0, module: "NecrodWorldEdit".into(), verb: "EditBodyV1".into(),
+            args: vec![
+                (Value::Text("x".into()), Value::Number(65.)),
+                (Value::Text("y".into()), Value::Number(1.)),
+                (Value::Text("z".into()), Value::Number(0.)),
+                (Value::Text("id".into()), Value::Number(id.into())),
+                (Value::Text("field".into()), Value::Text(field.into())),
+                (Value::Text("crawling".into()), Value::Bool(crawl)),
+                (Value::Text("fake".into()), Value::Bool(false)),
+            ],
+        });
+        let toggle = |g: &mut Game| edit(g, "DeadBodyToggleCrawling", false);
+        game.console_command("setrole editor admin");
+        toggle(&mut game);
+        assert_eq!(appearance(&game), original);
+        game.negotiate_world_edit(0, &Command {
+            slot: 0, module: "NecrodWorldEdit".into(), verb: "RequestPropertiesV1".into(), args: vec![],
+        });
+        game.console_command("setrole editor user");
+        assert!(!game.has_capability(0, "UseDebugContextMenu"));
+        toggle(&mut game);
+        game.console_command("setrole editor admin");
+        game.positions.insert(0, (91., 1., 0.));
+        toggle(&mut game);
+        game.positions.insert(0, (65.5, 1.5, 0.));
+        backing.fail_next_store_commit();
+        toggle(&mut game);
+        assert_eq!(appearance(&game), original);
+        toggle(&mut game);
+        toggle(&mut game);
+        let current = appearance(&game);
+        assert!(DeadBody::saved_human(&current).unwrap().unwrap().crawling);
+        assert_eq!(DeadBody::saved_links(&current).unwrap(), DeadBody::saved_links(&original).unwrap());
+        backing.fail_next_store_commit();
+        edit(&mut game, "ReanimateCorpse", true);
+        assert_eq!(appearance(&game), current);
+        assert!(game.zombies.is_empty());
+        edit(&mut game, "ReanimateCorpse", true);
+        edit(&mut game, "ReanimateCorpse", true);
+        assert_eq!(game.inventory.corpses_on(65, 1, 0), 0);
+        assert_eq!(game.zombies.len(), 1);
+        let restored = Game::new(game.inventory);
+        let raised = restored.reanimations.raised_for_source(id).unwrap();
+        assert_eq!(restored.zombies.packet(raised).unwrap().boolean_variables, Some(0x12a));
+    }
+
+    #[test]
+    fn editor_body_removal_authorizes_saved_type_and_resolves_shifted_stacks() {
+        let mut game = super::super::tests::game();
+        let mut backing = World::new();
+        std::mem::swap(&mut game.inventory, &mut backing.inventory);
+        game.setup_m7_options("", None, None).unwrap();
+        game.load_services().unwrap();
+        let login = nec_proto::Login {
+            username: "editor".into(),
+            password: crate::game::services::FIXTURE_VERIFIER.into(),
+            client_version: "42.23.0".into(),
+            auth_type: 1,
+        };
+        game.login_account(0, std::net::Ipv4Addr::LOCALHOST.into(), &login).unwrap();
+        game.prepare_character(0, "editor", 0, &[], &[], &[]).unwrap();
+        game.mark_services_joined(0);
+        let first = add(&mut game, true, 10.);
+        let second = add(&mut game, false, 10.);
+        let request = |square| {
+            let data = game.inventory.store().get(&Key::CorpseAppearance(square)).unwrap();
+            let (id, kind) = DeadBody::saved_id(&data).unwrap();
+            let [a, b] = id.to_be_bytes();
+            [a, b, kind, 255, 255, CHARACTER_ZOMBIE]
+        };
+        let zombie = request(first);
+        let spoof = request(second);
+        game.positions.insert(0, (65.5, 1.5, 0.));
+        game.on_remove_corpse(0, &zombie);
+        assert_eq!(game.inventory.corpses_on(65, 1, 0), 2);
+        game.console_command("setrole editor moderator");
+        assert!(game.has_capability(0, "ManipulateZombie"));
+        assert!(!game.has_capability(0, "ConnectWithDebug"));
+        game.outbox.clear();
+        game.on_remove_corpse(0, &spoof);
+        game.on_remove_corpse(0, &zombie[..5]);
+        game.positions.insert(0, (96., 1.5, 0.));
+        game.on_remove_corpse(0, &zombie);
+        game.positions.insert(0, (65.5, 1.5, 0.));
+        backing.fail_next_store_commit();
+        game.on_remove_corpse(0, &zombie);
+        assert!(game.outbox.is_empty());
+        assert_eq!(game.inventory.corpses_on(65, 1, 0), 2);
+        game.on_remove_corpse(0, &zombie);
+        game.on_remove_corpse(0, &zombie);
+        game.on_remove_corpse(0, &spoof);
+        assert_eq!(game.outbox.len(), 1);
+        assert_eq!(game.outbox[0].payload[3..], [0, 42, CHARACTER_ZOMBIE]);
+        assert_eq!(game.inventory.corpses_on(65, 1, 0), 1);
+        game.console_command("setrole editor admin");
+        game.outbox.clear();
+        game.on_remove_corpse(0, &spoof);
+        assert_eq!(game.outbox[0].payload[5], CHARACTER_PLAYER);
+        assert_eq!(game.inventory.corpses_on(65, 1, 0), 0);
+    }
+
+    #[test]
     fn remove_corpses_includes_players_and_stacks_but_excludes_unloaded_and_boundary() {
         let mut game = super::super::tests::game();
         game.positions.clear();
@@ -473,6 +649,7 @@ mod tests {
         let mut restored = Game::new(game.inventory);
         let id = restored.reanimations.raised_for_source(source).unwrap();
         assert!(!restored.zombies.zombie(id).unwrap().reanimated_player);
+        assert_eq!(restored.load_ordinary_zombies().unwrap(), 0);
         assert_eq!(restored.player_zombie_descriptors(), [0, 0]);
         let packet = restored.zombies.packet(id).unwrap();
         assert_eq!(packet.reanimated_body.unwrap().id, source);

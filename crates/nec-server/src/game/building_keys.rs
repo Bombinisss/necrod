@@ -401,7 +401,7 @@ impl Game {
                             writes.push(object_state::door_with_sheet(
                                 at, index, state,
                                 Some(object_state::door_health_of(store, at, index).unwrap_or(door.health)),
-                                object_state::door_sheet(store, at, index),
+                                object_state::door_flags(store, at, index),
                             ));
                         }
                     }
@@ -607,7 +607,8 @@ impl Game {
         let square = (at.x, at.y, i32::from(at.z));
         let (open, locked, by_key, key) = self.door_state(square, at.index, &door);
         let blocked = self.aperture_is_barricaded(square, door.north);
-        let denied = !blocked && !open && (locked || by_key) && !match door.kind {
+        let custom = object_state::custom_locked(self.inventory.store(), square, at.index);
+        let denied = !blocked && !open && (locked || by_key || custom) && !match door.kind {
             DoorKind::Garage => self.can_open_locked_garage(actor, at, &door),
             _ => self.can_open_authored_lock(actor, at, &door, key),
         };
@@ -618,7 +619,7 @@ impl Game {
             return Err(Reject::Unsupported("door is unreachable or protected"));
         }
         let health = object_state::door_health_of(self.inventory.store(), square, at.index).unwrap_or(door.health);
-        let locked_by_key = by_key || (denied && key != -1);
+        let locked_by_key = by_key || (denied && (!custom || locked) && key != -1);
         if locked_by_key != by_key {
             object_state::set_door_status(self.inventory.store_mut(), square, at.index,
                 (open, locked, locked_by_key, key), None)
@@ -653,6 +654,13 @@ impl Game {
             || (y - (door_ref.y as f32 + 0.5)).abs() > 2.0
         {
             return false;
+        }
+        // IsoDoor.ToggleDoorActual checks CustomLock after the ordinary
+        // inside/admin unlocks, and still requires the matching key.
+        if object_state::custom_locked(self.inventory.store(),
+            (door_ref.x, door_ref.y, door_ref.z.into()), door_ref.index)
+        {
+            return key != -1 && self.inventory.has_building_key(actor, key);
         }
         if self.has_capability(actor, "CanOpenLockedDoors")
             || (key != -1 && self.inventory.has_building_key(actor, key))
@@ -691,7 +699,8 @@ impl Game {
             return Err("the object is not a door");
         };
         let (_, _, _, key) = self.door_state((at.x, at.y, at.z.into()), at.index, &door);
-        if key == -1 || !self.can_use_lock(online_id, at, key) {
+        if key == -1 || object_state::custom_locked(self.inventory.store(), (at.x, at.y, at.z.into()), at.index)
+            || !self.can_use_lock(online_id, at, key) {
             return Err("player cannot use the door lock");
         }
         Ok(Effect::DoorLock(at, lock))
@@ -711,7 +720,8 @@ impl Game {
         };
         let square = (at.x, at.y, i32::from(at.z));
         let (open, was_locked, by_key, key) = self.door_state(square, at.index, &door);
-        if key == -1 || !self.can_use_lock(online_id, at, key) {
+        if key == -1 || object_state::custom_locked(self.inventory.store(), square, at.index)
+            || !self.can_use_lock(online_id, at, key) {
             return Err(Reject::Unsupported("player cannot use the door lock"));
         }
         if was_locked == locked && by_key == locked {

@@ -25,6 +25,7 @@ pub struct Part {
     pub specific_item: Option<bool>,
     pub require_key: bool,
     pub gas_tank: bool,
+    pub air: bool,
     pub thermal_update: Option<ThermalUpdate>,
     pub install: Option<Mechanics>,
     pub uninstall: Option<Mechanics>,
@@ -91,6 +92,7 @@ pub struct Mechanics {
 #[derive(Clone, Debug, Default)]
 pub struct Script {
     pub name: String,
+    pub car_model_name: Option<String>,
     pub never_spawn_key: bool,
     pub special_loot_chance: u32,
     pub special_key_rings: Vec<String>,
@@ -523,6 +525,9 @@ fn update_part(part: &mut Part, properties: &[Node]) {
             "container" if attribute(content, "contentType") == Some("Gasoline") => {
                 part.gas_tank = true;
             }
+            "container" if attribute(content, "contentType") == Some("Air") => {
+                part.air = true;
+            }
             "table" if table == "install" => part.install = Some(mechanics(content)),
             "table" if table == "uninstall" => part.uninstall = Some(mechanics(content)),
             "door" => part.door = true,
@@ -601,6 +606,7 @@ fn compile(name: String, nodes: &[Node], templates: &BTreeMap<String, Vec<Node>>
         .unwrap_or_default().map(|value| value * scale);
     let mut script = Script {
         name,
+        car_model_name: attribute(&resolved, "carModelName").map(str::to_owned),
         never_spawn_key: attribute(&resolved, "neverSpawnKey")
             .is_some_and(|v| v.eq_ignore_ascii_case("true")),
         special_loot_chance: number("specialLootChance", 0).max(0) as u32,
@@ -786,7 +792,7 @@ fn repairs(media: &Path) -> HashMap<String, Vec<Repair>> {
     };
     // FixingManager.getFixes filters the Base ScriptBucket's HashMap values.
     // The client sends an index in that order. Non-vehicle fixes also count
-    // towards the map capacity, even though we only load vehicle methods here.
+    // towards its capacity. ISFixAction uses the same lookup on carried items.
     let modules = parse_nodes(&strip_comments(&text));
     let general = fs::read_to_string(media.join("scripts/generated/fixing.txt")).unwrap_or_default();
     let general = parse_nodes(&strip_comments(&general));
@@ -795,7 +801,7 @@ fn repairs(media: &Path) -> HashMap<String, Vec<Repair>> {
         _ => None,
     }).flatten().filter(|n| matches!(n, Node::Block(k, _, _) if k == "fixing")).count();
     let capacity = (count * 4).div_ceil(3).next_power_of_two().max(16);
-    for module in modules {
+    for module in modules.into_iter().chain(general) {
         let Node::Block(kind, _, mut children) = module else {
             continue;
         };

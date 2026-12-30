@@ -4,6 +4,14 @@ const HELP: &str = r#"Teleport to a player. Once teleported, wait for the map to
 const NAMED_HELP: &str = r#"Teleport a player to another player. Use /teleportplayer "player1" "player2". Example /teleportplayer "rj" "toUser""#;
 
 impl Game {
+    pub(super) fn live_teleport_player(&self, id: i16) -> bool {
+        self.services.online.get(&id).is_some_and(|p| p.joined)
+            && self.positions.contains_key(&id)
+            && !self.delayed_exits.contains_key(&id)
+            && !self.dead.contains(&id)
+            && !self.pending_player_deaths.contains_key(&id)
+    }
+
     pub(in crate::game) fn player_teleport_command(
         &mut self,
         caller: Option<i16>,
@@ -38,13 +46,11 @@ impl Game {
             }
         }
         let resolve = |name: &str| {
-            self.service_player(name).filter(|id| {
-                self.positions.contains_key(id)
-                    && !self.delayed_exits.contains_key(id)
-                    && !self.dead.contains(id)
-                    && !self.pending_player_deaths.contains_key(id)
-            })
+            self.service_player(name).filter(|&id| self.live_teleport_player(id))
         };
+        if caller.is_some_and(|id| !self.live_teleport_player(id)) {
+            return Some("Unable to teleport player.".into());
+        }
         let who = match subject {
             Some(name) => match resolve(name) {
                 Some(id) => id,
@@ -62,10 +68,13 @@ impl Game {
             return Some("Unable to teleport player.".into());
         }
         let target = &self.services.online[&dest].username;
+        let actor = caller.map_or("admin", |id| self.services.online[&id].username.as_str());
         Some(if subject.is_some() {
             let name = &self.services.online[&who].username;
+            self.append_server_log("admin.log", &format!("{actor} teleported {name} to {target}"));
             format!("teleported {name} to {target}")
         } else {
+            self.append_server_log("admin.log", &format!("{actor} teleport to {target}"));
             format!("teleported to {target} please wait two seconds to show the map around you.")
         })
     }

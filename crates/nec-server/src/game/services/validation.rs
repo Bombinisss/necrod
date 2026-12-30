@@ -288,7 +288,7 @@ impl Game {
             || p.validation.teleported[slot].is_some_and(|at| now.saturating_sub(at) <= 500)
             || p.admin_flags[17] != 0
             || (p.extra[17] != 0 && self.has_capability(id, "ToggleNoclipHimself"))
-            || (p.extra[15] != 0 && self.has_capability(id, "UseFastMoveCheat"))
+            || self.player_fast_move(id)
             || self.player_fall_on_front.contains_key(&player)
             || (hit >= 0 && self.near_recent_vehicle_path(hit, [next.0, next.1]))
         {

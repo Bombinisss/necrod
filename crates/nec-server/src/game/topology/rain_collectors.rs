@@ -697,7 +697,7 @@ mod tests {
             due: 0,
             material_sources: vec![root.clone()],
             entity_recipe: false,
-            land_trap: None,
+            special: None,
         })
         .unwrap();
         assert_eq!(game.inventory.items_in(&root).unwrap().len(), 1);

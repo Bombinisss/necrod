@@ -148,8 +148,8 @@ impl Game {
         }
         let mut left = a.clone();
         let mut right = b.clone();
-        left.health -= self.rival_loss(b, a, s);
-        right.health -= self.rival_loss(a, b, s);
+        if !left.invincible { left.health -= self.rival_loss(b, a, s); }
+        if !right.invincible { right.health -= self.rival_loss(a, b, s); }
         let wait = now.saturating_add((s.rivalry.timer.max(1.) * 1000. / 60.) as u64);
         let Ok(write) = left.write() else {
             return false;

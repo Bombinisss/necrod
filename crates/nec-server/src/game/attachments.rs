@@ -441,18 +441,23 @@ impl Game {
         }
         let id = i32::from_be_bytes(bytes[3..7].try_into().unwrap());
         let hands = self.hands.get(&actor).copied().unwrap_or((-1, -1));
-        if id != hands.0 && id != hands.1
-            && !self.player_attachments.get(&actor).is_some_and(|links| links.iter().any(|(_, v)| *v == id))
-        {
-            return;
-        }
+        let held = id == hands.0 || id == hands.1;
         let Some(item) = self.own_inventory_item(actor, &ContainerId::PlayerInventory { player: actor }, id) else {
             return;
         };
         let Some(info) = self.inventory.catalog().info(item.registry_id()) else { return };
         let script = &info.script;
-        if !item.activated() || !script.activated_item || script.kind != "drainable"
-            || !script.keep_on_deplete || script.tags.iter().any(|tag| tag == "base:scba")
+        // A burning candle is a distinct drainable type, not a flashlight
+        // with an activation flag. It can burn even in the owner's bag.
+        let burning = script.replace_on_extinguish.is_some() && !script.activated_item;
+        if script.kind != "drainable" || script.tags.iter().any(|tag| tag == "base:scba")
+            || if burning {
+                !held && !script.use_while_unequipped
+            } else {
+                !item.activated() || !script.activated_item || !script.keep_on_deplete
+                    || (!held && !self.player_attachments.get(&actor)
+                        .is_some_and(|links| links.iter().any(|(_, v)| *v == id)))
+            }
         {
             return;
         }
@@ -471,6 +476,22 @@ impl Game {
         // interval to repeat that same integer (stock relight frames 4233,
         // 5038). Reconcile at most one lost use of a still live battery.
         let current = item.base_fields().and_then(|b| b.uses).unwrap_or(1);
+        if burning {
+            // ItemStatsPacket.loadItem uses the fractional field. Never
+            // let an older owner report refill the authoritative item.
+            let next = (full as f32 * delta) as i32;
+            if next > current { return; }
+            if next < current {
+                let Some(updated) = item.with_uses(next) else { return };
+                if self.save_activation(actor, &updated).is_err() { return; }
+            }
+            if held {
+                let mut relay = *bytes;
+                relay[1..3].copy_from_slice(&actor.to_be_bytes());
+                self.relay_light(actor, PacketType::ItemStats, &relay);
+            }
+            return;
+        }
         let clock = self.light_clocks.get(&actor).and_then(|lights| lights.get(&id));
         let previous = clock.and_then(|c| c.reported);
         let echo = previous == Some(reported) && clock.is_some_and(|c| c.relit);

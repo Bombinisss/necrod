@@ -53,6 +53,10 @@ impl Game {
     }
 
     pub(crate) fn on_player_object_data(&mut self, owner: i16, payload: &[u8]) {
+        if payload.first() == Some(&1) {
+            self.on_editor_door_data(owner, payload);
+            return;
+        }
         // MovingObject type 2 carries an online ID, not a local player index.
         let [2, hi, lo, 1, data @ ..] = payload else {
             return;

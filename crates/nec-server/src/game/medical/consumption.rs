@@ -61,6 +61,25 @@ impl DrinkProgress {
 }
 
 impl Game {
+    // Stock UseAndSync keeps the original object for a partially used
+    // drainable. Replacing it clears the hand and reorders duplicate items.
+    pub(in crate::game) fn publish_consumed_items(
+        &mut self,
+        actor: i16,
+        edits: impl IntoIterator<Item = ItemEdit>,
+    ) {
+        for edit in edits {
+            if let Some(item) = edit.insert.as_ref().filter(|i| Some(i.id()) == edit.remove) {
+                if let Some(info) = self.inventory.catalog().info(item.registry_id()) {
+                    let stats = item_stats(&edit.container, item, &info.script);
+                    self.push(Target::Player(actor), PacketType::ItemStats, stats);
+                    continue;
+                }
+            }
+            self.publish_item_edits(actor, vec![edit]);
+        }
+    }
+
     pub(in crate::game) fn remember_interrupted_smoking(&mut self, actor: i16, id: i8, job: &Job) {
         let Some(item) = &job.item else { return };
         if !matches!(job.action, HealthAction::Eat | HealthAction::Pills) {
@@ -270,12 +289,69 @@ impl Game {
         let record = self
             .lookup_medical_item(&reference)
             .ok_or_else(|| refused("the drink is no longer owned"))?;
-        let mut fluid =
+        let fluid =
             item_fluid(&record, &info.script).ok_or_else(|| refused("invalid drink state"))?;
         if (fluid.amount() - (drink.initial - drink.consumed)).abs() > 0.0001 {
             return Err(refused("the vessel contents changed during the drink"));
         }
         let amount = amount.min(fluid.amount());
+        self.consume_drink(actor, reference, record, fluid, amount, false)?;
+        Ok(drink.consumed + amount)
+    }
+
+    // IsoGameCharacter.autoDrink checks one root item per simulation update.
+    // The preference travels in NetworkPlayerVariables, including changes made
+    // through the bottle context menu while connected.
+    pub(in crate::game) fn auto_drink(&mut self, actor: i16, flags: i16) -> Result<(), Reject> {
+        use nec_proto::zombie::PlayerPosition;
+        const AUTO_DRINK: i16 = 1 << 14;
+        const CHARGING_OR_GRAPPLING: i16 = (1 << 5) | (1 << 6) | (1 << 12) | (1 << 13);
+        let Some(body) = self.bodies.get(&actor) else { return Ok(()) };
+        let thirst = body.condition.stats[THIRST];
+        if thirst <= 0.1
+            || flags & AUTO_DRINK == 0
+            || flags & (PlayerPosition::ASLEEP | PlayerPosition::ON_FLOOR | CHARGING_OR_GRAPPLING) != 0
+            || self.active_climbs.contains_key(&actor)
+            || self.player_aiming_since.contains_key(&actor)
+            || self.delayed_exits.contains_key(&actor)
+            || !self.medical_range(actor, actor)
+        {
+            return Ok(());
+        }
+        let catalog = self.inventory.catalog();
+        let source = self.inventory.loaded_player_items(actor).iter().find_map(|record| {
+            let script = &catalog.info(record.registry_id())?.script;
+            let fluid = item_fluid(record, script)?;
+            if fluid.amount() < 0.12 || !fluid.ingredients().all(|(name, _)| {
+                let Some(name) = name else { return false };
+                catalog.fluid_properties(name).map_or_else(
+                    || matches!(name, "Water" | "CarbonatedWater"),
+                    |p| p.categories.iter().any(|c| c == "Water")
+                        && (!p.hazardous || !self.sandbox.enable_tainted_water_text),
+                )
+            }) {
+                return None;
+            }
+            Some((record.clone(), fluid))
+        });
+        let Some((record, fluid)) = source else { return Ok(()) };
+        let reference = ItemRef {
+            container: ContainerId::PlayerInventory { player: actor },
+            id: record.id(),
+        };
+        let amount = (thirst * 2.0).min(fluid.amount());
+        self.consume_drink(actor, reference, record, fluid, amount, true)
+    }
+
+    fn consume_drink(
+        &mut self,
+        actor: i16,
+        reference: ItemRef,
+        record: ItemRecord,
+        mut fluid: FluidContainer,
+        amount: f32,
+        automatic: bool,
+    ) -> Result<(), Reject> {
         let mut body = self.bodies[&actor].clone();
         let catalog = self.inventory.catalog();
         let mut dose = DrinkDose::default();
@@ -305,15 +381,26 @@ impl Game {
         let updated = fluid
             .write_item(&record)
             .ok_or_else(|| refused("could not update the drink"))?;
+        let info = catalog.info(record.registry_id()).ok_or_else(|| refused("unknown drink"))?;
         let (kind, update) =
             fluid_item_update(actor, &reference.container, &updated, &info.script, &fluid);
-        let writes = self.profile_write(actor, &body).into_iter().collect();
-        self.inventory
-            .apply_item_edits(&[edited(reference, updated)], writes)?;
+        let write = self.profile_write(actor, &body).ok_or_else(|| refused("missing drink owner"))?;
+        self.inventory.apply_item_edits(&[edited(reference, updated)], vec![write])?;
+        if automatic {
+            // DrinkFluid sends this subset before SyncItemFields to the owner only.
+            let fields = [BOREDOM, ENDURANCE, FATIGUE, HUNGER, INTOXICATION, STRESS, THIRST];
+            let mask = fields.iter().fold(0i32, |bits, i| bits | (1 << i));
+            let mut stats = actor.to_be_bytes().to_vec();
+            stats.extend(mask.to_be_bytes());
+            for i in fields {
+                stats.extend(body.condition.stats[i].to_be_bytes());
+            }
+            self.push(Target::Player(actor), PacketType::SyncPlayerStats, stats);
+        }
         self.bodies.insert(actor, body);
         self.push(Target::Player(actor), kind, update);
         self.sync_carry_change(actor);
-        Ok(drink.consumed + amount)
+        Ok(())
     }
 
     pub(super) fn consumption_duration(&mut self, job: &Job) -> i64 {
@@ -1165,6 +1252,68 @@ mod tests {
             assert_eq!(&bytes[11..15], &uses.to_be_bytes(), "{name}");
             assert_eq!(&bytes[15..19], &fraction.to_be_bytes(), "{name}");
         }
+    }
+
+    #[test]
+    fn auto_drink_obeys_control_and_sandbox_and_retries_both_changes() {
+        let media = nec_game::find_media_dir().unwrap();
+        let data = nec_game::GameData::load(&media, "Muldraugh, KY").unwrap();
+        let (store, fail) = fixtures::store_with_failure_injection(Box::new(nec_persist::MemoryStore::new()));
+        let mut game = Game::new(data.inventory(store, 19));
+        let container = ContainerId::PlayerInventory { player: 1 };
+        let desc = nec_proto::default_survivor_desc("water", "");
+        game.prepare_character(1, "water", 0, &[], &desc, &[]).unwrap();
+        game.player_ready(1, (10746.5, 9408.5, 0.0));
+        let registry = game.inventory.catalog().lookup("Base.WaterBottle").unwrap();
+        for (id, name, volume) in [
+            (21, "Water", 0.11), (22, "TaintedWater", 0.8), (23, "Water", 0.12),
+            (24, "Water", 0.9),
+        ] {
+            let item = game.inventory.build_item(registry, id).unwrap();
+            let fluid = FluidContainer::filled(1.0, "BottlePlastic", name, volume).unwrap();
+            game.inventory.insert_item(&container, fluid.write_item(&item).unwrap()).unwrap();
+        }
+        let amount = |g: &Game, id| {
+            let item = g.inventory.loaded_player_items(1).iter().find(|i| i.id() == id).unwrap();
+            g.inventory_fluid(item).unwrap().amount()
+        };
+        let enabled = 1 << 14;
+        game.outbox.clear();
+        game.bodies.get_mut(&1).unwrap().condition.stats[THIRST] = 0.1;
+        game.auto_drink(1, enabled).unwrap();
+        game.bodies.get_mut(&1).unwrap().condition.stats[THIRST] = 0.48;
+        for flags in [0, enabled | 4, enabled | 32, enabled | 512, enabled | 4096] {
+            game.auto_drink(1, flags).unwrap();
+        }
+        assert!(game.sandbox.enable_tainted_water_text);
+        fail();
+        assert!(game.auto_drink(1, enabled).is_err());
+        assert_eq!(amount(&game, 23), 0.12);
+        assert_eq!(game.bodies[&1].condition.stats[THIRST], 0.48);
+        assert!(game.outbox.is_empty());
+        game.auto_drink(1, enabled).unwrap();
+        assert_eq!(amount(&game, 23), 0.);
+        assert_eq!(amount(&game, 24), 0.9);
+        assert_eq!(game.outbox[0].kind, PacketType::SyncPlayerStats);
+        assert_eq!(&game.outbox[0].payload[..6], &[0, 1, 0, 10, 2, 154]);
+        assert_eq!(game.outbox[1].kind, PacketType::SyncItemFields);
+        assert!(game.outbox.iter().all(|m| m.target == Target::Player(1)));
+        game.auto_drink(1, enabled).unwrap();
+        assert_eq!(amount(&game, 21), 0.11);
+        assert_eq!(amount(&game, 22), 0.8);
+        assert!((amount(&game, 24) - 0.06).abs() < 1e-5);
+        let key = game.inventory.loaded_player_profile_key(1).unwrap();
+        let profile = nec_proto::health::SavedProfile::decode(&game.inventory.store().get(&key).unwrap()).unwrap();
+        assert!(profile.condition.stats[THIRST] < 1e-5);
+        assert_eq!(profile.condition.stats[POISON], 0.0);
+        game.sandbox = game.sandbox.clone().with_options(
+            &[("EnableTaintedWaterText".into(), "false".into())].into_iter().collect(),
+        );
+        assert!(!game.sandbox.enable_tainted_water_text);
+        game.bodies.get_mut(&1).unwrap().condition.stats[THIRST] = 0.25;
+        game.auto_drink(1, enabled).unwrap();
+        assert!((amount(&game, 22) - 0.3).abs() < 1e-5);
+        assert!((game.bodies[&1].condition.stats[POISON] - 5.25).abs() < 1e-5);
     }
 
     #[test]

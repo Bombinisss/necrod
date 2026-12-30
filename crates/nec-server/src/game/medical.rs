@@ -17,10 +17,15 @@ use nec_proto::{
     PacketType,
 };
 
+mod admin;
 pub(super) mod cleaning;
 pub(super) mod clothing_extra;
 pub(super) mod makeup;
+pub(super) mod grooming;
 pub(super) mod consumption;
+pub(super) mod dump;
+pub(super) mod consolidate;
+pub(super) mod extinguish;
 pub(super) mod dressing_craft;
 pub(super) mod crafting;
 pub(super) mod evolved;
@@ -117,6 +122,58 @@ impl Game {
         (x - px).abs() <= 2.0 && (y - py).abs() <= 2.0 && (z - pz).abs() < 1.0
     }
 
+    fn can_wake_other(&self, actor: i16, target: i16) -> bool {
+        actor != target
+            && self.health_rules.sleep_allowed
+            && self.medical_range(actor, target)
+            && !self.delayed_exits.contains_key(&target)
+            && !self.delayed_exits.contains_key(&actor)
+            && self.can_see_player(actor, target)
+            && self.bodies[&target].condition.asleep
+    }
+
+    pub(super) fn prepare_wake_other(
+        &self, actor: i16, request: &nec_proto::timed_action::TimedRequest,
+    ) -> Result<Effect, &'static str> {
+        use nec_proto::timed_action::{Argument, arguments};
+        let args = arguments(&request.arguments).map_err(|_| "invalid wake arguments")?;
+        let (Some(Argument::Player(sender, slot)), Some(Argument::Player(target, 255))) =
+            (Argument::named(&args, "character"), Argument::named(&args, "otherPlayer"))
+        else {
+            return Err("missing wake participants");
+        };
+        if self.slots.get(&actor) != Some(&i16::from(*slot))
+            || !self.wire_player_is(actor, *sender)
+            || !self.can_wake_other(actor, *target)
+        {
+            return Err("wake participants unavailable");
+        }
+        Ok(Effect::WakeOther(*target))
+    }
+
+    pub(super) fn finish_wake_other(&mut self, actor: i16, target: i16) {
+        if !self.can_wake_other(actor, target) || !self.clear_player_sleep(target) {
+            return;
+        }
+        let (x, y, _) = self.positions[&target];
+        // ObjectChangePacket writes player discriminator, online ID and WAKE_UP.
+        // Only the owning client can dismiss its sleep fade and local wake deadline.
+        let [hi, lo] = target.to_be_bytes();
+        let owner = self.connection_owner(target);
+        let mut recipients = std::collections::BTreeSet::from([owner]);
+        for observer in self.zombie_connections() {
+            if observer.relevant_to(x, y, f32::from(observer.relevant_range) * 8.0)
+                && self.can_see_player(observer.id, target)
+                && (observer.id == actor || self.remote_players.contains(&(observer.id, target)))
+            {
+                recipients.insert(self.connection_owner(observer.id));
+            }
+        }
+        for id in recipients {
+            self.push(Target::Player(id), PacketType::ObjectChange, vec![1, hi, lo, 31]);
+        }
+    }
+
     pub(crate) fn on_medical_request(&mut self, kind: PacketType, actor: i16, payload: &[u8]) {
         let Ok((slot, other)) = health::read_medical_request(payload) else {
             return;
@@ -185,6 +242,7 @@ impl Game {
         self.medical.viewing.retain(|pair, _| unaffected(pair));
         let canceled: Vec<_> = self.timed.extract_if(.., |pending| {
             matches!(&pending.effect, Effect::Health(job) if job.patient == player || pending.online_id == player)
+                || matches!(pending.effect, Effect::WakeOther(target) if target == player || pending.online_id == player)
         }).collect();
         for pending in canceled {
             if pending.online_id != player && !self.dead.contains(&pending.online_id) {
@@ -613,7 +671,9 @@ impl Game {
                     edits.push(self.use_medical_item(reference)?);
                 }
                 part.alcohol_level += power;
-                part.additional_pain += power * 13.0 - doctor / 2.0;
+                if !self.player_health_cheat(actor) {
+                    part.additional_pain += power * 13.0 - doctor / 2.0;
+                }
                 0x00608200
             }
             HealthAction::RemoveGlass => {
@@ -832,7 +892,7 @@ impl Game {
         worn: Vec<nec_proto::equip::WornGarment>,
         hands: (i32, i32),
     ) -> Result<(), Reject> {
-        use super::worn_indices;
+        use super::saved_worn_indices;
         let mut inv = self
             .inventory
             .player_inventory(actor)
@@ -853,7 +913,7 @@ impl Game {
             .get(&actor)
             .and_then(|body| self.profile_write_with_hands(actor, body, hands))
             .ok_or_else(|| refused("missing worn item profile"))?;
-        let indices = worn_indices(&inv.items, &worn);
+        let indices = saved_worn_indices(&inv.items, &worn);
         self.inventory
             .set_player_wear(actor, inv.clone(), &indices, vec![profile])?;
         self.send_medical_edits(actor, edits);

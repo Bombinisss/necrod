@@ -97,6 +97,7 @@ impl Game {
             if species.pregnant_period.is_some() {
                 let mut pregnancy = Pregnancy::start(age, dam.born);
                 pregnancy.father_genome = male.genome.clone();
+                dam.inactive_pregnancy = None;
                 dam.pregnancy = Some(pregnancy);
             } else {
                 dam.try_avian_fertilization(male, species, age);

@@ -11,6 +11,30 @@ fn crash_loss(delta: f32, front: bool, base: f32, resistance: Option<f32>) -> f3
 }
 
 impl Game {
+    // ISVehicleAnimalUI sends BaseVehicle.getId and IsoAnimal.getAnimalID.
+    // The latter is a durable ID, unlike the online ID used by animal.kill.
+    pub(super) fn kill_trailer_resident(&mut self, actor: i16, command: &nec_proto::table::Command) -> Option<()> {
+        if command.args.len() != 2 {
+            return None;
+        }
+        let vehicle = i16::try_from(command.integer("vehicle")?).ok()?;
+        let (durable, _, _) = self.animal_trailer(actor, vehicle)?;
+        let animal = command.integer("id")?;
+        let known = self.animals.known.get(&actor)?;
+        let (&id, current) = self.animals.records.iter().find(|(id, record)| {
+            record.id == animal && record.place == Place::Trailer(durable) && known.contains(id)
+        })?;
+        if current.health <= 0. || current.invincible {
+            return None;
+        }
+        // Like crash deaths, leave the body in its slot until an unload.
+        let mut next = current.clone();
+        next.health = 0.;
+        self.commit_animal(id, next, &[], vec![]).ok()?;
+        self.publish_animal(id, true);
+        Some(())
+    }
+
     // AnimalPacket.isConsistent drops a trailer baseline if the client
     // hasn't installed the vehicle yet. Repeat once after initial streaming,
     // rechecking the recipient, current trailer and live visibility.
@@ -51,7 +75,7 @@ impl Game {
             return Ok(injuries);
         }
         for (&id, animal) in &self.animals.records {
-            if animal.place != Place::Trailer(durable) || animal.health < 0.0 {
+            if animal.place != Place::Trailer(durable) || animal.health < 0.0 || animal.invincible {
                 continue;
             }
             let species = self
@@ -216,6 +240,63 @@ pub(super) mod tests {
         game.tick_vehicles();
         let vehicle = game.vehicle_for_animal(1, 99).unwrap();
         (game, vehicle, at, fail)
+    }
+
+    #[test]
+    fn trailer_editor_binds_durable_animal_to_visible_vehicle_and_keeps_body_inside() {
+        use nec_proto::table::{Command, Value};
+        let (mut game, vehicle, at, fail) = shared_livestock_trailer();
+        game.console_command("adduser trailer1 necrod-fixture");
+        game.login_account(1, "127.0.0.1".parse().unwrap(), &nec_proto::Login {
+            username: "trailer1".into(),
+            password: crate::game::services::FIXTURE_VERIFIER.into(),
+            client_version: "42.23.0".into(),
+            auth_type: 1,
+        }).unwrap();
+        game.mark_services_joined(1);
+        let mut hen = Record::newborn(1, "hen".into(), at, 0.);
+        hen.id = 5332;
+        hen.place = Place::Trailer(99);
+        game.commit_animal(1, hen, &[], vec![]).unwrap();
+        game.tick_animals(0);
+        let kill = |v: i16, id: i32| Command {
+            slot: 255,
+            module: "animal".into(),
+            verb: "killInTrailer".into(),
+            args: vec![
+                (Value::Text("vehicle".into()), Value::Number(v.into())),
+                (Value::Text("id".into()), Value::Number(id.into())),
+            ],
+        };
+        let cmd = kill(vehicle, 5332);
+        game.on_animal_command(1, &cmd);
+        assert!(game.animals.records[&1].health > 0.);
+        game.console_command("setrole trailer1 admin");
+        game.outbox.clear();
+        game.on_animal_command(1, &kill(vehicle, 1));
+        game.on_animal_command(1, &kill(-1, 5332));
+        game.animals.known.get_mut(&1).unwrap().remove(&1);
+        game.on_animal_command(1, &cmd);
+        game.animals.known.get_mut(&1).unwrap().insert(1);
+        game.animals.records.get_mut(&1).unwrap().invincible = true;
+        game.on_animal_command(1, &cmd);
+        game.animals.records.get_mut(&1).unwrap().invincible = false;
+        fail();
+        game.on_animal_command(1, &cmd);
+        assert!(game.outbox.is_empty());
+        assert!(game.animals.records[&1].health > 0.);
+        game.on_animal_command(1, &cmd);
+        let resident = &game.animals.records[&1];
+        assert_eq!(resident.health, 0.);
+        assert_eq!(resident.place, Place::Trailer(99));
+        assert!(resident.carcass.is_none());
+        for actor in [1, 2] {
+            assert!(game.outbox.iter().any(|m| m.target == Target::Player(actor)
+                && m.kind == PacketType::AnimalUpdateReliable));
+        }
+        game.outbox.clear();
+        game.on_animal_command(1, &cmd);
+        assert!(game.outbox.is_empty());
     }
 
     #[test]

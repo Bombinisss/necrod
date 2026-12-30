@@ -270,7 +270,7 @@ mod tests {
             r.take(29).unwrap();
             if flags & 2 != 0 { r.utf().unwrap(); }
             if full { r.utf().unwrap(); r.utf().unwrap(); }
-            r.take(9).unwrap();
+            if flags & 6 != 0 { r.take(9).unwrap(); }
             if flags & 64 != 0 { r.f32().unwrap(); }
             assert_eq!(r.utf().unwrap(), "Lamb");
             assert_eq!(r.i16().unwrap(), 1);

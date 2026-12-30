@@ -58,7 +58,7 @@ impl Game {
                     return;
                 }
                 if armor.changed() {
-                    let worn = super::worn_indices(&armor.inventory.items, &armor.worn);
+                    let worn = crate::game::saved_worn_indices(&armor.inventory.items, &armor.worn);
                     match self.inventory.queue_wear_refresh(actor, &armor.inventory, &worn) {
                         Ok(Some(receipt)) => {
                             self.begin_contact(actor, peer);

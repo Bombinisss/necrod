@@ -345,6 +345,39 @@ fn extracting_a_bullet_replaces_bleeding_and_preserves_other_wounds() {
 }
 
 #[test]
+fn health_cheat_disinfect_waives_only_pain_for_an_authorized_doctor() {
+    for (role, requested, painless) in [
+        ("user", true, false), ("admin", false, false), ("admin", true, true),
+    ] {
+        let mut game = game();
+        game.console_command("adduser medic necrod-fixture");
+        game.console_command(&format!("setrole medic {role}"));
+        let login = nec_proto::Login {
+            username: "medic".into(),
+            password: crate::game::services::FIXTURE_VERIFIER.into(),
+            client_version: "42.23.0".into(),
+            auth_type: 1,
+        };
+        game.login_account(1, "127.0.0.1".parse().unwrap(), &login).unwrap();
+        game.mark_services_joined(1);
+        if requested {
+            game.on_role_packet(1, PacketType::Cheats, &[0, 0, 0, 0, 0, 1, 9]);
+        }
+        assert_eq!(game.player_health_cheat(1), painless);
+        let bottle = medicine(52);
+        let item = game.inventory.build_item(2, bottle.id).unwrap();
+        game.inventory.insert_item(&bottle.container, item).unwrap();
+        game.bodies.get_mut(&0).unwrap().part_mut(Part::HandR).scratch_time = 10.0;
+        game.finish_health_action(1, job(HealthAction::Disinfect, Some(bottle.clone()), true)).unwrap();
+        let hand = &game.bodies[&0].condition.body.parts[1];
+        assert_eq!(hand.additional_pain == 0.0, painless);
+        assert!((hand.alcohol_level - 1.6).abs() < 0.00001);
+        let saved = game.lookup_medical_item(&bottle).unwrap();
+        assert!((FluidContainer::from_item(&saved).unwrap().amount() - 0.45).abs() < 0.00001);
+    }
+}
+
+#[test]
 fn disinfect_uses_weighted_alcohol_and_rechecks_the_bottles_volume() {
     let mut game = game();
     let bottle = medicine(52);

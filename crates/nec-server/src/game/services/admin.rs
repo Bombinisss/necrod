@@ -207,8 +207,10 @@ impl Game {
         if !line.split_whitespace().next()?.eq_ignore_ascii_case("additem") {
             return None;
         }
-        if caller.is_some_and(|id| !self.has_capability(id, "AddItem")) {
-            return Some("Permission denied.".into());
+        if let Some(id) = caller.filter(|&id| !self.has_capability(id, "AddItem")) {
+            let name = &self.services.online.get(&id)?.username;
+            let command = if line.len() > 4096 { "additem" } else { line };
+            return Some(format!(r#"Player "{name}" has not right to execute "{command}" command"#));
         }
         let args = nec_game::commands::split_words(line);
         let usage = "Usage: additem [username] item [count]";
@@ -259,6 +261,9 @@ impl Game {
             packet.extend_from_slice(edit.insert.as_ref().expect("insert-only grant").as_bytes());
         }
         self.push(Target::Player(target), AddItemInInventory, packet);
+        let actor = caller.and_then(|id| self.services.online.get(&id))
+            .map_or("admin", |p| p.username.as_str());
+        self.append_server_log("admin.log", &format!("{actor} added item {item} in {name}'s inventory"));
         eprintln!("admin: {caller:?} granted {} {item} to {name}", edits.len());
         Some(format!("Item {item} Added in {name}'s inventory."))
     }
@@ -275,6 +280,8 @@ impl Game {
         };
         let required = match kind {
             ChangePlayerStats => "CanSeePlayersStats",
+            PlayerXp => "CanModifyPlayerStatsInThePlayerStatsUI",
+            SyncPlayerStats => "CanModifyBodyStats",
             RequestNetworkUsers => "SeeNetworkUsers",
             NetworkUserAction => "ModifyNetworkUsers",
             BanUnbanUserAction | ViewBannedIPs | ViewBannedSteamIDs => "BanUnbanUser",
@@ -295,6 +302,12 @@ impl Game {
             return;
         }
         match kind {
+            SyncPlayerStats => {
+                self.edit_body_stats(id, payload);
+            }
+            PlayerXp => {
+                self.edit_player_trait(id, payload);
+            }
             ChangePlayerStats => {
                 self.change_player_stats(id, payload);
             }
@@ -395,9 +408,9 @@ impl Game {
             put_utf(&mut body, ""); // Steam admission is deferred
             put_utf(&mut body, account.display_name.as_deref().unwrap_or(&account.username));
             body.extend([u8::from(connected), u8::from(connected)]); // UDPRakNet = 1
-            put_i32(&mut body, account.warnings);
-            put_i32(&mut body, 0); // no suspicion counters for current detectors
-            put_i32(&mut body, account.kicks);
+            for total in state.user_counters(key) {
+                put_i32(&mut body, total);
+            }
             body.push(1);
             put_utf(&mut body, &ip.map(|ip| ip.to_string()).unwrap_or_default());
             put_utf(&mut body, "");
@@ -459,12 +472,29 @@ impl Game {
         if self.commit_accounts(next).is_err() {
             return Some("Account change failed.".into());
         }
-        self.role_updates(&previous);
-        // GameServer.changeRole also refreshes the delay on same-role assignments.
-        if let Some((&id, _)) = self.services.online.iter().find(|(_, p)| canonical(&p.username) == key) {
-            self.role_changed_at(id, self.now_ms());
-        }
+        let actor = caller.and_then(|id| self.services.online.get(&id))
+            .map_or_else(|| "admin".to_owned(), |p| p.username.clone());
+        self.finish_role_grant(&previous, &actor, name);
         Some(format!("User {name} is now {requested}"))
+    }
+
+    // Both /setaccesslevel and the Users list call GameServer.changeRole.
+    // Log the operator action, not an incident against the target's account.
+    fn finish_role_grant(&mut self, previous: &super::accounts::Accounts, actor: &str, name: &str) {
+        let role = self.services.accounts.role_for(name);
+        let same = role == previous.role_for(name);
+        self.append_server_log("admin.log", &format!(
+            "{actor} granted {} access level on {name}", role.name
+        ));
+        self.role_updates(previous);
+        // Even a repeat assignment refreshes the delay and both snapshots.
+        // Never re-grant powers the player has turned off in this role.
+        if same {
+            if let Some(id) = self.service_player(name) {
+                self.role_changed_at(id, self.now_ms());
+                self.publish_role_state(id, true);
+            }
+        }
     }
 
     fn may_administer(&self, actor: i16, key: &str) -> bool {
@@ -496,6 +526,7 @@ impl Game {
             }
             1 if argument.is_empty() && key != canonical(actor) => {
                 next.users.remove(&key)?;
+                next.logs.remove(&key);
                 next.retired.insert(key.clone());
                 Some("Your account was removed.")
             }
@@ -527,27 +558,28 @@ impl Game {
             }
             _ => return None,
         };
-        next.log(
-            &key,
-            "AdminLog",
-            [
-                "Account created",
-                "Account deleted",
-                "TOTP secret reset",
-                "Password reset",
-                "Password changed",
-                "Role changed",
-            ][usize::from(action)],
-            actor,
-            1,
-        );
         self.commit_accounts(next).ok()?;
+        // NetworkUserActionPacket does not add incidents to the user's
+        // history. Audit the operation separately, never its credential.
+        if let Some(operation) = [
+            "created account",
+            "deleted account",
+            "reset TOTP secret for",
+            "reset password for",
+            "changed password for",
+        ].get(usize::from(action)) {
+            self.append_server_log("admin.log", &format!("{actor} {operation} {username}"));
+        }
         if let Some(reason) = reason {
             if let Some(target) = self.service_connection(&key) {
                 self.kick_service_player(target, reason);
             }
         }
-        self.role_updates(&previous);
+        if action == 5 {
+            self.finish_role_grant(&previous, actor, &username);
+        } else {
+            self.role_updates(&previous);
+        }
         self.send_network_users(id);
         Some(())
     }
@@ -600,15 +632,18 @@ impl Game {
                     }
                     next.banned_ips.entry(player.address).or_insert_with(|| ban.clone());
                 }
-                next.banned_users.insert(key.clone(), ban);
+                next.ban_account(key.clone(), ban);
                 disconnect = target.map(|player| (player, "You were banned", ""));
                 "Account banned"
             }
             2 | 4 => {
+                if !self.effective_role(id).may_release_to(next.default_user()) {
+                    return None;
+                }
                 // Both unban buttons operate after the target has disconnected.
                 let count = next.banned_ips.len();
                 next.banned_ips.retain(|_, entry| canonical(&entry.username) != key);
-                if next.banned_users.remove(&key).is_none() && next.banned_ips.len() == count {
+                if !next.unban_account(&key) && next.banned_ips.len() == count {
                     return None;
                 }
                 "Account unbanned"
@@ -637,21 +672,27 @@ impl Game {
             }
             _ => return None,
         };
-        let detail = format!("{result} {reason}").trim_end().to_owned();
-        next.log(
-            &key,
-            if action == 0 {
-                "Kicked"
-            } else if matches!(action, 1..=4 | 6) {
-                "Banned"
-            } else {
-                "AdminLog"
-            },
-            if account_action { &reason } else { &detail },
-            actor,
-            1,
-        );
+        // A standalone IP can also be the literal name of a different
+        // account. Never attach address maintenance to its user history.
+        if account_action {
+            let kind = if action == 0 { "Kicked" } else { "Banned" };
+            next.log(&key, kind, &reason, actor, 1);
+        } else if action != 5 {
+            let detail = format!("{result} {reason}").trim_end().to_owned();
+            let kind = if action == 6 { "Banned" } else { "AdminLog" };
+            next.log(&key, kind, &detail, actor, 1);
+        }
         self.commit_accounts(next).ok()?;
+        if account_action {
+            let operation = match action {
+                0 => "kicked",
+                1 | 3 => "banned",
+                _ => "unbanned",
+            };
+            self.append_server_log("admin.log", &format!("{actor} {operation} user {username}"));
+        } else if action == 5 {
+            self.append_server_log("admin.log", &format!("{actor} unbanned IP {username}"));
+        }
         if let Some((player, description, message)) = disconnect {
             self.queue_service_disconnect(player, description, message);
             self.session_gone(player);
@@ -693,8 +734,19 @@ impl Game {
         if action != 0 || !arg.is_empty() {
             return None;
         }
-        let target = self.service_player(&username)?;
-        if self.dead.contains(&target) || self.dead.contains(&id) {
+        // GameServer.getPlayerByUserName is exact for panel actions. Resolve
+        // actual accounts first and never choose between duplicate labels.
+        let target = self.services.online.iter().find_map(|(&other, p)| {
+            (p.username == username).then_some(other)
+        }).or_else(|| {
+            let mut matches = self.services.online.iter().filter_map(|(&other, p)| {
+                (self.live_teleport_player(other) && self.player_display_name(&p.username) == username)
+                    .then_some(other)
+            });
+            let one = matches.next()?;
+            matches.next().is_none().then_some(one)
+        })?;
+        if !self.live_teleport_player(target) || !self.live_teleport_player(id) {
             return None;
         }
         let (subject, destination) = if kind == TeleportUserAction {
@@ -734,7 +786,6 @@ impl Game {
                 {
                     return None;
                 }
-                next.users.get_mut(&key)?.warnings = account.warnings.checked_add(points)?;
                 next.log(&key, "WarningPoint", &reason, actor, points);
                 warning = Some((points, reason));
             }
@@ -762,6 +813,10 @@ impl Game {
             self.send_user_log(id, &username);
             return Some(());
         }
+        let [warnings, _, kicks] = next.user_counters(&key);
+        let target = next.users.get_mut(&key)?;
+        target.warnings = warnings;
+        target.kicks = kicks;
         self.commit_accounts(next).ok()?;
         if let Some((points, reason)) = warning {
             self.append_server_log("admin.log", &format!(

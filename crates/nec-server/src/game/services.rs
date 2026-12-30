@@ -15,6 +15,8 @@ mod login_queue;
 mod options;
 mod staff_modes;
 mod experience;
+mod player_traits;
+mod body_stats;
 mod validation;
 mod remove_item;
 mod inventory_admin;
@@ -44,6 +46,7 @@ use super::{Game, Target};
 use accounts::{Accounts, Role};
 
 const ACCOUNTS_KEY: &str = "m7:accounts:v1";
+const UNLIMITED_ENDURANCE: usize = 5;
 const UNLIMITED_CARRY: usize = 8;
 const BUILD_CHEAT: usize = 9;
 // CheatType ordinal -> existing service state index. The old force and role
@@ -95,6 +98,9 @@ pub(super) struct Services {
     ingress: ingress::Ingress,
     accounts: Accounts,
     online: BTreeMap<i16, Online>,
+    // Default admins first, then descending role position. Only reliable
+    // motion needs the remote observers outside normal spatial relevance.
+    motion_ranks: std::sync::OnceLock<Vec<(bool, i32, i16)>>,
     queue: login_queue::LoginQueue,
     // SafetySystemManager retains choices across connections, not server restarts.
     saved_safety: std::collections::VecDeque<(String, bool, u64)>,
@@ -124,6 +130,7 @@ impl Default for Services {
             ingress: ingress::Ingress::default(),
             accounts: Accounts::default(),
             online: BTreeMap::new(),
+            motion_ranks: Default::default(),
             queue: Default::default(),
             saved_safety: Default::default(),
             map: world_map::WorldMap::default(),
@@ -218,10 +225,17 @@ impl Game {
             PacketType::RolesEdit if self.has_capability(id, "RolesWrite") => {
                 let previous = self.services.accounts.clone();
                 let mut next = previous.clone();
-                if next.edit_role(self.effective_role(id), payload).is_some()
-                    && self.commit_accounts(next).is_ok()
-                {
-                    self.role_updates(&previous);
+                let Some(effect) = next.edit_role(self.effective_role(id), payload) else {
+                    return;
+                };
+                if self.commit_accounts(next).is_ok() {
+                    match effect {
+                        accounts::RoleEdit::Roster => {}
+                        accounts::RoleEdit::Setup(name) => {
+                            self.refresh_role_members(&previous, Some(&name));
+                        }
+                        accounts::RoleEdit::Reassign => self.role_updates(&previous),
+                    }
                     let body = self.services.accounts.snapshot();
                     // Roles.java broadcasts edits even to clients that cannot request the list.
                     let joined: Vec<_> = self
@@ -259,26 +273,36 @@ impl Game {
         let previous = self.services.online.get(&id)?.extra;
         let god_changed = previous[3] != requested[3] && self.services.online[&id].admin_flags[3] == 0;
         if god_changed && !self.settle_player_fire(id) {
+            self.publish_role_state(id, false);
             return None;
         }
         let carry_changed = previous[UNLIMITED_CARRY] != requested[UNLIMITED_CARRY];
-        if carry_changed {
+        let endurance_changed = previous[UNLIMITED_ENDURANCE] != requested[UNLIMITED_ENDURANCE];
+        if carry_changed || endurance_changed {
             self.advance_received_clock();
         }
         let extra = &mut self.services.online.get_mut(&id)?.extra;
         if *extra != requested {
             *extra = requested;
+            if !self.commit_power_profile(
+                id,
+                god_changed && requested[3] != 0,
+                endurance_changed && requested[UNLIMITED_ENDURANCE] != 0,
+            ) {
+                self.services.online.get_mut(&id)?.extra = previous;
+                self.publish_role_state(id, false);
+                return Some(());
+            }
             if god_changed && requested[3] == 0 {
                 self.god_disabled(id);
-            }
-            self.publish_role_state(id, false);
-            if god_changed && self.player_god_mode(id) {
-                self.restore_god_mode_health(id);
             }
             if carry_changed {
                 self.sync_carry_change(id);
             }
         }
+        // Stock echoes the filtered selection even on a no-op, so the
+        // editor can discard a speculative toggle rejected by the role.
+        self.publish_role_state(id, false);
         Some(())
     }
 
@@ -520,6 +544,7 @@ impl Game {
         self.finish_loading_profiles(id);
         if let Some(player) = self.services.online.get_mut(&id) {
             player.joined = true;
+            self.services.motion_ranks.take();
             self.replay_wars(id);
             self.replay_hidden_authors(id);
         }
@@ -562,6 +587,7 @@ impl Game {
         self.flush_packet_rates(id, true);
         self.services.ingress.forget(id);
         if let Some(player) = self.services.online.remove(&id) {
+            self.services.motion_ranks.take();
             self.leave_login_queue(id);
             self.forget_group_player(id, &player.username);
         }
@@ -626,6 +652,7 @@ impl Game {
 
     pub(super) fn apply_whitelist_death(&mut self, change: DeathWhitelist) {
         self.services.accounts = change.0;
+        self.services.motion_ranks.take();
     }
 
     pub(crate) fn admit_character_creation(&mut self, id: i16) -> bool {
@@ -704,10 +731,30 @@ impl Game {
         )
     }
 
+    pub(super) fn reliable_motion_observers(&self, sender: i16) -> impl Iterator<Item = i16> + '_ {
+        let ranks = self.services.motion_ranks.get_or_init(|| {
+            let admin = self.services.accounts.default_admin();
+            let mut ranks: Vec<_> = self.services.online.iter()
+                .filter(|(id, player)| player.joined && self.connection_owner(**id) == **id)
+                .map(|(&id, player)| {
+                    let role = self.services.accounts.role_for(&player.username);
+                    (role.name == admin.name, role.position, id)
+                }).collect();
+            ranks.sort_unstable_by(|a, b| b.cmp(a));
+            ranks
+        });
+        let position = self.effective_role(sender).position;
+        ranks.iter()
+            .take_while(move |&&(admin, rank, _)| admin || rank > position)
+            .map(|&(_, _, id)| id)
+            .filter(move |&id| id != sender)
+    }
+
     fn commit_accounts(&mut self, next: Accounts) -> io::Result<()> {
         next.validate()?;
         save(self.inventory.store_mut(), ACCOUNTS_KEY, &next)?;
         self.services.accounts = next;
+        self.services.motion_ranks.take();
         Ok(())
     }
 
@@ -801,14 +848,24 @@ impl Game {
     }
 
     fn role_updates(&mut self, previous: &Accounts) {
+        self.refresh_role_members(previous, None);
+    }
+
+    // Roles.setupRole refreshes every member of that role, even on an
+    // unchanged save. Other roles can be renumbered by the same save but
+    // their players are rebound solely by the roster packet.
+    fn refresh_role_members(&mut self, previous: &Accounts, setup: Option<&str>) {
         let changed: Vec<_> = self
             .services
             .online
             .iter()
             .filter_map(|(id, player)| {
                 let role = self.services.accounts.role_for(&player.username);
-                (role != previous.role_for(&player.username))
-                    .then_some((*id, role.has("LoginOnServer")))
+                let refresh = match setup {
+                    Some(name) => role.name == name,
+                    None => role != previous.role_for(&player.username),
+                };
+                refresh.then_some((*id, role.has("LoginOnServer")))
             })
             .collect();
         if !changed.is_empty() {
@@ -820,11 +877,12 @@ impl Game {
                     let old = previous.role_for(&player.username);
                     let new = self.effective_role(id);
                     let live_change = player.joined && old.name != new.name;
+                    let update_cheats = live_change || (player.joined && setup.is_some());
                     let before = player.extra;
                     let mut extra = before;
                     self.filter_extra(id, &mut extra);
-                    if live_change {
-                        // GameServer.changeRole toggles only newly acquired modes.
+                    if update_cheats {
+                        // Both changeRole and setupRole grant newly acquired modes.
                         // Retained capabilities preserve the player's own choices.
                         for flag in [3, 4, 17] {
                             let capability = FLAGS[flag].unwrap();
@@ -834,6 +892,8 @@ impl Game {
                                 extra[flag] = 1;
                             }
                         }
+                    }
+                    if live_change {
                         extra[1] = 0;
                     }
                     let god_changed = extra[3] != before[3] && player.admin_flags[3] == 0;
@@ -846,17 +906,22 @@ impl Game {
                     if god_changed && extra[3] == 0 {
                         self.god_disabled(id);
                     }
-                    if live_change {
+                    if update_cheats {
                         self.role_changed_at(id, self.now_ms());
+                    }
+                    if before != extra && !self.commit_power_profile(id, god_changed && extra[3] != 0, false) {
+                        // Role changes are already committed. Keep revocations
+                        // effective but don't grant unsaved automatic powers.
+                        extra = before;
+                        self.filter_extra(id, &mut extra);
+                        self.services.online.get_mut(&id).unwrap().extra = extra;
+                        self.save_profile(id);
                     }
                     self.publish_role_state(id, true);
                     if live_change {
                         let show = self.has_capability(id, "ToggleWriteRoleNameAbove")
                             && (2..=19).any(|i| !matches!(i, 6 | 7 | 15) && extra[i] != 0);
                         self.services.online.get_mut(&id).unwrap().extra[1] = u8::from(show);
-                    }
-                    if god_changed && extra[3] != 0 {
-                        self.restore_god_mode_health(id);
                     }
                 }
                 self.sync_carry_change(id);
@@ -887,6 +952,10 @@ impl Game {
             && self.has_capability(id, "ToggleUnlimitedAmmo")
     }
 
+    pub(super) fn player_unlimited_endurance(&self, id: i16) -> bool {
+        self.services.online.get(&id).is_some_and(|p| p.extra[UNLIMITED_ENDURANCE] != 0)
+    }
+
     pub(super) fn player_unlimited_carry(&self, id: i16) -> bool {
         self.services
             .online
@@ -894,7 +963,47 @@ impl Game {
             .is_some_and(|player| player.extra[UNLIMITED_CARRY] != 0)
     }
 
-    pub(super) fn instant_transfer_enabled(&self, id: i16) -> bool {
+    pub(super) fn player_knows_all_recipes(&self, id: i16) -> bool {
+        self.services.online.get(&id).is_some_and(|player| player.extra[7] != 0)
+            && self.has_capability(id, "ToggleKnowAllRecipes")
+    }
+
+    pub(super) fn player_health_cheat(&self, id: i16) -> bool {
+        self.services.online.get(&id).is_some_and(|player| player.extra[12] != 0)
+            && self.has_capability(id, "UseHealthCheat")
+    }
+
+    pub(super) fn player_farming_cheat(&self, id: i16) -> bool {
+        self.services.online.get(&id).is_some_and(|player| player.extra[10] != 0)
+            && self.has_capability(id, "UseFarmingCheat")
+    }
+
+    pub(super) fn player_fishing_cheat(&self, id: i16) -> bool {
+        self.services.online.get(&id).is_some_and(|player| player.extra[11] != 0)
+            && self.has_capability(id, "UseFishingCheat")
+    }
+
+    pub(super) fn player_animal_cheat(&self, id: i16) -> bool {
+        self.services.online.get(&id).is_some_and(|player| player.extra[23] != 0)
+            && self.has_capability(id, "AnimalCheats")
+    }
+
+    pub(super) fn player_mechanics_cheat(&self, id: i16) -> bool {
+        self.services.online.get(&id).is_some_and(|player| player.extra[13] != 0)
+            && self.has_capability(id, "UseMechanicsCheat")
+    }
+
+    pub(super) fn player_movables_cheat(&self, id: i16) -> bool {
+        self.services.online.get(&id).is_some_and(|player| player.extra[14] != 0)
+            && self.has_capability(id, "UseMovablesCheat")
+    }
+
+    pub(super) fn player_fast_move(&self, id: i16) -> bool {
+        self.services.online.get(&id).is_some_and(|player| player.extra[15] != 0)
+            && self.has_capability(id, "UseFastMoveCheat")
+    }
+
+    pub(super) fn instant_actions_enabled(&self, id: i16) -> bool {
         self.services.online.get(&id).is_some_and(|player| player.extra[16] != 0)
             && self.has_capability(id, "UseTimedActionInstantCheat")
     }
@@ -914,6 +1023,33 @@ impl Game {
                 *value = 0;
             }
         }
+    }
+
+    pub(super) fn saved_self_cheats(&self, id: i16) -> nec_proto::join::PlayerCheats {
+        self.services.online.get(&id).map(|p| player_cheats(&p.extra)).unwrap_or_default()
+    }
+
+    pub(super) fn restore_self_cheats(
+        &mut self, id: i16, saved: nec_proto::join::PlayerCheats,
+    ) -> nec_proto::join::PlayerCheats {
+        // GameServer checks the current role, even for an existing profile.
+        // ExtraInfo overrides are independent of these self-selected powers.
+        let mut flags = [0; 27];
+        for (index, enabled) in CHEAT_FLAGS.into_iter().zip(saved.0) {
+            flags[index] = u8::from(enabled);
+        }
+        self.filter_extra(id, &mut flags);
+        if let Some(player) = self.services.online.get_mut(&id) {
+            player.extra = flags;
+        }
+        player_cheats(&flags)
+    }
+
+    // Lua isAdmin() compares role object identity. RolesPacket rebinds
+    // the connection to the default role instance after PlayerRole.
+    pub(crate) fn editor_role_snapshot(&self, id: i16) -> Option<Vec<u8>> {
+        (self.has_capability(id, "RolesRead") && self.has_capability(id, "UseDebugContextMenu"))
+            .then(|| self.services.accounts.snapshot())
     }
 
     pub(crate) fn player_role_body(&self, id: i16) -> Vec<u8> {

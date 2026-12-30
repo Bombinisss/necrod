@@ -77,7 +77,7 @@ impl Record {
             state.grow_capacity(max, &mut rng);
         }
         self.lactation = Some(state);
-        if max > 0.0 && self.overfull(s, g) {
+        if !self.invincible && max > 0.0 && self.overfull(s, g) {
             self.health -= loss * self.milk / max;
         }
     }
@@ -259,9 +259,25 @@ mod tests {
         assert_eq!(first, next);
         ewe.lactation.as_mut().unwrap().active = true;
         let mut active = Vec::new();
-        ewe.view(1, &species, nec_proto::animal::Location::Ground, 20., false)
-            .network(false, &mut active);
-        assert_eq!(active.len(), next.len() + 16);
+        let mut view = ewe.view(1, &species, nec_proto::animal::Location::Ground, 20., false);
+        view.network(false, &mut active);
+        // Stock sends amount and last-milk time to nearby keepers, but
+        // NetworkPlayerAI reserves the extra capacity float for AnimalCheats.
+        let flags = |wire: &[u8]| u16::from_be_bytes([wire[0],wire[1]]) & (32 | 1024);
+        assert_eq!(flags(&first), 0);
+        assert_eq!(flags(&active), 32);
+        assert_eq!(active.len(), next.len() + 12);
+        view.show_milk_capacity = true;
+        let mut staff = Vec::new();
+        view.network(false, &mut staff);
+        assert_eq!(flags(&staff), 32 | 1024);
+        assert_eq!(staff.len(), next.len() + 16);
+        assert_eq!(&staff[staff.len()-16..staff.len()-12], &3_f32.to_be_bytes());
+        view.producing_milk = false;
+        let mut dry_staff = Vec::new();
+        view.network(false, &mut dry_staff);
+        assert_eq!(flags(&dry_staff), 1024);
+        assert_eq!(dry_staff.len(), next.len() + 4);
     }
 
     #[test]

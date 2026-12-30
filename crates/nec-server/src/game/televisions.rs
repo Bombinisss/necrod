@@ -96,6 +96,10 @@ impl Game {
                 if device.is_battery_powered {
                     device.power_delta = reader.f32().ok()?.clamp(0.0, 1.0);
                     last_minute = reader.i64().ok()?;
+                    // Earlier saves always had an installed battery, even when flat.
+                    if reader.remaining() != 0 {
+                        device.has_battery = reader.bool().ok()?;
+                    }
                 }
                 reader.finish().ok()?;
                 device.is_turned_on = on;
@@ -121,6 +125,18 @@ impl Game {
         let device = self.placed_device(at, index, sprite)?;
         self.track_radio(at, index, sprite, &device);
         Some(wave_signal_body(&device))
+    }
+
+    fn device_write(&self, at: Square, index: usize, sprite: i32, device: &DeviceData) -> StoreWrite {
+        let mut saved = vec![u8::from(device.is_turned_on)];
+        saved.extend(device.channel.to_be_bytes());
+        saved.extend(device.device_volume.to_be_bytes());
+        if device.is_battery_powered {
+            saved.extend(device.power_delta.to_be_bytes());
+            saved.extend(((self.world_age * 60.0).floor() as i64).to_be_bytes());
+            saved.push(u8::from(device.has_battery));
+        }
+        StoreWrite::put(state_key(at, index, sprite), saved)
     }
 
     fn track_radio(&mut self, at: Square, index: usize, sprite: i32, device: &DeviceData) {
@@ -297,14 +313,7 @@ impl Game {
         if reader.finish().is_err() {
             return;
         }
-        let mut saved = vec![u8::from(device.is_turned_on)];
-        saved.extend(device.channel.to_be_bytes());
-        saved.extend(device.device_volume.to_be_bytes());
-        if device.is_battery_powered {
-            saved.extend(device.power_delta.to_be_bytes());
-            saved.extend(((self.world_age * 60.0).floor() as i64).to_be_bytes());
-        }
-        let write = StoreWrite::put(state_key(at, index, sprite), saved);
+        let write = self.device_write(at, index, sprite, &device);
         if self.inventory.store_mut().commit(&[write]).is_ok() {
             self.track_radio(at, index, sprite, &device);
             if !device.is_battery_powered && was_on != device.is_turned_on {

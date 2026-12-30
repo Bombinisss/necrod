@@ -41,6 +41,12 @@ pub(in crate::game) struct GrazedSquare {
     removed: Vec<(i16, super::movable_plumbing::AuthoredRemoval)>,
 }
 
+impl GrazedSquare {
+    pub(in crate::game) fn removed_count(&self) -> usize {
+        self.removed.len()
+    }
+}
+
 impl Game {
     pub(in crate::game) fn stage_grazed_square(
         &self,

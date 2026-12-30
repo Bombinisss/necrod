@@ -10,11 +10,14 @@ use nec_game::{inventory::Inventory, loot::LootTables};
 
 mod debug_story;
 mod hidden_authors;
+mod health_cheat;
+mod body_stats;
 mod event_inventory;
 mod inspection;
 mod trading;
 mod war;
 mod worldgen;
+mod zombie_edits;
 
 const LOCAL: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
 
@@ -276,6 +279,53 @@ fn panel_moderation_targets_one_user_and_unbans_offline_after_reload() {
             && m.target == Target::Player(3)
             && m.payload == strings(&["UI_Policy_KickReason", "Trial"])));
     }
+}
+
+#[test]
+fn unban_uses_the_current_user_default_without_restoring_staff_or_elevating_a_delegate() {
+    let (store, fail) = nec_game::fixtures::store_with_failure_injection(Box::new(MemoryStore::new()));
+    let mut game = new_game(store);
+    bind(&mut game, 1, "Dana", "admin");
+    bind(&mut game, 2, "Bob", "observer");
+    bind(&mut game, 3, "Jo", "moderator");
+    let edit = |game: &mut Game, name: &str| {
+        let mut bytes = vec![3];
+        bytes.extend(strings(&["defaultForUser", name]));
+        game.on_role_packet(1, PacketType::RolesEdit, &bytes);
+        assert_eq!(game.services.accounts.default_user().name, name);
+    };
+    let release = |game: &mut Game, id| {
+        let mut bytes = vec![2];
+        bytes.extend(strings(&["Bob", ""]));
+        game.outbox.clear();
+        game.on_admin_packet(id, PacketType::BanUnbanUserAction, &bytes);
+    };
+    game.console_command("banuser Bob");
+    game.load_services().unwrap();
+    assert_eq!(game.services.accounts.users["bob"].role, "banned");
+    edit(&mut game, "admin");
+    release(&mut game, 3);
+    assert!(game.outbox.is_empty());
+    assert!(game.services.accounts.banned_users.contains_key("bob"));
+    edit(&mut game, "priority");
+    fail();
+    release(&mut game, 1);
+    assert!(game.outbox.is_empty());
+    assert_eq!(game.services.accounts.role_for("Bob").name, "banned");
+    release(&mut game, 1);
+    game.load_services().unwrap();
+    assert_eq!(game.services.accounts.role_for("Bob").name, "priority");
+    assert!(!game.services.accounts.banned_users.contains_key("bob"));
+    edit(&mut game, "user");
+    game.console_command("unbanuser Bob");
+    assert_eq!(game.services.accounts.role_for("Bob").name, "priority");
+    game.console_command("banuser Bob");
+    // Simulate an older save with the previous staff role behind the ban.
+    game.services.accounts.users.get_mut("bob").unwrap().role = "observer".into();
+    assert_eq!(game.services.accounts.role_for("Bob").name, "banned");
+    game.console_command("unbanuser Bob");
+    game.load_services().unwrap();
+    assert_eq!(game.services.accounts.role_for("Bob").name, "user");
 }
 
 #[test]
@@ -896,6 +946,63 @@ fn voice_channel_startup_options_match_stock_wire_and_reject_invalid_bounds() {
 }
 
 #[test]
+fn distant_reliable_motion_tracks_live_rank_without_granting_proximity() {
+    use PacketType::{PlayerUpdateReliable as Reliable, PlayerUpdateUnreliable as Unreliable};
+    let mut game = game();
+    for (id, name, role) in [(1, "Alice", "user"), (2, "Bob", "user"),
+        (3, "Jen", "observer"), (4, "Dana", "admin"), (5, "Max", "admin")] {
+        bind(&mut game, id, name, role);
+        game.positions.insert(id, (f32::from(id) * 500., 0., 0.));
+    }
+    let send = |game: &mut Game, id: i16, kind| {
+        game.outbox.clear();
+        let mut bytes = nec_proto::zombie::PlayerPosition {
+            player: id, x: game.positions[&id].0, y: 0., z: 0.,
+        }.disconnected_snapshot(&[]);
+        let end = bytes.len();
+        bytes[end - 3] = 0;
+        game.on_player_motion(kind, id, &bytes);
+        let mut ids: Vec<_> = game.outbox.iter().filter_map(|out| match out.target {
+            // First proximity also delivers the other player's cached
+            // snapshot in reverse. Count only the mover being tested.
+            Target::Player(to) if matches!(out.kind, Reliable | Unreliable)
+                && out.payload.starts_with(&id.to_be_bytes()) => Some(to),
+            _ => None,
+        }).collect();
+        ids.sort_unstable();
+        ids
+    };
+    assert_eq!(send(&mut game, 1, Reliable), [3, 4, 5]);
+    assert!(send(&mut game, 1, Unreliable).is_empty());
+    assert_eq!(send(&mut game, 4, Reliable), [5]);
+    assert!(!game.remote_players.contains(&(4, 1)));
+    game.console_command("setaccesslevel Jen user");
+    assert_eq!(send(&mut game, 1, Reliable), [4, 5]);
+    game.leave_services(5);
+    game.positions.insert(4, (501., 0., 0.));
+    assert_eq!(send(&mut game, 1, Reliable), [4]);
+    assert_eq!(send(&mut game, 1, Reliable), [4]);
+    assert_eq!(send(&mut game, 1, Unreliable), [4]);
+}
+
+#[test]
+fn hear_all_route_requires_listener_permission_and_stops_on_role_loss() {
+    let mut game = game();
+    bind(&mut game, 1, "Alice", "user");
+    bind(&mut game, 2, "Bob", "admin");
+    game.positions.insert(2, (111., 0., 0.));
+    let route = [1, 0, 0, 0, 0];
+    assert!(!game.voice_audible(1, 2));
+    game.sync_voice_routes(2, &route);
+    assert!(game.voice_audible(1, 2));
+    assert!(!game.voice_audible(2, 1));
+    game.console_command("setaccesslevel Bob user");
+    assert!(!game.voice_audible(1, 2));
+    game.sync_voice_routes(2, &route);
+    assert!(!game.voice_audible(1, 2));
+}
+
+#[test]
 fn voice_routes_use_exclusive_direct_range_and_matching_radio_channels() {
     let mut game = game();
     bind(&mut game, 1, "Alice", "user");
@@ -1324,6 +1431,28 @@ fn direct_ip_rejects_second_factor_modes_before_account_binding() {
 }
 
 #[test]
+fn fast_move_is_role_gated_and_god_mode_protects_lethal_landings() {
+    let mut game = game();
+    bind(&mut game, 1, "Dana", "admin");
+    bind(&mut game, 2, "Bob", "user");
+    assert!(!game.player_fast_move(1));
+    for id in [1, 2] {
+        game.services.online.get_mut(&id).unwrap().extra[15] = 1;
+    }
+    assert!(game.player_fast_move(1));
+    assert!(!game.player_fast_move(2));
+    for protected in [true, false] {
+        game.services.online.get_mut(&1).unwrap().extra[3] = u8::from(protected);
+        game.bite_rng = nec_game::loot::Rng::new(15);
+        assert!(game.apply_landing(1, [1.0, 0.0, 0.0], 8.876846, false, Some(&[])));
+        assert_eq!(game.pending_player_deaths.contains_key(&1), !protected);
+        if protected {
+            assert_eq!(game.bodies[&1].overall(), 100.0);
+        }
+    }
+}
+
+#[test]
 fn build_cheat_requires_both_permission_and_an_active_toggle() {
     let mut game = game();
     bind(&mut game, 1, "Dana", "admin");
@@ -1419,19 +1548,78 @@ fn named_noclip_persists_on_an_ordinary_character_until_revoked() {
 }
 
 #[test]
-fn named_overrides_follow_saved_character_but_not_self_cheats() {
+fn god_power_change_saves_healing_and_extinguishing_with_the_correct_flag() {
+    for forced in [false, true] {
+        let (store, fail) =
+            nec_game::fixtures::store_with_failure_injection(Box::new(MemoryStore::new()));
+        let mut game = new_game(store);
+        bind(&mut game, 1, "Dana", if forced { "user" } else { "admin" });
+        game.mark_services_joined(1);
+        let body = game.bodies.get_mut(&1).unwrap();
+        body.condition.body.parts[0].health = 60.;
+        body.condition.body.parts[0].burn_time = 75.;
+        body.on_fire = true;
+        game.save_profile(1);
+        let key = game.inventory.loaded_player_profile_key(1).unwrap();
+        let read = |g: &Game| {
+            nec_proto::health::SavedProfile::decode(&g.inventory.store().get(&key).unwrap()).unwrap()
+        };
+        assert!(read(&game).on_fire);
+        game.pending_load_injuries.insert(
+            1, vec![nec_game::condition::LoadInjury::new(4, 1.0, 1.0)],
+        );
+        let toggle = |g: &mut Game| {
+            if forced {
+                g.console_command("godmodeplayer Dana -true");
+            } else {
+                g.read_extra(1, &[0, 0, 0, 0, 0, 1, 0]).unwrap();
+            }
+        };
+        game.outbox.clear();
+        fail();
+        toggle(&mut game);
+        assert!(!game.player_god_mode(1));
+        assert!(game.player_on_fire(1) && read(&game).on_fire);
+        assert_eq!(game.pending_load_injuries[&1].len(), 1);
+        assert_eq!(game.bodies[&1].condition.body.parts[0].health, 60.);
+        assert!(!game.outbox.iter().any(|o| matches!(
+            o.kind, PacketType::ExtraInfo | PacketType::ObjectChange | PacketType::PlayerHealth
+        )));
+        game.outbox.clear();
+        toggle(&mut game);
+        let saved = read(&game);
+        assert!(game.player_god_mode(1));
+        assert_eq!(saved.admin_overrides[0], forced);
+        assert_eq!(saved.self_cheats.0[0], !forced);
+        assert!(!saved.on_fire && !game.player_on_fire(1));
+        assert!(!game.pending_load_injuries.contains_key(&1));
+        assert_eq!(saved.condition.body.parts[0].health, 100.);
+        assert_eq!(saved.condition.body.parts[0].burn_time, 0.);
+        assert!(game.outbox.iter().any(|o| {
+            o.target == Target::Player(1) && o.kind == PacketType::ObjectChange
+                && o.payload == [1, 0, 1, 34]
+        }));
+    }
+}
+
+#[test]
+fn named_overrides_and_self_cheats_restore_independently() {
     let mut game = game();
     game.console_command("adduser Dana necrod-fixture");
     game.console_command("setrole Dana admin");
     bind(&mut game, 1, "Dana", "admin");
     game.console_command("godmodeplayer Dana -true");
     game.console_command("invisibleplayer Dana -true");
-    game.services.online.get_mut(&1).unwrap().extra[17] = 1;
+    game.read_extra(1, &[0, 0, 0, 0, 0, 4, 2, 6, 10, 15]).unwrap();
     game.session_gone(1);
     game.login_account(2, LOCAL, &login("Dana")).unwrap();
     let profile = game.resume_profile(2, "Dana", 0).unwrap();
     assert!(game.player_god_mode(2) && game.player_invisible(2));
-    assert_eq!(game.services.online[&2].extra, [0; 27]);
+    assert!(game.player_build_cheat(2));
+    assert_eq!(profile.self_cheats, game.saved_self_cheats(2));
+    let mut selected = Vec::new();
+    profile.self_cheats.write(&mut selected);
+    assert_eq!(selected, [0, 0, 0, 4, 2, 6, 10, 15]);
     let mut flags = Vec::new();
     profile.extra_info_flags.write(&mut flags);
     assert_eq!(flags, [0, 0, 0, 2, 0, 1]);
@@ -1443,6 +1631,44 @@ fn named_overrides_follow_saved_character_but_not_self_cheats() {
     game.login_account(3, LOCAL, &login("Dana")).unwrap();
     game.resume_profile(3, "Dana", 0).unwrap();
     assert!(!game.player_god_mode(3) && game.player_invisible(3));
+    assert!(game.player_build_cheat(3));
+    game.player_ready(3, (2., 0., 0.));
+    game.mark_services_joined(3);
+    game.session_gone(3);
+    game.console_command("setrole Dana user");
+    game.login_account(4, LOCAL, &login("Dana")).unwrap();
+    let filtered = game.resume_profile(4, "Dana", 0).unwrap();
+    assert_eq!(filtered.self_cheats, Default::default());
+    assert!(!game.player_build_cheat(4));
+    assert!(game.player_invisible(4));
+}
+
+#[test]
+fn god_mode_holds_the_last_carry_capacity_until_strength_updates_again() {
+    let mut game = game();
+    bind(&mut game, 1, "Alice", "admin");
+    let toggle = |g: &mut Game, enabled| {
+        let mut bytes = vec![0, 0];
+        let mut bits = [0; 27];
+        bits[3] = u8::from(enabled);
+        super::player_cheats(&bits).write(&mut bytes);
+        g.read_extra(1, &bytes).unwrap();
+    };
+    toggle(&mut game, true);
+    assert!(game.player_god_mode(1));
+    game.reported_carry.remove(&1); // new connection without a strength update
+    let sample = |g: &mut Game| {
+        g.sync_carry_change(1);
+        g.reported_carry[&1].0
+    };
+    assert_eq!(sample(&mut game), 8);
+    toggle(&mut game, false);
+    assert_eq!(sample(&mut game), 12);
+    toggle(&mut game, true);
+    game.bodies.get_mut(&1).unwrap().condition.set_skill_level("Strength", 8);
+    assert_eq!(sample(&mut game), 12);
+    toggle(&mut game, false);
+    assert_eq!(sample(&mut game), 16);
 }
 
 #[test]
@@ -1486,6 +1712,51 @@ fn god_mode_restores_existing_injury_only_after_an_authorized_toggle() {
         assert!(!game.player_god_mode(id));
         assert_eq!(game.bodies[&id].overall(), 100.0);
     }
+}
+
+#[test]
+fn role_grants_refresh_repeat_assignments_and_audit_only_after_commit() {
+    let dir = std::env::temp_dir().join(format!("necrod-role-log-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let (store, fail) = nec_game::fixtures::store_with_failure_injection(Box::new(MemoryStore::new()));
+    let mut game = new_game(store);
+    game.setup_m7_options("", Some(&dir.join("options.ini")), None).unwrap();
+    bind(&mut game, 1, "Alice", "admin");
+    bind(&mut game, 2, "Bob", "user");
+    game.remote_players.insert((1, 2));
+    let mut payload = vec![5];
+    payload.extend(strings(&["Bob", "observer"]));
+    let set = PacketType::NetworkUserAction;
+    game.on_admin_packet(2, set, &payload);
+    fail();
+    game.on_admin_packet(1, set, &payload);
+    assert!(game.outbox.is_empty());
+    assert_eq!(game.effective_role(2).name, "user");
+    assert!(!dir.join("admin.log").exists());
+    game.on_admin_packet(1, set, &payload);
+    assert!(game.player_invisible(2));
+    game.services.online.get_mut(&2).unwrap().extra[4] = 0;
+    game.outbox.clear();
+    game.on_admin_packet(1, set, &payload);
+    assert!(!game.player_invisible(2));
+    for id in [1, 2] {
+        let messages: Vec<_> = game.outbox.iter()
+            .filter(|m| m.target == Target::Player(id))
+            .map(|m| m.kind)
+            .collect();
+        let mut expected = vec![PacketType::PlayerRole, PacketType::Cheats];
+        if id == 1 {
+            expected.push(PacketType::NetworkUsers);
+        }
+        assert_eq!(messages, expected);
+    }
+    game.console_command("setaccesslevel Bob user");
+    assert_eq!(game.effective_role(2).name, "user");
+    assert!(!game.services.accounts.logs.contains_key("bob"));
+    let log = std::fs::read_to_string(dir.join("admin.log")).unwrap();
+    assert_eq!(log.matches("Alice granted observer access level on Bob").count(), 2);
+    assert_eq!(log.matches("admin granted user access level on Bob").count(), 1);
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
@@ -1564,6 +1835,49 @@ fn live_role_changes_toggle_only_new_modes_and_filter_hidden_player_discovery() 
 }
 
 #[test]
+fn each_self_power_obeys_individual_role_edits_and_revocation() {
+    let mut game = game();
+    bind(&mut game, 1, "Dana", "admin");
+    bind(&mut game, 2, "Bob", "user");
+    let mut create = vec![0];
+    put_utf(&mut create, "Limited");
+    game.on_role_packet(1, PacketType::RolesEdit, &create);
+    let change = |game: &mut Game, capability: &str| {
+        let mut edit = vec![2];
+        edit.extend(strings(&["Limited", "Single power"]));
+        for _ in 0..4 {
+            edit.extend(1f32.to_be_bytes());
+        }
+        put_i16(&mut edit, 2);
+        edit.extend(strings(&["LoginOnServer", capability]));
+        game.on_role_packet(1, PacketType::RolesEdit, &edit);
+    };
+    // The panel checks ManipulateZombie, while CheatsPacket checks
+    // UseZombieDontAttackCheat. Neither permission implies the other.
+    change(&mut game, "ManipulateZombie");
+    game.console_command("setaccesslevel Bob Limited");
+    assert!(game.has_capability(2, "ManipulateZombie"));
+    let mut all = vec![0, 0, 0, 0, 0, 25];
+    all.extend(0..25);
+    game.read_extra(2, &all).unwrap();
+    assert_eq!(game.services.online[&2].extra, [0; 27]);
+    for &flag in &super::CHEAT_FLAGS {
+        let grant = super::FLAGS[flag].unwrap();
+        change(&mut game, grant);
+        assert!(game.has_capability(2, grant), "{grant}");
+        assert!(!game.has_capability(2, "ManipulateZombie"));
+        game.read_extra(2, &all).unwrap();
+        let expected = super::FLAGS.map(|cap| u8::from(cap == Some(grant)));
+        assert_eq!(game.services.online[&2].extra, expected, "{grant}");
+        let saved = game.saved_self_cheats(2);
+        change(&mut game, "ManipulateZombie");
+        assert_eq!(game.services.online[&2].extra, [0; 27], "{grant}");
+        game.restore_self_cheats(2, saved);
+        assert_eq!(game.services.online[&2].extra, [0; 27], "{grant}");
+    }
+}
+
+#[test]
 fn changing_a_live_role_revokes_privileges_admin_chat_and_god_mode() {
     let mut game = game();
     bind(&mut game, 1, "Dana", "admin");
@@ -1591,6 +1905,69 @@ fn changing_a_live_role_revokes_privileges_admin_chat_and_god_mode() {
     game.outbox.clear();
     game.on_admin_packet(2, PacketType::RequestNetworkUsers, &[]);
     assert!(game.outbox.is_empty());
+}
+
+#[test]
+fn instant_build_timing_is_independent_of_build_cheat_and_precedes_handy() {
+    let mut game = game();
+    bind(&mut game, 1, "Dana", "admin");
+    let normal = game.build_duration_ms(1);
+    game.read_extra(1, &[0, 0, 0, 0, 0, 1, 6]).unwrap();
+    assert_eq!(game.build_duration_ms(1), normal);
+    game.read_extra(1, &[0, 0, 0, 0, 0, 1, 13]).unwrap();
+    assert!(!game.player_build_cheat(1));
+    assert_eq!(game.build_duration_ms(1), 20);
+    game.bodies.get_mut(&1).unwrap().condition.traits.push("base:handy".into());
+    assert_eq!(game.build_duration_ms(1), -980);
+    let before = game.now_ms();
+    let deadline = game.build_deadline(-980);
+    assert!((before + 1_800_000..=game.now_ms() + 1_800_000).contains(&deadline));
+    game.read_extra(1, &[0; 6]).unwrap();
+    // A live trait edit changes the timer, not previously earned XP.
+    assert_eq!(game.build_skill(1), 0);
+    assert_eq!(game.build_duration_ms(1), (200 - 50) * 20);
+
+    // Creating a new character with Handy grants the starting level too.
+    reserve(&mut game, 2, "Lee", "user");
+    game.prepare_character(2, "Lee", 0, &[], &[], &["base:handy".into()]).unwrap();
+    game.player_ready(2, (2.0, 0.0, 0.0));
+    assert_eq!(game.build_skill(2), 1);
+    assert_eq!(game.build_duration_ms(2), (200 - 5 - 50) * 20);
+}
+
+#[test]
+fn unlimited_endurance_resets_only_the_authorized_player_until_disabled_or_revoked() {
+    use nec_proto::health::ENDURANCE;
+    let mut game = game();
+    bind(&mut game, 1, "Dana", "admin");
+    bind(&mut game, 2, "Bob", "admin");
+    bind(&mut game, 3, "Pat", "user");
+    let enable = [0, 0, 0, 0, 0, 1, 2];
+    for player in [2, 3] {
+        game.bodies.get_mut(&player).unwrap().condition.stats[ENDURANCE] = 0.3;
+        game.read_extra(player, &enable).unwrap();
+    }
+    let stamina = |game: &Game, id| game.bodies[&id].condition.stats[ENDURANCE];
+    assert_eq!(stamina(&game, 2), 1.0);
+    assert!(stamina(&game, 3) < 0.4);
+    assert!(!game.player_god_mode(2) && !game.player_unlimited_carry(2));
+    let check_tick = |game: &mut Game, active| {
+        game.bodies.get_mut(&2).unwrap().condition.stats[ENDURANCE] = 0.3;
+        game.advance_condition(game.last_condition_ms + 500);
+        assert_eq!(stamina(game, 2) == 1.0, active);
+        assert!(stamina(game, 3) < 0.4);
+    };
+    check_tick(&mut game, true);
+    game.read_extra(2, &[0; 6]).unwrap();
+    check_tick(&mut game, false);
+    game.read_extra(2, &enable).unwrap();
+    check_tick(&mut game, true);
+    let mut demote = vec![5];
+    demote.extend(strings(&["Bob", "user"]));
+    game.on_admin_packet(1, PacketType::NetworkUserAction, &demote);
+    assert!(!game.player_unlimited_endurance(2));
+    game.read_extra(2, &enable).unwrap();
+    check_tick(&mut game, false);
 }
 
 #[test]
@@ -1655,6 +2032,150 @@ fn stats_ui_requires_edit_permission_and_sufficient_rank() {
     game.on_admin_packet(1, PacketType::ChangePlayerStats, &bytes);
     assert_eq!(game.player_display_name("Alice"), "River");
     assert_eq!(game.services.online[&1].tag, Some((String::new(), [1., 0., 0.])));
+}
+
+#[test]
+fn check_stats_trait_edit_keeps_live_skills_and_rechecks_authority() {
+    let mut backing = nec_game::fixtures::World::new();
+    let mut game = game();
+    std::mem::swap(&mut backing.inventory, &mut game.inventory);
+    bind(&mut game, 1, "Alice", "admin");
+    bind(&mut game, 2, "Bob", "user");
+    bind(&mut game, 3, "Cara", "user");
+    let kind = PacketType::PlayerXp;
+    let snapshot = game.bodies[&2].condition.clone();
+    let mut panel = snapshot.clone();
+    panel.traits.push("base:fastlearner".to_string());
+    let add = panel.player_xp(2);
+    // Between opening the panel and clicking OK the target earned XP.
+    game.bodies.get_mut(&2).unwrap().condition.add_skill_xp("Cooking", 42.0);
+    let mut malformed = add.clone();
+    malformed.push(0);
+    game.on_admin_packet(1, kind, &malformed);
+    game.on_admin_packet(1, kind, &add[..add.len() - 1]);
+    game.on_admin_packet(3, kind, &add);
+    for name in ["base:fastlearner", "base:brave", "base:not-a-trait"] {
+        let mut invalid = panel.clone();
+        if name == "base:not-a-trait" {
+            invalid.traits.clear();
+        }
+        invalid.traits.push(name.to_string());
+        game.on_admin_packet(1, kind, &invalid.player_xp(2));
+    }
+    game.dead.insert(2);
+    game.on_admin_packet(1, kind, &add);
+    game.dead.remove(&2);
+    assert_eq!(game.bodies[&2].condition.traits, snapshot.traits);
+    assert!(game.outbox.is_empty());
+    backing.fail_next_store_commit();
+    game.on_admin_packet(1, kind, &add);
+    assert_eq!(game.bodies[&2].condition.traits, snapshot.traits);
+    assert!(game.outbox.is_empty());
+    game.on_admin_packet(1, kind, &add);
+    game.on_admin_packet(1, kind, &add);
+    let key = game.inventory.loaded_player_profile_key(2).unwrap();
+    let saved = |g: &Game| {
+        nec_proto::health::SavedProfile::decode(&g.inventory.store().get(&key).unwrap()).unwrap()
+    };
+    let actual = saved(&game).condition;
+    assert_eq!(actual.traits, panel.traits);
+    assert_eq!(actual.skill_xp("Cooking"), 42.0);
+    assert_eq!(game.outbox.len(), 2);
+    for id in [2, 3] {
+        let msg = game.outbox.iter().find(|m| m.target == Target::Player(id)).unwrap();
+        assert_eq!(msg.kind, kind);
+        assert_eq!(msg.payload, actual.player_xp(2));
+    }
+    game.outbox.clear();
+    let remove = snapshot.player_xp(2);
+    game.services.accounts.users.get_mut("alice").unwrap().role = "user".into();
+    game.on_admin_packet(1, kind, &remove);
+    assert!(game.outbox.is_empty());
+    assert_eq!(game.bodies[&2].condition.traits, panel.traits);
+    game.services.accounts.users.get_mut("alice").unwrap().role = "admin".into();
+    game.on_admin_packet(1, kind, &remove);
+    assert_eq!(saved(&game).condition.traits, snapshot.traits);
+    assert_eq!(saved(&game).condition.skill_xp("Cooking"), 42.0);
+}
+
+#[test]
+fn stats_profession_change_does_not_replay_starting_levels_or_boosts_on_resume() {
+    let mut game = game();
+    bind(&mut game, 1, "Dana", "admin");
+    bind(&mut game, 2, "Bob", "user");
+    let desc = nec_proto::default_survivor_desc("Ben", "Oak");
+    let boosts = std::collections::BTreeMap::from([("Fishing".to_string(), 1)]);
+    game.descriptors.insert(2, nec_proto::player::survivor_desc_with_skill_boosts(&desc, &boosts).unwrap());
+    game.bodies.get_mut(&2).unwrap().condition.traits.push("base:fastlearner".to_string());
+    let mut packet = 2i16.to_be_bytes().to_vec();
+    packet.extend(strings(&["Bob", "Ben", "Oak", "base:engineer", ""]));
+    packet.extend([2, 255, 255, 255, 255]);
+    game.on_admin_packet(1, PacketType::ChangePlayerStats, &packet);
+    assert_eq!(game.build_skill(2), 0);
+    let mut trial = game.bodies[&2].condition.clone();
+    game.award_xp(2, &mut trial, "Electricity", 40.0);
+    assert_eq!(trial.skill_xp("Electricity"), 13.0);
+    let p = game.resume_profile(2, "Bob", 0).unwrap();
+    assert_eq!(nec_proto::survivor_desc_profession(&p.descriptor).as_deref(), Some("engineer"));
+    assert_eq!(nec_proto::player::survivor_desc_skill_boosts(&p.descriptor), Some(boosts));
+    game.player_ready(2, p.position);
+    assert_eq!(game.build_skill(2), 0);
+    let mut after = game.bodies[&2].condition.clone();
+    game.award_xp(2, &mut after, "Woodwork", 40.0);
+    game.award_xp(2, &mut after, "Fishing", 40.0);
+    assert_eq!(after.skill_xp("Woodwork"), 13.0);
+    assert_eq!(after.skill_xp("Fishing"), 52.0);
+}
+
+#[test]
+fn check_stats_audit_follows_successful_commits_only() {
+    let dir = std::env::temp_dir().join(format!("necrod-stats-log-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let mut backing = nec_game::fixtures::World::new();
+    let mut game = game();
+    std::mem::swap(&mut backing.inventory, &mut game.inventory);
+    game.setup_m7_options("", Some(&dir.join("options.ini")), None).unwrap();
+    let media = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets");
+    game.load_experience(Some(&media), None);
+    bind(&mut game, 1, "Dana", "admin");
+    bind(&mut game, 2, "Bob", "user");
+    game.descriptors.insert(2, nec_proto::default_survivor_desc("Ben", "Oak"));
+    let send = |g: &mut Game, first, last, name, job, muted: bool| {
+        let mut bytes = 2i16.to_be_bytes().to_vec();
+        bytes.extend(strings(&[name, first, last, job, ""]));
+        bytes.extend([2 | u8::from(muted), 255, 255, 255, 255]);
+        g.on_admin_packet(1, PacketType::ChangePlayerStats, &bytes);
+    };
+    backing.fail_next_store_commit();
+    send(&mut game, "Failed", "Oak", "Bob", "base:unemployed", false);
+    send(&mut game, "Robin", "Oak", "Bob", "base:unemployed", false);
+    send(&mut game, "Robin", "Oak", "Bob", "base:unemployed", false);
+    send(&mut game, "Robin", "Wood", "Bob", "base:unemployed", false);
+    send(&mut game, "Robin", "Wood", "Elmwood", "base:unemployed", false);
+    send(&mut game, "Robin", "Wood", "Elmwood", "base:engineer", false);
+    send(&mut game, "Robin", "Wood", "Elmwood", "base:engineer", true);
+    send(&mut game, "Robin", "Wood", "Elmwood", "base:engineer", false);
+    let command = "/addxp Bob Cooking=25 -false";
+    assert!(game.xp_command(Some(2), command).unwrap().contains("not right"));
+    backing.fail_next_store_commit();
+    assert!(game.xp_command(Some(1), command).unwrap().contains("Unable"));
+    assert!(game.xp_command(Some(1), command).unwrap().contains("Added"));
+    let log = std::fs::read_to_string(dir.join("admin.log")).unwrap();
+    let expected = [
+        "Dana Changed Bob forename in Robin",
+        "Dana Changed Bob surname in Wood",
+        r#"Dana Changed display name "Bob" to "Elmwood""#,
+        "Dana Changed Elmwood profession to Engineer",
+        "Dana Banned Elmwood from using /all chat",
+        "Dana Allowed Elmwood from using /all chat",
+        "Dana added 25.0 Cooking xp's to Bob",
+    ];
+    let entries: Vec<_> = log.lines().collect();
+    assert_eq!(entries.len(), expected.len(), "{log}");
+    for (line, suffix) in entries.iter().zip(expected) {
+        assert!(line.ends_with(suffix), "{line}");
+    }
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
@@ -2319,6 +2840,7 @@ fn map_disguise_uses_wearer_capability_and_safehouse_bounds_even_for_owner() {
         bind(&mut game, id, name, role);
         game.worn_garments.insert(id, vec![nec_proto::equip::WornGarment {
             item_id: i32::from(id),
+            detached: false,
             item_type: "Base.Hat_BalaclavaFull".into(),
             location: "base:mask".into(),
             texture_choice: 0,
@@ -3664,6 +4186,61 @@ fn client_password_change_is_bound_to_the_caller_and_cannot_clear_recovery() {
 }
 
 #[test]
+fn account_panel_separates_audit_from_history_and_deletes_incidents_atomically() {
+    let dir = std::env::temp_dir().join(format!("necrod-user-log-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let (store, fail) = nec_game::fixtures::store_with_failure_injection(Box::new(MemoryStore::new()));
+    let mut game = new_game(store);
+    game.setup_m7_options("", Some(&dir.join("options.ini")), None).unwrap();
+    bind(&mut game, 1, "Dana", "admin");
+    bind(&mut game, 2, "Bob", "user");
+    let send = |game: &mut Game, id, action, arg: &str| {
+        let mut body = vec![action];
+        body.extend(strings(&["Mint", arg]));
+        game.outbox.clear();
+        game.on_admin_packet(id, PacketType::NetworkUserAction, &body);
+    };
+    send(&mut game, 2, 0, "");
+    assert!(game.outbox.is_empty());
+    assert!(!game.services.accounts.users.contains_key("mint"));
+    send(&mut game, 1, 0, "");
+    game.services.accounts.users.get_mut("mint").unwrap().totp_secret = Some("fixture".into());
+    for (op, value) in [(4, FIXTURE_VERIFIER), (2, ""), (3, "")] {
+        send(&mut game, 1, op, value);
+        assert_eq!(game.outbox.len(), 1);
+        assert_eq!(game.outbox[0].kind, PacketType::NetworkUsers);
+        assert_eq!(game.outbox[0].target, Target::Player(1));
+    }
+    let mint = &game.services.accounts.users["mint"];
+    assert!(mint.totp_secret.is_none() && mint.requires_recovery());
+    assert!(!game.services.accounts.logs.contains_key("mint"));
+    game.services.accounts.log("mint", "WarningPoint", "test", "Dana", 3);
+    game.services.accounts.log("bob", "WarningPoint", "keep", "Dana", 1);
+    let path = dir.join("admin.log");
+    let audit = std::fs::read_to_string(&path).unwrap();
+    assert_eq!(audit.lines().count(), 4);
+    assert!(!audit.contains(FIXTURE_VERIFIER));
+    send(&mut game, 2, 1, "");
+    assert!(game.outbox.is_empty());
+    fail();
+    send(&mut game, 1, 1, "");
+    assert!(game.outbox.is_empty());
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), audit);
+    assert_eq!(game.services.accounts.user_counters("mint")[0], 3);
+    assert!(game.services.accounts.users.contains_key("mint"));
+    send(&mut game, 1, 1, "");
+    assert!(std::fs::read_to_string(&path).unwrap().contains("Dana deleted account Mint"));
+    let mut reopened = Game::new(game.inventory);
+    reopened.load_services().unwrap();
+    let accounts = &reopened.services.accounts;
+    assert!(!accounts.users.contains_key("mint"));
+    assert!(!accounts.logs.contains_key("mint"));
+    assert_eq!(accounts.user_counters("bob")[0], 1);
+    assert!(accounts.retired.contains("mint"));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn password_management_supports_stock_empty_add_and_revokes_after_reset() {
     let mut game = game();
     bind(&mut game, 1, "Dana", "admin");
@@ -4315,6 +4892,85 @@ fn staff_panel_teleports_move_one_player_and_refresh_only_the_operator() {
 }
 
 #[test]
+fn teleport_panel_resolves_exact_names_and_rechecks_liveness_and_delegation() {
+    let mut game = game();
+    game.setup_m7_options("SafetyToggleTimer=25\nSafetyDisconnectDelay=5", None, None).unwrap();
+    bind(&mut game, 1, "Alice", "admin");
+    bind(&mut game, 2, "Bob", "user");
+    bind(&mut game, 3, "Jen", "observer");
+    game.services.accounts.users.get_mut("bob").unwrap().display_name = Some("Birch".into());
+    let action = |name| {
+        let mut bytes = vec![0];
+        bytes.extend(strings(&[name, ""]));
+        bytes
+    };
+    let bring = PacketType::TeleportUserAction;
+    let visit = PacketType::TeleportToHimUserAction;
+    let before = game.positions.clone();
+    game.on_admin_packet(3, bring, &action("Bob"));
+    game.on_admin_packet(1, visit, &action("birch"));
+    game.on_admin_packet(1, visit, &action("BOB"));
+    game.services.accounts.users.get_mut("jen").unwrap().display_name = Some("Birch".into());
+    game.on_admin_packet(1, visit, &action("Birch"));
+    assert_eq!(game.positions, before);
+    assert!(game.outbox.is_empty());
+    game.services.accounts.users.get_mut("jen").unwrap().display_name = None;
+    game.on_admin_packet(3, visit, &action("Birch"));
+    assert_eq!(game.positions[&3], before[&2]);
+    assert!(game.outbox.iter().all(|m| m.kind != PacketType::NetworkUsers));
+    game.outbox.clear();
+    game.services.accounts.users.get_mut("jen").unwrap().role = "user".into();
+    game.on_admin_packet(3, visit, &action("Alice"));
+    assert!(game.outbox.is_empty());
+    game.on_change_safety(2, &nec_proto::lifecycle::SafetyState::default().encode_update(0));
+    game.transport_gone(2);
+    let deadline = game.delayed_exits[&2].deadline;
+    game.outbox.clear();
+    let before = game.positions.clone();
+    for kind in [visit, bring] {
+        game.on_admin_packet(1, kind, &action("Bob"));
+        game.on_admin_packet(1, kind, &action("Birch"));
+    }
+    assert_eq!(game.positions, before);
+    assert!(game.outbox.is_empty());
+    game.finish_delayed_exits(deadline);
+    assert!(game.positions.contains_key(&2));
+    game.finish_delayed_exits(deadline + 1);
+    game.outbox.clear();
+    game.on_admin_packet(1, bring, &action("Bob"));
+    assert!(!game.positions.contains_key(&2));
+    assert!(game.outbox.is_empty());
+}
+
+#[test]
+fn teleport_commands_log_only_successful_moves() {
+    let dir = std::env::temp_dir().join(format!("necrod-teleport-log-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let mut game = game();
+    game.setup_m7_options("", Some(&dir.join("options.ini")), None).unwrap();
+    bind(&mut game, 1, "Alice", "admin");
+    bind(&mut game, 2, "Bob", "user");
+    game.on_receive_command(2, &strings(&["/tp Alice"]));
+    game.on_receive_command(1, &strings(&["/tp missing"]));
+    game.on_receive_command(1, &strings(&["/tp bob"]));
+    game.on_receive_command(1, &strings(&["/tpto 10645,10266,0"]));
+    game.on_receive_command(1, &strings(&["/teleportplayer Bob alice"]));
+    game.console_command("teleportto Bob 10643,10265,0");
+    let log = std::fs::read_to_string(dir.join("admin.log")).unwrap();
+    let lines: Vec<_> = log.lines().filter(|line| line.contains(" teleport")).collect();
+    assert_eq!(lines.len(), 4, "{log}");
+    for (line, expected) in lines.iter().zip([
+        "Alice teleport to Bob",
+        "Alice teleported to 10645,10266,0",
+        "Alice teleported Bob to Alice",
+        "admin teleported to 10643,10265,0",
+    ]) {
+        assert!(line.contains(expected), "{line}");
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn teleport_commands_bind_permissions_to_argument_count_and_reply_privately() {
     let mut game = game();
     bind(&mut game, 1, "Dana", "admin");
@@ -4546,6 +5202,144 @@ fn inspector_moves_items_atomically_and_distinguishes_id_from_type() {
 }
 
 #[test]
+fn inspector_replacing_a_held_instance_detaches_only_matching_hands_atomically() {
+    use nec_proto::{health::SavedProfile, item::ItemRecord, PacketType::*};
+    let mut backing = nec_game::fixtures::World::new();
+    let mut game = game();
+    std::mem::swap(&mut backing.inventory, &mut game.inventory);
+    bind(&mut game, 1, "Dana", "admin");
+    bind(&mut game, 2, "Bob", "user");
+    let root = ContainerId::PlayerInventory { player: 2 };
+    let original = ItemRecord::plain(0, 501);
+    let other = ItemRecord::plain(0, 502);
+    game.inventory.insert_item(&root, original.clone()).unwrap();
+    game.inventory.insert_item(&root, other.clone()).unwrap();
+    let packet = |item: &ItemRecord| {
+        let mut bytes = 2i16.to_be_bytes().to_vec();
+        put_i32(&mut bytes, item.as_bytes().len() as i32);
+        bytes.extend(item.as_bytes());
+        bytes
+    };
+    let edited = original.with_uses(3).unwrap();
+    let update = packet(&edited);
+    let key = game.inventory.loaded_player_profile_key(2).unwrap();
+    let saved = |g: &Game| SavedProfile::decode(&g.inventory.store().get(&key).unwrap()).unwrap().hands;
+    game.hands.insert(2, (501, 501));
+    game.save_profile(2);
+    game.outbox.clear();
+    game.staff_inventory(2, InventoryUpdateItem, &update);
+    game.staff_inventory(1, InventoryUpdateItem, &packet(&ItemRecord::plain(1, 501)));
+    game.staff_inventory(1, InventoryUpdateItem, &update[..update.len() - 1]);
+    game.services.accounts.users.get_mut("dana").unwrap().role = "user".into();
+    game.staff_inventory(1, InventoryUpdateItem, &update);
+    game.services.accounts.users.get_mut("dana").unwrap().role = "admin".into();
+    backing.fail_next_store_commit();
+    game.staff_inventory(1, InventoryUpdateItem, &update);
+    assert!(game.outbox.is_empty());
+    assert_eq!(game.hands[&2], (501, 501));
+    assert_eq!(saved(&game), (501, 501));
+    assert_eq!(game.inventory.items_in(&root).unwrap(), [original, other.clone()]);
+    for (before, after) in [
+        ((501, 501), (-1, -1)),
+        ((501, 502), (-1, 502)),
+        ((502, 501), (502, -1)),
+        ((502, -1), (502, -1)),
+    ] {
+        game.outbox.clear();
+        game.hands.insert(2, before);
+        game.staff_inventory(1, InventoryUpdateItem, &update);
+        assert_eq!(game.hands[&2], after);
+        assert_eq!(saved(&game), after);
+        let items = game.inventory.items_in(&root).unwrap();
+        assert_eq!(items.len(), 2);
+        assert!(items.contains(&edited) && items.contains(&other));
+        assert_eq!(game.outbox[0].kind, ReplaceInventoryItemInContainer);
+        let equip: Vec<_> = game.outbox.iter().filter(|p| p.kind == Equip).collect();
+        assert_eq!(equip.len(), usize::from(before != after));
+        if let Some(msg) = equip.first() {
+            assert_eq!(msg.target, Target::Near);
+            if after == (-1, -1) {
+                assert_eq!(msg.payload, [0, 2, 0, 0]);
+            }
+        }
+    }
+}
+
+#[test]
+fn inspector_pack_edit_preserves_authoritative_contents_after_moves() {
+    use nec_proto::{inventory, item::ItemRecord, PacketType::*};
+    let mut game = game();
+    bind(&mut game, 1, "Dana", "admin");
+    let root = ContainerId::PlayerInventory { player: 1 };
+    let mut bag = nec_game::fixtures::bag_item(1, 10);
+    bag.set_id(501);
+    let mut stale = bag.bag().unwrap();
+    let moved = ItemRecord::plain(0, 502);
+    stale.contents.items.push(moved.clone());
+    let edit = bag.with_uses(3).unwrap();
+    let update = edit.with_bag(&stale).unwrap();
+    // The original child has moved out and another has moved in since opening the form.
+    let mut current = bag.bag().unwrap();
+    current.contents.items.push(ItemRecord::plain(0, 503));
+    game.inventory.insert_item(&root, bag.with_bag(&current).unwrap()).unwrap();
+    game.inventory.insert_item(&root, moved.clone()).unwrap();
+    let mut bytes = 1i16.to_be_bytes().to_vec();
+    put_i32(&mut bytes, update.as_bytes().len() as i32);
+    bytes.extend(update.as_bytes());
+    game.staff_inventory(1, InventoryUpdateItem, &bytes);
+    game.staff_inventory(1, InventoryUpdateItem, &bytes);
+    let expected = edit.with_bag(&current).unwrap();
+    let items = game.inventory.items_in(&root).unwrap();
+    assert_eq!(items, [expected.clone(), moved]);
+    let replacements: Vec<_> = game.outbox.iter()
+        .filter(|m| m.kind == ReplaceInventoryItemInContainer).collect();
+    assert_eq!(replacements.len(), 2);
+    assert!(replacements.iter().all(|m| m.payload == inventory::replace_item(&root, 501, &expected)));
+}
+
+#[test]
+fn inspector_replacing_worn_item_preserves_the_live_slot_but_drops_the_save_link() {
+    use nec_proto::{item::ItemRecord, PacketType::*};
+    let mut backing = nec_game::fixtures::World::new();
+    let mut game = game();
+    std::mem::swap(&mut backing.inventory, &mut game.inventory);
+    bind(&mut game, 1, "Dana", "admin");
+    let root = ContainerId::PlayerInventory { player: 1 };
+    let shirt = ItemRecord::plain(5, 501);
+    let shoes = ItemRecord::plain(5, 502);
+    for item in [&shirt, &shoes] {
+        game.inventory.insert_item(&root, item.clone()).unwrap();
+    }
+    let fresh = crate::game::worn_garment(&shirt, "Base.Item5", "base:shirt");
+    let other = crate::game::worn_garment(&shoes, "Base.Item5", "base:shoes");
+    let items = game.inventory.items_in(&root).unwrap();
+    game.save_and_sync_worn(1, &items, vec![fresh.clone(), other.clone()]).unwrap();
+    game.outbox.clear();
+    let edited = shirt.with_uses(3).unwrap();
+    let mut update = 1i16.to_be_bytes().to_vec();
+    put_i32(&mut update, edited.as_bytes().len() as i32);
+    update.extend(edited.as_bytes());
+    backing.fail_next_store_commit();
+    game.staff_inventory(1, InventoryUpdateItem, &update);
+    assert!(game.outbox.is_empty());
+    assert_eq!(game.inventory.items_in(&root).unwrap(), items);
+    assert!(!game.worn_garments[&1][0].detached);
+    let stored = |g: &Game| g.inventory.stored_worn("Dana", 0).unwrap();
+    assert_eq!(stored(&game).len(), 2);
+    game.staff_inventory(1, InventoryUpdateItem, &update);
+    assert!(game.outbox.iter().all(|m| m.kind != SyncClothing));
+    let live = game.worn_garments[&1].clone();
+    assert!(live[0].detached && !live[1].detached);
+    let inventory = game.inventory.items_in(&root).unwrap();
+    assert_eq!(inventory, [edited, shoes]);
+    assert_eq!(stored(&game), [("base:shoes".to_string(), 1)]);
+    game.save_and_sync_worn(1, &inventory, live).unwrap();
+    assert_eq!(stored(&game).len(), 1);
+    game.save_and_sync_worn(1, &inventory, vec![fresh, other]).unwrap();
+    assert_eq!(stored(&game).len(), 2);
+}
+
+#[test]
 fn inspector_edits_nested_items_and_clears_hands_on_removal() {
     use nec_proto::{inventory, item::ItemRecord, PacketType::*};
     let mut game = game();
@@ -4579,6 +5373,64 @@ fn inspector_edits_nested_items_and_clears_hands_on_removal() {
     game.staff_inventory(1, InventoryRemoveItem, &[0, 2, 0, 0, 1, 247]);
     assert_eq!(game.hands[&2], (-1, -1));
     assert_eq!(game.inventory.items_in(&root).unwrap().len(), 1);
+}
+
+#[test]
+fn ground_editor_removes_live_slots_once_and_commits_the_whole_rectangle() {
+    use nec_proto::{inventory, item::ItemRecord, table::{Command, Value}};
+    use PacketType::*;
+
+    let mut backing = nec_game::fixtures::World::new();
+    let mut game = game();
+    std::mem::swap(&mut backing.inventory, &mut game.inventory);
+    bind(&mut game, 1, "Dana", "admin");
+    bind(&mut game, 2, "Bob", "user");
+    let floor = |x| ContainerId::Floor { x, y: 10, z: 0, squares: vec![] };
+    for (x, id) in [(10, 11), (10, 12), (10, 13), (11, 14), (12, 15)] {
+        game.inventory.insert_item(&floor(x), ItemRecord::plain(0, id)).unwrap();
+    }
+    let cmd = |verb: &str, fields: &[(&str, i32)]| Command {
+        slot: 0,
+        module: "object".into(),
+        verb: verb.into(),
+        args: fields.iter().map(|(k, v)| (Value::Text(k.to_string()), Value::Number((*v).into()))).collect(),
+    };
+    let single = cmd("removeWorldItem", &[("x", 10), ("y", 10), ("z", 0), ("id", 12)]);
+    let area = cmd("removeWorldItemsInArea", &[("x1", 10), ("y1", 10), ("x2", 11), ("y2", 10), ("z", 0)]);
+    let bytes = inventory::encode_remove_items(&floor(10), &[12]);
+    game.staff_inventory(2, DebugRemoveItem, &bytes);
+    assert!(game.remove_world_items(2, &single).is_none());
+    assert!(game.remove_world_items(2, &area).is_none());
+    let far = cmd("removeWorldItemsInArea", &[("x1", 10), ("y1", 10), ("x2", 58), ("y2", 10), ("z", 0)]);
+    assert!(game.remove_world_items(1, &far).is_none());
+    assert!(game.outbox.is_empty());
+    assert_eq!(game.inventory.floor_items_at((10, 10, 0)).len(), 3);
+    let relays = |game: &Game, actor| game.outbox.iter()
+        .filter(|m| m.kind == RemoveItemFromSquare && m.target == Target::Player(actor))
+        .map(|m| m.payload.clone()).collect::<Vec<_>>();
+    let remove = |x, i| inventory::encode_remove_item_from_square(x, 10, 0, i);
+    game.staff_inventory(1, DebugRemoveItem, &bytes);
+    game.remove_world_items(1, &single).unwrap();
+    assert_eq!(game.outbox[0].kind, RemoveInventoryItemFromContainer);
+    for actor in [1, 2] {
+        assert_eq!(relays(&game, actor), [remove(10, 3)]);
+    }
+    game.outbox.clear();
+    backing.fail_next_store_commit();
+    assert!(game.remove_world_items(1, &area).is_none());
+    assert!(game.outbox.is_empty());
+    assert_eq!(game.inventory.floor_items_at((10, 10, 0)).len(), 2);
+    assert_eq!(game.inventory.floor_items_at((11, 10, 0)).len(), 1);
+    game.remove_world_items(1, &area).unwrap();
+    for actor in [1, 2] {
+        assert_eq!(relays(&game, actor), [remove(10, 3), remove(10, 2), remove(11, 2)]);
+    }
+    assert!(game.inventory.floor_items_at((10, 10, 0)).is_empty());
+    assert!(game.inventory.floor_items_at((11, 10, 0)).is_empty());
+    assert_eq!(game.inventory.floor_items_at((12, 10, 0))[0].record.id(), 15);
+    let last = cmd("removeWorldItem", &[("x", 12), ("y", 10), ("z", 0), ("id", 15)]);
+    game.remove_world_items(1, &last).unwrap();
+    assert!(game.inventory.floor_items_at((12, 10, 0)).is_empty());
 }
 
 #[test]
@@ -4622,20 +5474,39 @@ fn additem_commits_before_private_delivery_and_checks_authority() {
     let mut backing = nec_game::fixtures::World::new();
     let mut game = game();
     std::mem::swap(&mut backing.inventory, &mut game.inventory);
+    let dir = std::env::temp_dir().join(format!("necrod-grant-log-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    game.setup_m7_options("", Some(&dir.join("options.ini")), None).unwrap();
+    let notice = |game: &mut Game, id, reply: &str| {
+        let msg = game.outbox.pop().expect("private grant result");
+        assert_eq!(msg.kind, PacketType::ChatMessageToPlayer);
+        assert_eq!(msg.target, Target::Player(id));
+        let mut expected = nec_proto::command::encode_chat_message(5, "Server", reply);
+        expected.extend([0, 1]);
+        assert_eq!(msg.payload, expected);
+    };
     bind(&mut game, 1, "Dana", "admin");
     bind(&mut game, 2, "Bob", "user");
     let inv = ContainerId::PlayerInventory { player: 2 };
     let cmd = strings(&["/additem \"Bob\" Base.Item0 2"]);
     game.on_receive_command(2, &cmd);
+    notice(&mut game, 2, r#"Player "Bob" has not right to execute "additem "Bob" Base.Item0 2" command"#);
+    game.services.accounts.users.get_mut("dana").unwrap().role = "user".into();
+    game.on_receive_command(1, &cmd);
+    notice(&mut game, 1, r#"Player "Dana" has not right to execute "additem "Bob" Base.Item0 2" command"#);
+    game.services.accounts.users.get_mut("dana").unwrap().role = "admin".into();
     assert_eq!(game.console_command("additem Base.Item0"), "Pass username");
     assert_eq!(game.console_command("additem missing Base.Item0"), "No such user");
     assert_eq!(game.console_command("additem Bob Base.Unknown"), "Item Base.Unknown doesn't exist.");
     assert!(game.console_command("additem Bob Base.Item0 -1").starts_with("Usage"));
     backing.fail_next_store_commit();
     game.on_receive_command(1, &cmd);
+    notice(&mut game, 1, "Could not save inventory.");
+    assert!(!dir.join("admin.log").exists());
     assert!(game.outbox.is_empty());
     assert!(game.inventory.items_in(&inv).unwrap().is_empty());
     game.on_receive_command(1, &cmd);
+    notice(&mut game, 1, "Item Base.Item0 Added in Bob's inventory.");
     let items = game.inventory.items_in(&inv).unwrap();
     assert_eq!(items.len(), 2);
     assert_ne!(items[0].id(), items[1].id());
@@ -4649,11 +5520,127 @@ fn additem_commits_before_private_delivery_and_checks_authority() {
     }
     assert_eq!(msg.payload, expected);
     game.on_receive_command(1, &strings(&["/additem Base.Item0 3"]));
+    notice(&mut game, 1, "Item Base.Item0 Added in Dana's inventory.");
     assert_eq!(game.inventory.items_in(&ContainerId::PlayerInventory { player: 1 }).unwrap().len(), 3);
     assert_eq!(game.console_command("additem bob Base.Item0 101"), "Item Base.Item0 Added in Bob's inventory.");
     assert_eq!(game.inventory.items_in(&inv).unwrap().len(), 102);
     game.dead.insert(2);
     assert_eq!(game.console_command("additem Bob Base.Item0"), "User Bob not found.");
+    let log = std::fs::read_to_string(dir.join("admin.log")).unwrap();
+    let lines: Vec<_> = log.lines().collect();
+    assert_eq!(lines.len(), 3);
+    let remove = "removeitem Base.Item0 2";
+    assert!(game.remove_item_command(Some(2), remove).unwrap().contains("not right"));
+    backing.fail_next_store_commit();
+    assert_eq!(game.remove_item_command(Some(1), remove).unwrap(), "Could not save inventory.");
+    assert_eq!(std::fs::read_to_string(dir.join("admin.log")).unwrap(), log);
+    let removed = game.remove_item_command(Some(1), remove).unwrap();
+    assert_eq!(removed, "Dana removed 2 items Base.Item0 from inventory");
+    let after = std::fs::read_to_string(dir.join("admin.log")).unwrap();
+    assert_eq!(after.lines().count(), 4);
+    assert!(after.lines().last().unwrap().ends_with(&removed));
+    assert!(lines[0].ends_with("Dana added item Base.Item0 in Bob's inventory"));
+    assert!(lines[1].ends_with("Dana added item Base.Item0 in Dana's inventory"));
+    assert!(lines[2].ends_with("admin added item Base.Item0 in Bob's inventory"));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn custom_role_ranks_follow_stock_anchors_and_moves_only_send_the_roster() {
+    let (store, fail) = nec_game::fixtures::store_with_failure_injection(Box::new(MemoryStore::new()));
+    let mut game = new_game(store);
+    bind(&mut game, 1, "Dana", "admin");
+    bind(&mut game, 2, "Bob", "user");
+    let edit = |g: &mut Game, op: &[u8]| {
+        let mut bytes = op.to_vec();
+        bytes.extend(strings(&["PackCheck"]));
+        if op == [2] {
+            bytes.extend(strings(&["Pack examiner"]));
+            for value in [0.25f32, 0.75, 0.5, 1.0] {
+                bytes.extend(value.to_be_bytes());
+            }
+            bytes.extend(2i16.to_be_bytes());
+            bytes.extend(strings(&["LoginOnServer", "InspectPlayerInventory"]));
+        }
+        g.outbox.clear();
+        g.on_role_packet(1, PacketType::RolesEdit, &bytes);
+        g.services.accounts.role("PackCheck").unwrap().position
+    };
+    assert_eq!(edit(&mut game, &[0]), 999);
+    assert_eq!(game.services.accounts.role("PackCheck").unwrap().colour, [1.0; 4]);
+    assert_eq!(edit(&mut game, &[2]), 255);
+    assert_eq!(edit(&mut game, &[4, 1]), 1001);
+    assert_eq!(edit(&mut game, &[4, 1]), 2001);
+    game.console_command("setaccesslevel Bob PackCheck");
+    assert!(game.has_capability(2, "InspectPlayerInventory"));
+    fail();
+    assert_eq!(edit(&mut game, &[4, 1]), 2001);
+    assert!(game.outbox.is_empty());
+    assert_eq!(edit(&mut game, &[4, 1]), 3001);
+    assert_eq!(game.outbox.len(), 2);
+    assert!(game.outbox.iter().all(|m| m.kind == PacketType::Roles));
+    assert_eq!(game.effective_role(2).position, 3001);
+    assert_eq!(edit(&mut game, &[4, 255]), 2001);
+    assert_eq!(edit(&mut game, &[4, 255]), 1001);
+    assert_eq!(edit(&mut game, &[4, 255]), 255);
+    assert_eq!(edit(&mut game, &[4, 255]), 1001);
+    let mut reopened = Game::new(game.inventory);
+    reopened.load_services().unwrap();
+    let role = reopened.services.accounts.role_for("Bob");
+    assert_eq!(role.position, 1001);
+    assert_eq!(role.colour, [0.25, 0.75, 0.5, 1.0]);
+    assert!(role.has("InspectPlayerInventory"));
+}
+
+#[test]
+fn delegated_role_setup_only_refreshes_members_and_grants_new_automatic_powers() {
+    let (store, fail) = nec_game::fixtures::store_with_failure_injection(Box::new(MemoryStore::new()));
+    let mut game = new_game(store);
+    bind(&mut game, 1, "Alice", "admin");
+    bind(&mut game, 2, "Bob", "user");
+    game.remote_players.insert((1, 2));
+    let edit = |game: &mut Game, id, name, caps: &[&str]| {
+        let mut bytes = vec![if caps.is_empty() { 0 } else { 2 }];
+        bytes.extend(strings(&[name]));
+        if !caps.is_empty() {
+            bytes.extend(strings(&["Test"]));
+            for value in [1.0f32; 4] {
+                bytes.extend(value.to_be_bytes());
+            }
+            bytes.extend((caps.len() as i16).to_be_bytes());
+            bytes.extend(strings(caps));
+        }
+        game.outbox.clear();
+        game.on_role_packet(id, PacketType::RolesEdit, &bytes);
+    };
+    let clerk = ["LoginOnServer", "RolesRead", "RolesWrite", "CanSeePlayersStats"];
+    edit(&mut game, 1, "Clerk", &[]);
+    edit(&mut game, 1, "Clerk", &clerk);
+    game.console_command("setaccesslevel Bob Clerk");
+    edit(&mut game, 2, "Junior", &[]);
+    edit(&mut game, 2, "Junior", &["LoginOnServer", "CanSeePlayersStats"]);
+    assert_eq!(game.effective_role(2).position, 256);
+    assert_eq!(game.outbox.len(), 2);
+    assert!(game.outbox.iter().all(|m| m.kind == PacketType::Roles));
+    edit(&mut game, 1, "Clerk", &clerk);
+    assert_eq!(game.outbox.iter().filter(|m| m.kind == PacketType::PlayerRole).count(), 2);
+    let modes = ["LoginOnServer", "ToggleInvisibleHimself", "ToggleNoclipHimself", "ToggleGodModHimself"];
+    fail();
+    edit(&mut game, 1, "Clerk", &modes);
+    assert!(game.outbox.is_empty());
+    assert!(!game.player_invisible(2));
+    edit(&mut game, 1, "Clerk", &modes);
+    assert!(game.player_invisible(2) && game.player_god_mode(2));
+    assert_eq!(game.services.online[&2].extra[17], 1);
+    game.services.online.get_mut(&2).unwrap().extra[4] = 0;
+    edit(&mut game, 1, "Clerk", &modes);
+    assert!(!game.player_invisible(2));
+    edit(&mut game, 2, "Stale", &[]);
+    assert!(game.outbox.is_empty());
+    assert!(game.services.accounts.role("Stale").is_none());
+    edit(&mut game, 1, "Clerk", &clerk);
+    assert!(!game.player_god_mode(2));
+    assert_eq!(game.services.online[&2].extra[17], 0);
 }
 
 #[test]
@@ -5422,6 +6409,39 @@ fn user_log_reports_the_selected_online_players_counters_only_to_staff() {
 }
 
 #[test]
+fn roster_counters_follow_log_amounts_through_removal_failure_and_restart() {
+    let (store, fail) = nec_game::fixtures::store_with_failure_injection(Box::new(MemoryStore::new()));
+    let mut game = new_game(store);
+    bind(&mut game, 1, "Alice", "admin");
+    bind(&mut game, 2, "Bob", "user");
+    let mut logs = game.services.accounts.clone();
+    for _ in 0..2 {
+        logs.log("bob", "SuspiciousActivity", "First", "server", 1);
+        logs.log("bob", "Kicked", "Reason", "server", 1);
+        logs.log("bob", "WarningPoint", "Note", "Alice", 3);
+    }
+    logs.log("bob", "SuspiciousActivity", "Second", "server", 1);
+    logs.log("bob", "UnauthorizedPacket", "Not suspicion", "server", 1);
+    logs.log("alice", "Kicked", "Unrelated", "server", 1);
+    game.commit_accounts(logs).unwrap();
+    let totals = |g: &Game| g.services.accounts.user_counters("bob");
+    assert_eq!(totals(&game), [6, 3, 2]);
+    let remove = PacketType::RemoveUserlog;
+    let warning = strings(&["Bob", "WarningPoint", "Note"]);
+    game.on_admin_packet(2, remove, &warning);
+    fail();
+    game.on_admin_packet(1, remove, &warning);
+    assert_eq!(totals(&game), [6, 3, 2]);
+    game.on_admin_packet(1, remove, &warning);
+    game.on_admin_packet(1, remove, &strings(&["Bob", "SuspiciousActivity", "First"]));
+    assert_eq!(totals(&game), [0, 1, 2]);
+    game.load_services().unwrap();
+    assert_eq!(totals(&game), [0, 1, 2]);
+    assert_eq!(game.services.accounts.user_counters("alice"), [0, 0, 1]);
+    assert_eq!(game.services.accounts.users["bob"].warnings, 0);
+}
+
+#[test]
 fn warning_point_reply_has_a_bound_actor_and_updates_the_same_durable_record() {
     let mut game = game();
     bind(&mut game, 1, "Dana", "admin");
@@ -5598,6 +6618,46 @@ fn local_ip_exception_preserves_account_bans_and_other_addresses() {
 }
 
 #[test]
+fn ip_viewer_releases_only_the_address_and_audits_only_after_commit() {
+    let dir = std::env::temp_dir().join(format!("necrod-ip-log-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let (store, fail) = nec_game::fixtures::store_with_failure_injection(Box::new(MemoryStore::new()));
+    let mut game = new_game(store);
+    game.setup_m7_options("", Some(&dir.join("options.ini")), None).unwrap();
+    bind(&mut game, 1, "Dana", "admin");
+    let name = "192.0.2.42";
+    bind(&mut game, 2, name, "user");
+    let path = dir.join("admin.log");
+    let mut bytes = vec![5];
+    bytes.extend(strings(&[name, ""]));
+    let release = PacketType::BanUnbanUserAction;
+    fail();
+    assert_eq!(game.console_command("banip 192.0.2.42"), "Could not save ban state.");
+    assert!(!path.exists());
+    game.console_command("banip 192.0.2.42");
+    let before = std::fs::read_to_string(&path).unwrap();
+    assert!(before.contains("System banned IP 192.0.2.42"));
+    game.on_admin_packet(2, PacketType::ViewBannedIPs, &[]);
+    game.on_admin_packet(2, release, &bytes);
+    fail();
+    game.on_admin_packet(1, release, &bytes);
+    assert!(game.outbox.is_empty());
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+    assert_eq!(game.services.accounts.banned_ips.len(), 1);
+    game.on_admin_packet(1, release, &bytes);
+    assert!(game.outbox.iter().all(|m| m.target == Target::Player(1)));
+    assert!(game.outbox.iter().any(|m| m.kind == PacketType::ViewBannedIPs && m.payload == [0; 4]));
+    game.load_services().unwrap();
+    assert!(game.services.accounts.banned_ips.is_empty());
+    assert!(!game.services.accounts.logs.contains_key(name));
+    assert_eq!(game.services.accounts.role_for(name).name, "user");
+    let audit = std::fs::read_to_string(&path).unwrap();
+    assert!(audit.contains("Dana unbanned IP 192.0.2.42"));
+    assert_eq!(audit.lines().count(), 2);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn standalone_ip_bans_only_change_future_admission_and_survive_reload() {
     let (store, fail) = nec_game::fixtures::store_with_failure_injection(Box::new(MemoryStore::new()));
     let mut game = new_game(store);
@@ -5650,6 +6710,40 @@ fn direct_ip_steam_list_is_durable_and_independent_of_admission() {
     assert!(game.console_command("removesteamid FixtureP19").contains("removed from"));
     game.load_services().unwrap();
     assert!(game.services.accounts.allowed_steam_ids.is_empty());
+}
+
+#[test]
+fn thunder_tool_authorizes_native_selection_and_all_online_players() {
+    use nec_proto::table::{Command, Value};
+    let mut game = game();
+    bind(&mut game, 1, "Alice", "moderator");
+    bind(&mut game, 2, "Bob", "user");
+    game.slots.extend([(1,0), (2,0)]);
+    let packet = |square: Option<i32>| {
+        let mut args = vec![(Value::Text("isAll".into()), Value::Bool(square.is_none()))];
+        if let Some(x) = square {
+            args.push((Value::Text("x".into()), Value::Number(x.into())));
+            args.push((Value::Text("y".into()), Value::Number(0.)));
+        }
+        let mut bytes = vec![0];
+        bytes.extend(Command {slot: 0, module: "event".into(), verb: "thunder".into(), args}.encode_server());
+        bytes
+    };
+    game.on_client_command(2, &packet(None));
+    game.on_client_command(2, &packet(Some(1)));
+    game.on_client_command(1, &packet(Some(999)));
+    assert!(game.outbox.is_empty());
+    game.on_client_command(1, &packet(Some(2)));
+    assert_eq!(game.outbox.len(), 1);
+    assert_eq!(game.outbox.pop().unwrap().payload, [2,0,0,0,2,0,0,0,0,1,1,1]);
+    game.on_client_command(1, &packet(None));
+    assert_eq!(game.outbox.len(), 2);
+    game.outbox.sort_by_key(|event| event.payload[4]);
+    for (x, event) in (1..=2).zip(&game.outbox) {
+        assert_eq!(event.kind, PacketType::ClimateManagerPacket);
+        assert_eq!(event.target, Target::Near);
+        assert_eq!(event.payload, [2,0,0,0,x,0,0,0,0,1,1,1]);
+    }
 }
 
 #[test]

@@ -380,6 +380,7 @@ pub struct Sandbox {
     pub endurance_regen: u8,
     pub stats_decrease: u8,
     pub nutrition: bool,
+    pub enable_tainted_water_text: bool,
     pub muscle_strain_factor: f64,
     pub discomfort_factor: f64,
     pub dismantle_xp_cutoff: u8,
@@ -495,6 +496,7 @@ impl Default for Sandbox {
             endurance_regen: 3,
             stats_decrease: 3,
             nutrition: false,
+            enable_tainted_water_text: true,
             muscle_strain_factor: 1.0,
             discomfort_factor: 1.0,
             dismantle_xp_cutoff: 0,
@@ -960,6 +962,11 @@ impl Sandbox {
                 }
                 (false, "EndRegen", Some(n @ 1..=5)) => sandbox.endurance_regen = n as u8,
                 (false, "StatsDecrease", Some(n @ 1..=5)) => sandbox.stats_decrease = n as u8,
+                (false, "EnableTaintedWaterText", _) => {
+                    if let Ok(enabled) = value.parse() {
+                        sandbox.enable_tainted_water_text = enabled;
+                    }
+                }
                 (false, "Nutrition", _) => {
                     if let Ok(enabled) = value.parse() {
                         sandbox.nutrition = enabled;

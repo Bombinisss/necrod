@@ -1,6 +1,6 @@
 # Necrod
 
-**v0.1.0 · Public Alpha**
+**v0.2.0 · Public Alpha**
 
 Necrod is an independent multiplayer server for **Project Zomboid 42.23.0**,
 written in Rust. It serves the map, runs the world simulation and saves
@@ -16,6 +16,25 @@ This is a source-available community project. It is unofficial and has no
 affiliation with or endorsement from The Indie Stone. See
 [third-party notices](THIRD_PARTY_NOTICES.md) for the separate terms covering
 Project Zomboid files and dependencies.
+
+## What's new in 0.2.0
+
+- **Administration.** Edit custom roles, permissions, player stats and
+  inventories. Selected admin powers survive a restart and are checked
+  against the player's current role. Account actions and player incidents
+  have separate audit records.
+- **World editing.** Place interactive furniture, doors and windows with
+  the brush tools. Edit fences, enclosures, vehicles and livestock.
+  Some debug controls require the updated Necrod-Sync client mod.
+- **Gameplay.** Fixes cover automatic drinking, fishing rewards, moving
+  filled storage, garment repairs, tire pressure, radio batteries and
+  timed actions. Administration and mod compatibility are still partial.
+
+**Upgrading from 0.1.0?** Run `save` and `quit` on the old server. Back up
+the entire save directory before starting 0.2.0. Install the matching
+executable and assets together. This release reads earlier player profiles
+and writes version 6. To return to 0.1.0, restore the backup along with
+the old server files. The old server cannot read version 6 profiles.
 
 ## Run a server
 
@@ -72,6 +91,20 @@ is optional. It negotiates enhanced movement updates independently of
 Voice Chat Fix. Both mods run on the client and use the regular
 [ZombieBuddy](https://steamcommunity.com/workshop/filedetails/?id=3619862853)
 release. Players can use either mod or both.
+
+**Updating Necrod-Sync for `-nosteam`**
+
+Refresh the local copy of `3865293048/mods/NecrodMovementPacing` from
+`steamapps/workshop/content/108600/` in your Zomboid mods directory.
+Keep the folder name and both the `42` and `common` subdirectories.
+The new mod ID is `Necrod-Sync`. Check that it and ZombieBuddy are enabled
+after updating, then restart the game.
+
+On compatible servers, Sync forwards selected admin actions such as
+Shift-removing ramps, editing locks and changing building alarms.
+For selected-zombie commands, the administrator and the client currently
+simulating that zombie both need updated Sync. The server checks permissions
+on each request. Installing Sync grants no administrative permissions.
 
 **Voice Chat Fix setup for `-nosteam`**
 

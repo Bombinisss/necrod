@@ -16,6 +16,7 @@ pub(super) struct History {
 #[derive(Debug, Clone, Copy)]
 struct Fall {
     entered_at: u64,
+    pinned: bool,
     origin_z: f32,
     x: f32,
     y: f32,
@@ -62,7 +63,7 @@ impl History {
 
     /// Start a fall once, preserving a recent height from before stock's
     /// sometimes-delayed falling-state entry. An idle transition does not reset it.
-    pub(super) fn begin(&mut self, now: u64, position: (f32, f32, f32)) -> bool {
+    pub(super) fn begin(&mut self, now: u64, position: (f32, f32, f32), pinned: bool) -> bool {
         if self
             .active
             .is_some_and(|fall| now.saturating_sub(fall.entered_at) > HISTORY_MS)
@@ -83,6 +84,7 @@ impl History {
             .max(position.2);
         self.active = Some(Fall {
             entered_at: now,
+            pinned,
             origin_z,
             x: position.0,
             y: position.1,
@@ -105,21 +107,34 @@ impl History {
     /// Consume a matching landing only after validating its location, duration,
     /// and impact against the observed launch height. The margin accounts for
     /// packet sampling and stock physics integration, not an arbitrary speed.
-    pub(super) fn land(&mut self, now: u64, position: (f32, f32, f32), impact: f32) -> bool {
+    pub(super) fn land(
+        &mut self,
+        now: u64,
+        position: (f32, f32, f32),
+        impact: f32,
+        fast_move: bool,
+    ) -> bool {
         let Some(fall) = self.active else {
             return false;
         };
+        let elapsed = now.saturating_sub(fall.entered_at);
+        let mut limit = nec_game::falling::impact_from_height((fall.origin_z - position.2).max(0.0) + 0.15);
+        if fall.pinned && fast_move && position.2 < fall.origin_z {
+            // ISFastTeleportMove resets Z on each tick, but updateFalling still
+            // integrates velocity. Bound it by time since PlayerFallingState
+            // entry (0.35 levels) rather than trusting an arbitrary impact.
+            let speed = nec_game::falling::impact_from_height(0.35)
+                + nec_game::falling::ISO_ACCELERATION * (elapsed as f32 / 1000.0);
+            limit = limit.max(speed);
+        }
         if ![position.0, position.1, position.2, impact]
             .iter()
             .all(|v| v.is_finite())
             || impact < 0.0
-            || now.saturating_sub(fall.entered_at) > HISTORY_MS
+            || elapsed > HISTORY_MS
             || (position.0 - fall.x).hypot(position.1 - fall.y) > 4.0
             || position.2 > fall.origin_z + 0.15
-            || impact
-                > nec_game::falling::impact_from_height(
-                    (fall.origin_z - position.2).max(0.0) + 0.15,
-                )
+            || impact > limit
         {
             return false;
         }
@@ -152,39 +167,55 @@ mod tests {
     }
 
     #[test]
+    fn fast_move_needs_a_pinned_entry_current_permission_and_plausible_elapsed_time() {
+        let floor = (10628.979, 9464.98, 0.0);
+        for pinned in [false, true] {
+            let mut history = History::default();
+            history.record(0, floor);
+            assert!(history.begin(10, (floor.0, floor.1, 0.984565), pinned));
+            assert!(!history.land(20, floor, 8.876846, true));
+            assert!(!history.land(2886, floor, 8.876846, false));
+            assert!(!history.land(2886, floor, 99.0, true));
+            assert!(!history.land(2886, (0.0, 0.0, 0.0), 8.876846, true));
+            assert_eq!(history.land(2886, floor, 8.876846, true), pinned);
+            assert!(!history.land(2887, floor, 8.876846, true));
+        }
+    }
+
+    #[test]
     fn stock_rope_fall_is_accepted_once_and_unrealistic_landings_are_rejected() {
         let mut history = History::default();
         history.record(1000, (5.0, 5.0, 0.706));
-        assert!(history.begin(1100, (5.0, 5.0, 0.355)));
-        assert!(!history.begin(1101, (5.0, 5.0, 0.355)));
-        assert!(!history.land(1300, (5.0, 5.0, 0.0), 99.0));
-        assert!(!history.land(1300, (50.0, 5.0, 0.0), 2.6578));
-        assert!(history.land(1300, (5.0, 5.0, 0.0), 2.6578));
-        assert!(!history.land(1301, (5.0, 5.0, 0.0), 2.6578));
+        assert!(history.begin(1100, (5.0, 5.0, 0.355), false));
+        assert!(!history.begin(1101, (5.0, 5.0, 0.355), false));
+        assert!(!history.land(1300, (5.0, 5.0, 0.0), 99.0, false));
+        assert!(!history.land(1300, (50.0, 5.0, 0.0), 2.6578, false));
+        assert!(history.land(1300, (5.0, 5.0, 0.0), 2.6578, false));
+        assert!(!history.land(1301, (5.0, 5.0, 0.0), 2.6578, false));
     }
 
     #[test]
     fn airborne_zero_impact_exits_preserve_height_for_the_final_landing() {
         let mut history = History::default();
         history.record(1000, (5.0, 5.0, 3.0));
-        assert!(history.begin(1300, (5.0, 5.0, 2.64)));
+        assert!(history.begin(1300, (5.0, 5.0, 2.64), false));
         let impact = nec_game::falling::impact_from_height(3.0);
         for (now, altitude) in [(1310, 2.63), (1390, 1.94), (1490, 0.95)] {
-            assert!(!history.land(now, (5.0, 5.0, altitude), impact));
-            assert!(history.land(now, (5.0, 5.0, altitude), 0.0));
+            assert!(!history.land(now, (5.0, 5.0, altitude), impact, false));
+            assert!(history.land(now, (5.0, 5.0, altitude), 0.0, false));
             history.record(now, (5.0, 5.0, altitude));
-            assert!(history.begin(now + 1, (5.0, 5.0, altitude - 0.01)));
+            assert!(history.begin(now + 1, (5.0, 5.0, altitude - 0.01), false));
         }
-        assert!(history.land(1600, (5.0, 5.0, 0.0), impact));
-        assert!(!history.land(1601, (5.0, 5.0, 0.0), impact));
+        assert!(history.land(1600, (5.0, 5.0, 0.0), impact, false));
+        assert!(!history.land(1601, (5.0, 5.0, 0.0), impact, false));
     }
 
     #[test]
     fn expired_fall_and_missing_entry_do_not_land() {
         let mut history = History::default();
-        assert!(!history.land(0, (0.0, 0.0, 0.0), 0.0));
-        assert!(history.begin(0, (0.0, 0.0, 1.0)));
-        assert!(!history.land(HISTORY_MS + 1, (0.0, 0.0, 0.0), 1.0));
-        assert!(history.begin(HISTORY_MS + 2, (0.0, 0.0, 1.0)));
+        assert!(!history.land(0, (0.0, 0.0, 0.0), 0.0, false));
+        assert!(history.begin(0, (0.0, 0.0, 1.0), false));
+        assert!(!history.land(HISTORY_MS + 1, (0.0, 0.0, 0.0), 1.0, false));
+        assert!(history.begin(HISTORY_MS + 2, (0.0, 0.0, 1.0), false));
     }
 }

@@ -20,6 +20,7 @@ pub(super) struct Nesting {
 pub(super) struct EggLayer {
     pub item: String,
     pub eggs_per_day: i32,
+    pub laying_month: i32,
     pub hatch_hours: i32,
     pub fertility_hours: i32,
     pub child: Option<String>,
@@ -72,6 +73,23 @@ impl Game {
 
     // IsoHutch.addAnimalInNestBox reserves the first unoccupied box.
     // The egg only becomes collectible after updateAnimalInside finishes.
+    // IsoHutch.addAnimalInNestBox scans from zero regardless of which
+    // empty box was clicked. The command carries no nest index.
+    pub(super) fn begin_nesting(&mut self, at: At) -> Option<Nesting> {
+        let eggs = self.hutch_eggs(at);
+        let index = eggs.iter().enumerate().position(|(i, nest)| {
+            nest.len() < NEST_CAPACITY && !self.animals.records.values().any(|other| {
+                matches!(other.place, Place::Hutch(site) if site == at)
+                    && other.nesting.is_some_and(|seat| usize::from(seat.index) == i)
+            })
+        })?;
+        let ticks = 350 + self.craft_wear_rng.below(250);
+        Some(Nesting {
+            index: index as u8,
+            until: self.world_age + f64::from(ticks) / (120. * self.sandbox.minutes_per_day()),
+        })
+    }
+
     pub(super) fn tick_nesting(
         &mut self,
         record: &mut Record,
@@ -94,20 +112,8 @@ impl Game {
                 && (record.egg_day != Some(day) || record.eggs < layer.eggs_per_day)
                 && !(record.egg_day.is_none() && record.eggs > 0)
             {
-                let eggs = self.hutch_eggs(at);
-                let free = eggs.iter().enumerate().position(|(i, nest)| {
-                    nest.len() < NEST_CAPACITY && !self.animals.records.values().any(|other| {
-                        matches!(other.place, Place::Hutch(site) if site == at)
-                            && other.nesting.is_some_and(|seat| usize::from(seat.index) == i)
-                    })
-                });
-                if let Some(index) = free {
-                    let ticks = 350 + self.craft_wear_rng.below(250);
-                    record.nesting = Some(Nesting {
-                        index: index as u8,
-                        until: self.world_age + f64::from(ticks) / (120. * self.sandbox.minutes_per_day()),
-                    });
-                } else {
+                record.nesting = self.begin_nesting(at);
+                if record.nesting.is_none() {
                     record.yield_at = self.world_age;
                 }
                 return Ok(None);
@@ -573,6 +579,76 @@ mod tests {
             &[initial[0][0].clone(), new_item],
         );
         assert_eq!(game.bodies[&1].condition.husbandry_xp, 0.5);
+    }
+
+    #[test]
+    fn instant_egg_clock_uses_the_selected_nest_and_commits_one_egg_per_event() {
+        let assets = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets");
+        let data = nec_game::GameData::load(&assets, "Muldraugh, KY").unwrap();
+        let mut game = Game::new(data.inventory(Box::new(nec_persist::MemoryStore::new()), 23));
+        game.set_world(data.world.clone());
+        game.load_topology(Some(&assets)).unwrap();
+        game.load_animals(Some(&assets), &data.game_map, AnimalRules::default()).unwrap();
+        let at = (10_760, 9_423, 0);
+        let sprite = data.world.tiles().sprite_id("location_farm_accesories_01_50").unwrap();
+        game.build_animal_fixture(1, at, sprite, "ChickenHutch", 100, &[], Vec::new()).unwrap();
+        let host = game.hutch_identity(at).unwrap();
+        let index = game.hutch_host(at).unwrap().0 as i16;
+        game.console_command("adduser keeper necrod-fixture");
+        let login = nec_proto::Login {
+            username: "keeper".into(),
+            password: crate::game::services::FIXTURE_VERIFIER.into(),
+            client_version: "42.23.0".into(),
+            auth_type: 1,
+        };
+        game.login_account(1, "127.0.0.1".parse().unwrap(), &login).unwrap();
+        game.prepare_character(1, "keeper", 0, &[], &[], &[]).unwrap();
+        game.player_ready(1, (10_760.5, 9_423.5, 0.));
+        game.mark_services_joined(1);
+        let layer = game.animals.species["hen"].eggs.clone().unwrap();
+        let mut state = game.hutch_egg_state(at, host).unwrap();
+        for nest in [0, 0, 1] {
+            state.eggs[nest].push(game.fresh_nest_egg(&layer).unwrap());
+        }
+        game.inventory.apply_item_edits(&[], vec![state.write(at).unwrap()]).unwrap();
+        game.publish_hutch_state(at, state);
+        let initial = game.hutch_eggs(at);
+        let prepare = |g: &mut Game, nest| {
+            let packet = NetTimedAction::decode(&request(1, 1, at, index, nest)).unwrap();
+            g.prepare_animal_action(1, &packet.request.unwrap()).unwrap()
+        };
+        let toggle = |g: &mut Game| {
+            g.on_role_packet(1, PacketType::Cheats, &[0, 0, 0, 0, 0, 1, 13]);
+        };
+        toggle(&mut game);
+        assert_eq!(prepare(&mut game, 0).duration, -1);
+        game.console_command("setrole keeper admin");
+        assert_eq!(prepare(&mut game, 0).interval(), Some(800));
+        toggle(&mut game);
+        assert_eq!(prepare(&mut game, 1).duration, 120);
+        let job = prepare(&mut game, 0);
+        assert_eq!((job.duration, job.first_delay()), (140, Some(20)));
+        game.on_net_timed_action("127.0.0.1:22141".parse().unwrap(), 1, &request(1, 1, at, index, 0));
+        let first = game.timed[0].due_ms;
+        let crate::game::Effect::Animal(active) = &game.timed[0].effect else { panic!() };
+        let deadline = active.egg_deadline().unwrap();
+        game.finish_after_animals(first);
+        assert_eq!(game.hutch_eggs(at)[0], initial[0][1..]);
+        assert_eq!(game.bodies[&1].condition.husbandry_xp, 0.25);
+        game.finish_after_animals(first + 20);
+        assert_eq!(game.timed.len(), 1);
+        let end = game.timed[0].due_ms;
+        assert_eq!(end, deadline);
+        game.finish_after_animals(end - 1);
+        assert_eq!(game.timed.len(), 1);
+        game.finish_after_animals(end);
+        assert!(game.timed.is_empty());
+        assert!(game.hutch_eggs(at)[0].is_empty());
+        assert_eq!(game.hutch_eggs(at)[1], initial[1]);
+        assert_eq!(game.bodies[&1].condition.husbandry_xp, 0.5);
+        game.console_command("setrole keeper user");
+        let job = prepare(&mut game, 1);
+        assert_eq!((job.duration, job.first_delay()), (-1, Some(800)));
     }
 
     #[test]

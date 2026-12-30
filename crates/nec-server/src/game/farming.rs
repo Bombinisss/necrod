@@ -156,7 +156,7 @@ impl Plot {
         let seed = crop.is_some_and(|crop| self.ready(crop) && self.stage >= crop.full_grown);
         let number = |key, n| field(key, Value::Number(n));
         let boolean = |key, value| field(key, Value::Bool(value));
-        vec![
+        let mut state = vec![
             field(
                 "state",
                 text(if self.destroyed {
@@ -182,21 +182,7 @@ impl Plot {
                 "waterNeeded",
                 f64::from(crop.map_or(0, |crop| self.water_needed(crop))),
             ),
-            number(
-                "waterNeededMax",
-                f64::from(
-                    crop.and_then(|crop| {
-                        if self.stage > 0 {
-                            crop.later_water_max.or(crop.water_max)
-                        } else {
-                            crop.water_max
-                        }
-                    })
-                    .unwrap_or(100),
-                ),
-            ),
             number("lastWaterHour", self.last_water),
-            number("nextGrowing", self.next_grow),
             number("health", f64::from(self.health)),
             number("fertilizer", f64::from(self.fertilizer)),
             number("mildewLvl", f64::from(self.pests[0])),
@@ -214,7 +200,21 @@ impl Plot {
             boolean("naturalLight", self.exterior),
             field("spriteName", text(&self.sprite)),
             field("objectName", text(&self.name)),
-        ]
+        ];
+        // SPlantGlobalObject keeps these nil on a fresh furrow. In particular
+        // the cursor itself selects 100 when no upper water bound exists.
+        if let Some(crop) = crop {
+            let max_water = if self.stage > 0 {
+                crop.later_water_max.or(crop.water_max)
+            } else {
+                crop.water_max
+            };
+            if let Some(limit) = max_water {
+                state.push(number("waterNeededMax", f64::from(limit)));
+            }
+            state.push(number("nextGrowing", self.next_grow));
+        }
+        state
     }
 }
 
@@ -447,9 +447,8 @@ impl Game {
         if let Some(bytes) = self.inventory.store().get(&key) {
             let mut saved =
                 SavedProfile::decode(&bytes).map_err(|_| "invalid plot owner profile")?;
-            let profession = nec_proto::survivor_desc_profession(&saved.descriptor);
             self.experience
-                .award(&mut saved.condition, profession.as_deref(), "Farming", gain);
+                .award_for_descriptor(&mut saved.condition, &saved.descriptor, "Farming", gain);
             records.push(StoreWrite::put(key, saved.encode()));
         }
         Ok(None)
@@ -550,6 +549,8 @@ impl Game {
             self.farm_command(actor, &command);
         } else if command.module == super::animal_fixtures::TROUGH_SYSTEM {
             self.on_trough_command(actor, &command);
+        } else if command.module == super::fire::CAMP_SYSTEM && command.verb == "setFuel" {
+            self.editor_fuel(actor, &command);
         }
     }
 
@@ -562,6 +563,10 @@ impl Game {
             return;
         };
         let at = (x, y, z);
+        if command.verb == "cheat" {
+            self.edit_farm_plot(actor, at, command);
+            return;
+        }
         if command.verb == "water" {
             // The client reports its optimistic local dose after applying it.
             // The timed transaction owns both water and soil changes.
@@ -601,6 +606,41 @@ impl Game {
                 duration: 0,
             },
         );
+    }
+
+    // ISFarmingMenu.onCheat emits a delta, including for Grow and Water
+    // to Max. Limit mutations to the seven fields used by that submenu.
+    fn edit_farm_plot(&mut self, actor: i16, at: At, command: &Command) {
+        if !self.player_farming_cheat(actor)
+            || !self.within_fixture_reach(actor, at, u32::from(self.player_relevant_range(actor)) * 8)
+            || !self.house_interaction_allowed(actor, at.0, at.1)
+        {
+            return;
+        }
+        let (Some(name), Some(Value::Number(delta))) =
+            (command.text("var"), Value::get(&command.args, "count"))
+        else { return };
+        if !delta.is_finite() { return; }
+        let Some(mut plot) = self.farming.plots.get(&at).cloned() else { return };
+        let adjust = |value: f64| (value + delta).clamp(0.0, 100.0);
+        if name == "nextGrowing" && plot.crop.is_some() {
+            // Growth is still evaluated by the regular simulation. Stock
+            // applies the same cap here as for disease, water and health.
+            plot.next_grow = adjust(plot.next_grow);
+        } else {
+            let value = match name {
+                "mildewLvl" => &mut plot.pests[0],
+                "aphidLvl" => &mut plot.pests[1],
+                "fliesLvl" => &mut plot.pests[2],
+                "slugsLvl" => &mut plot.pests[3],
+                "waterLvl" => &mut plot.moisture,
+                "health" => &mut plot.health,
+                _ => return,
+            };
+            *value = adjust(f64::from(*value)) as f32;
+        }
+        // Publish only through the linked square and farming record commit.
+        let _ = self.apply_plot(at, Some(plot), &[], Vec::new());
     }
 
     pub(super) fn prepare_farm_action(
@@ -711,8 +751,21 @@ impl Game {
     fn check_farm(&self, actor: i16, job: &Job) -> Result<(), &'static str> {
         let at = job.at;
         let current = self.farming.plots.get(&at);
+        // Existing plots use ISFarmingMenu.walkToPlant. New furrows use
+        // farmingPlot → ISBuildingObject.tryBuild instead. Recheck both
+        // permission and selection when the timed action finishes.
+        let in_reach = self.near_site(actor, at, 2.75)
+            || (job.duration > 0
+                && match job.action {
+                    Action::Plow(_) => self.player_build_cheat(actor),
+                    Action::Destroy | Action::Inspect => false,
+                    _ => self.player_farming_cheat(actor) || self.instant_actions_enabled(actor),
+                }
+                && self.within_fixture_reach(
+                    actor, at, u32::from(self.player_relevant_range(actor)) * 8,
+                ));
         if self.dead.contains(&actor)
-            || !self.near_site(actor, at, 2.75)
+            || !in_reach
             || !self.house_interaction_allowed(actor, at.0, at.1)
             || job.expected_id != current.map(|plot| plot.id)
         {
@@ -828,8 +881,47 @@ impl Game {
 
     fn commit_farm_action(&mut self, actor: i16, job: Job) -> Result<(), &'static str> {
         self.check_farm(actor, &job)?;
-        let at = job.at;
-        let sync_water = matches!(job.action, Action::Water(..));
+        self.apply_farm_action(actor, job.at, job.action, Vec::new(), Vec::new())
+    }
+
+    // ISScything also affects crops on squares without grass. The caller has
+    // checked the held tool and the whole cursor area. Derive the outcome here
+    // from the live plant, never from a client-supplied harvest instruction.
+    pub(super) fn commit_mown_square(
+        &mut self,
+        actor: i16,
+        at: At,
+        edits: Vec<ItemEdit>,
+        records: Vec<StoreWrite>,
+    ) -> Result<(), &'static str> {
+        let plant = self.farming.plots.get(&at)
+            .filter(|p| !p.harvested && !p.destroyed && p.crop.is_some());
+        let Some(plot) = plant else {
+            if !edits.is_empty() || !records.is_empty() {
+                self.inventory.apply_item_edits(&edits, records)
+                    .map_err(|_| "could not commit cut grass")?;
+            }
+            return Ok(());
+        };
+        let def = self.farming.definitions.get(plot.crop.as_ref().unwrap())
+            .ok_or("missing crop definition")?;
+        let action = if def.scythe_harvest && plot.ready(def) {
+            Action::Harvest(plot.harvest_cycle)
+        } else {
+            Action::Destroy
+        };
+        self.apply_farm_action(actor, at, action, edits, records)
+    }
+
+    fn apply_farm_action(
+        &mut self,
+        actor: i16,
+        at: At,
+        action: Action,
+        mut edits: Vec<ItemEdit>,
+        mut records: Vec<StoreWrite>,
+    ) -> Result<(), &'static str> {
+        let sync_water = matches!(action, Action::Water(..));
         let previous = self.farming.plots.get(&at).cloned();
         let (exterior, weeds) = self.farm_square_conditions(at).unwrap_or((true, false));
         let make_plot = || -> Result<Plot, &'static str> {
@@ -865,12 +957,12 @@ impl Game {
             Some(plot) => plot.clone(),
             None => make_plot()?,
         };
-        let mut edits = Vec::new();
-        let mut records = Vec::new();
+        // The scythe publishes its own grouped tuft and floor packets.
+        let prior_edits = edits.len();
         let mut owner_xp = None;
         let mut plow_health = None;
         let mut removed = false;
-        match job.action {
+        match action {
             Action::Inspect => {
                 self.push(
                     Target::Player(actor),
@@ -1227,7 +1319,7 @@ impl Game {
             self.sync_injury(actor);
         }
         if !sync_water {
-            self.publish_item_edits(actor, edits);
+            self.publish_consumed_items(actor, edits.into_iter().skip(prior_edits));
         }
         if let Some((owner, body)) = owner_xp {
             let bytes = body.condition.player_xp(owner);
@@ -1890,6 +1982,111 @@ mod tests {
     }
 
     #[test]
+    fn farming_cheat_limits_the_global_command_and_commits_before_replication() {
+        let media = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets");
+        let data = nec_game::GameData::load(&media, "Muldraugh, KY").unwrap();
+        let (store, fail) = nec_game::fixtures::store_with_failure_injection(Box::new(MemoryStore::new()));
+        let mut game = Game::new(data.inventory(store, 81));
+        game.set_world(data.world.clone());
+        game.load_farming(Some(&media), FarmRules::default()).unwrap();
+        game.console_command("adduser grower necrod-fixture");
+        let login = nec_proto::Login {
+            username: "grower".into(),
+            password: crate::game::services::FIXTURE_VERIFIER.into(),
+            client_version: "42.23.0".into(),
+            auth_type: 1,
+        };
+        game.login_account(1, "127.0.0.1".parse().unwrap(), &login).unwrap();
+        game.prepare_character(1, "grower", 0, &[], &[], &[]).unwrap();
+        game.player_ready(1, (10653.5, 10266.5, 0.));
+        game.mark_services_joined(1);
+        let at = (10654, 10266, 0);
+        let dig = Job { at, action: Action::Plow(None), expected_id: None, duration: 4400 };
+        game.positions.insert(1, (10649.5, 10266.5, 0.));
+        game.console_command("setrole grower admin");
+        game.on_role_packet(1, PacketType::Cheats, &[0, 0, 0, 0, 0, 1, 7]);
+        assert!(game.check_farm(1, &dig).is_err());
+        game.on_role_packet(1, PacketType::Cheats, &[0, 0, 0, 0, 0, 1, 6]);
+        assert!(game.check_farm(1, &dig).is_ok());
+        game.console_command("setrole grower user");
+        assert!(game.finish_farm_action(1, dig).is_err());
+        game.positions.insert(1, (10653.5, 10266.5, 0.));
+        game.finish_farm_action(1, Job {
+            at, action: Action::Plow(None), expected_id: None, duration: 0,
+        }).unwrap();
+        let mut plant = game.farming.plots[&at].clone();
+        assert!(Value::get(&game.farm_plot_state(&plant), "nextGrowing").is_none());
+        plant.crop = Some("Carrots".into());
+        plant.stage = 0;
+        plant.next_grow = 500.;
+        plant.refresh_sprite(&game.farming.definitions["Carrots"]);
+        game.apply_plot(at, Some(plant), &[], Vec::new()).unwrap();
+        let remote = Job {
+            at,
+            expected_id: Some(game.farming.plots[&at].id),
+            action: Action::Remove,
+            duration: 1200,
+        };
+        game.positions.insert(1, (10649.5, 10266.5, 0.));
+        assert!(game.check_farm(1, &remote).is_err());
+        let command = |name, delta| {
+            let mut bytes = vec![0, 2];
+            bytes.extend(Command {
+                slot: 0, module: FARM.into(), verb: "cheat".into(),
+                args: vec![field("var", text(name)), field("count", Value::Number(delta)),
+                    field("x", Value::Number(10654.)), field("y", Value::Number(10266.)),
+                    field("z", Value::Number(0.))],
+            }.encode_server());
+            bytes
+        };
+        let enable = |g: &mut Game| {
+            g.on_role_packet(1, PacketType::Cheats, &[0, 0, 0, 0, 0, 1, 7]);
+        };
+        let aphids = command("aphidLvl", 5.);
+        enable(&mut game);
+        game.on_global_objects(1, &aphids);
+        game.console_command("setrole grower admin");
+        game.on_global_objects(1, &aphids);
+        assert_eq!(game.farming.plots[&at].pests, [0.; 4]);
+        assert!(game.check_farm(1, &remote).is_err());
+        game.on_role_packet(1, PacketType::Cheats, &[0, 0, 0, 0, 0, 1, 13]);
+        assert!(game.instant_actions_enabled(1));
+        assert!(!game.player_farming_cheat(1));
+        assert!(game.check_farm(1, &remote).is_ok());
+        game.on_role_packet(1, PacketType::Cheats, &[0, 0, 0, 0, 0, 0]);
+        assert!(game.finish_farm_action(1, remote.clone()).is_err());
+        enable(&mut game);
+        assert!(game.player_farming_cheat(1));
+        assert!(game.check_farm(1, &remote).is_ok());
+        assert!(game.check_farm(1, &Job { duration: 0, ..remote.clone() }).is_err());
+        game.positions.insert(1, (10000.5, 10266.5, 0.));
+        assert!(game.check_farm(1, &remote).is_err());
+        game.outbox.clear();
+        game.on_global_objects(1, &command("owner", 1.));
+        game.on_global_objects(1, &command("waterLvl", f64::NAN));
+        game.positions.insert(1, (10654.5, 10266.5, 1.));
+        assert!(game.check_farm(1, &remote).is_err());
+        game.on_global_objects(1, &aphids);
+        game.positions.insert(1, (10650.5, 10266.5, 0.));
+        fail();
+        game.on_global_objects(1, &aphids);
+        assert_eq!(game.farming.plots[&at].pests, [0.; 4]);
+        assert!(game.outbox.is_empty());
+        game.on_global_objects(1, &aphids);
+        assert!(game.outbox.iter().any(|o| o.kind == PacketType::ObjectModData));
+        for (name, count) in [("mildewLvl", 5.), ("slugsLvl", 10.), ("fliesLvl", 15.),
+            ("waterLvl", -50.), ("waterLvl", 90.), ("health", 100.), ("nextGrowing", -421.)] {
+            game.on_global_objects(1, &command(name, count));
+        }
+        game.console_command("setrole grower user");
+        assert!(game.finish_farm_action(1, remote).is_err());
+        game.on_global_objects(1, &aphids);
+        let saved: Plot = serde_json::from_slice(&game.inventory.store().get(&plot_key(at)).unwrap()).unwrap();
+        assert_eq!(saved.pests, [5., 5., 15., 10.]);
+        assert_eq!((saved.health, saved.moisture, saved.next_grow, saved.stage), (100., 90., 79., 0));
+    }
+
+    #[test]
     fn stock_destroy_command_tramples_a_crop_but_removes_an_empty_furrow() {
         let media = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets");
         let data = nec_game::GameData::load(&media, "Muldraugh, KY").unwrap();
@@ -2137,7 +2334,8 @@ mod tests {
         };
         let bag = ContainerId::PlayerInventory { player: 2 };
         for (id, crop, with_seed, remaining) in
-            [(1, "Cabbages", false, None), (2, "Basil", true, Some(2))]
+            [(1, "Cabbages", false, None), (2, "Basil", true, Some(2)),
+             (3, "Barley", true, None)]
         {
             let def = game.farming.definitions[crop].clone();
             let stage = if with_seed {
@@ -2174,7 +2372,17 @@ mod tests {
             game.apply_plot(at, Some(planted), &[], Vec::new()).unwrap();
             assert!(game.check_farm(1, &harvest(id)).is_ok());
             assert!(game.check_farm(2, &harvest(id)).is_ok());
-            game.finish_farm_action(2, harvest(id)).unwrap();
+            if def.scythe_harvest {
+                assert_eq!(crop, "Barley");
+                game.commit_mown_square(2, at, Vec::new(), Vec::new()).unwrap();
+                let n = game.inventory.items_in(&bag).unwrap().len();
+                assert!(n > 0);
+                game.commit_mown_square(2, at, Vec::new(), Vec::new()).unwrap();
+                assert_eq!(game.inventory.items_in(&bag).unwrap().len(), n);
+            } else {
+                assert_ne!(crop, "Barley");
+                game.finish_farm_action(2, harvest(id)).unwrap();
+            }
             assert!(game.finish_farm_action(1, harvest(id)).is_err());
             let settled = &game.farming.plots[&at];
             assert_eq!(settled.id, id);
@@ -2201,6 +2409,20 @@ mod tests {
                     .unwrap();
             assert_eq!(reload.sprite, settled.sprite);
             assert_eq!(reload.harvest_cycle, 1);
+            game.apply_plot(at, None, &[], Vec::new()).unwrap();
+
+            // A mature non-grain or immature grain is trampled, never harvested.
+            let mut next = reload;
+            next.stage = if def.scythe_harvest { def.harvest - 1 } else { def.harvest };
+            next.health = 100.0;
+            next.harvested = false;
+            next.sprite = def.sprites[next.stage as usize].clone();
+            game.apply_plot(at, Some(next), &[], Vec::new()).unwrap();
+            let n = game.inventory.items_in(&bag).unwrap().len();
+            game.commit_mown_square(2, at, Vec::new(), Vec::new()).unwrap();
+            assert!(game.farming.plots[&at].destroyed);
+            assert_eq!(game.farming.plots[&at].harvest_cycle, 1);
+            assert_eq!(game.inventory.items_in(&bag).unwrap().len(), n);
             game.apply_plot(at, None, &[], Vec::new()).unwrap();
         }
     }
@@ -2297,6 +2519,8 @@ mod tests {
         let remaining = game.inventory.items_in(&inventory).unwrap();
         assert_eq!(remaining[0].id(), item.id());
         assert_eq!(remaining[0].base_fields().unwrap().uses.unwrap_or(1), 1);
+        assert!(game.outbox.iter().any(|e| e.kind == PacketType::ItemStats));
+        assert!(!game.outbox.iter().any(|e| e.kind == PacketType::ReplaceInventoryItemInContainer));
     }
 
     #[test]
@@ -2334,10 +2558,7 @@ mod tests {
             Some(at),
         );
 
-        let media = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../Client/media");
-        if !media.is_dir() {
-            return;
-        }
+        let media = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets");
         let data = nec_game::GameData::load(&media, "Muldraugh, KY").unwrap();
         let mut game = Game::new(data.inventory(Box::new(MemoryStore::new()), 31));
         game.set_world(data.world.clone());
@@ -2484,7 +2705,7 @@ mod tests {
             LootTables::default(),
             1,
         ));
-        let media = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../Client/media");
+        let media = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets");
         game.load_farming(Some(&media), FarmRules::default())
             .unwrap();
         let details = ConnectionDetailsBody {

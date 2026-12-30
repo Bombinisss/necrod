@@ -184,6 +184,7 @@ pub struct Exertion {
     pub load: u8,
     pub sneaking: bool,
     pub god_mode: bool,
+    pub unlimited_endurance: bool,
     pub body_updates: u64,
     pub in_vehicle: bool,
     pub clothing_discomfort: f32,
@@ -559,7 +560,13 @@ pub fn progress(
     }
     progress_discomfort(condition, multiplier, sandbox, rates, exertion);
     let stats = &mut condition.stats;
-    stats[ENDURANCE] = (stats[ENDURANCE] + endurance).clamp(0.0, 1.0);
+    // IsoGameCharacter.calculateStats resets this stat independently of
+    // God Mode. Do not suppress the rest of the activity's effects.
+    stats[ENDURANCE] = if exertion.unlimited_endurance {
+        1.0
+    } else {
+        (stats[ENDURANCE] + endurance).clamp(0.0, 1.0)
+    };
     if !asleep {
         stats[STRESS] = (stats[STRESS] - rates.stress * multiplier).clamp(0.0, 1.0);
     }
@@ -1669,6 +1676,7 @@ mod tests {
                     load,
                     sneaking,
                     god_mode: false,
+                    unlimited_endurance: false,
                     body_updates: 5,
                     in_vehicle: false,
                     clothing_discomfort: 0.0,

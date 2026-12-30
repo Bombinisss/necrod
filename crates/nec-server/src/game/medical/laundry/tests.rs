@@ -40,7 +40,7 @@ fn clean_blood_rechecks_supplies_and_commits_marks_with_the_selected_fluid() {
     let walls = game.wall_marks(chunk.0, chunk.1);
     assert!(!walls.is_empty());
     let cleaner = ItemRef { container: ROOT, id: 501 };
-    let job = Job { kind: Kind::CleanBlood(at, cleaner), duration: 3000 };
+    let job = Job { kind: Kind::CleanSurface(at, cleaner, SurfaceMark::Grime), duration: 3000 };
     let bottle = stock_item(&game, "Base.Bleach", 501);
     game.inventory.insert_item(&ROOT, bottle.clone()).unwrap();
     assert!(matches!(game.finish_laundry_action(ACTOR, &job), Err(Reject::NotInSource)));
@@ -59,6 +59,72 @@ fn clean_blood_rechecks_supplies_and_commits_marks_with_the_selected_fluid() {
     expected.retain(|&(x,y,z,_,_),_| (x,y,z) != (5,5,0));
     assert_eq!(game.wall_marks(chunk.0, chunk.1), expected);
     assert_eq!(game.outbox.iter().filter(|m| m.kind == PacketType::RemoveBlood).count(), 1);
+}
+
+#[test]
+fn graffiti_cleans_three_layers_once_without_touching_grime_or_blood() {
+    let (mut game, fail) = game();
+    let at = (10604, 9414, 0);
+    game.positions.insert(ACTOR, (10604.5, 9415.5, 0.0));
+    let before = game.site(at).unwrap();
+    let mut expected = before.clone();
+    let tiles = game.map.as_ref().unwrap().tiles();
+    let mut n = 0;
+    for (_, ids) in &mut expected.object_attachments {
+        n += ids.len();
+        ids.retain(|&id| !tiles.is_graffiti(id));
+        n -= ids.len();
+    }
+    assert_eq!(n, 3);
+    assert!(expected.object_attachments.iter().any(|(_, ids)| ids.iter().any(|&id| tiles.is_grime(id))));
+    let job = |id| Job {
+        kind: Kind::CleanSurface(at, ItemRef { container: ROOT, id }, SurfaceMark::Graffiti),
+        duration: 3000,
+    };
+    let can = stock_item(&game, "Base.PetrolCan", 501);
+    let small = stock_item(&game, "Base.PetrolCan", 502);
+    let mut petrol = game.inventory_fluid(&small).unwrap();
+    petrol.adjust_amount(1.0).unwrap();
+    let small = petrol.write_item(&small).unwrap();
+    let mop = stock_item(&game, "Base.Mop", 503);
+    let bleach = stock_item(&game, "Base.Bleach", 504);
+    game.inventory.insert_item(&ROOT, small.clone()).unwrap();
+    game.inventory.insert_item(&ROOT, mop).unwrap();
+    game.inventory.insert_item(&ROOT, bleach).unwrap();
+    assert!(game.finish_laundry_action(ACTOR, &job(502)).is_err());
+    game.inventory.insert_item(&ROOT, can.clone()).unwrap();
+    assert!(game.finish_laundry_action(ACTOR, &job(504)).is_err());
+    game.outbox.clear();
+    fail();
+    assert!(matches!(game.finish_laundry_action(ACTOR, &job(502)), Err(Reject::Storage(_))));
+    assert_eq!(record(&mut game, 502), small);
+    assert_eq!(game.site(at).unwrap(), before);
+    assert!(game.outbox.is_empty());
+    game.finish_laundry_action(ACTOR, &job(502)).unwrap();
+    let empty = record(&mut game, 502);
+    assert_eq!(game.inventory_fluid(&empty).unwrap().amount(), 0.0);
+    assert_eq!(record(&mut game, 501), can);
+    assert_eq!(game.site(at).unwrap(), expected);
+    assert!(game.finish_laundry_action(ACTOR, &job(501)).is_err());
+    assert_eq!(record(&mut game, 501), can);
+    let events: Vec<_> = game.outbox.iter().map(|m| m.kind).collect();
+    assert_eq!(events, [PacketType::ItemStats, PacketType::UpdateItemSprite]);
+    let body = &game.outbox[1].payload;
+    assert_eq!(body.as_slice(), [
+        0,1,0x34,0x11, 0,0, 0,0,0x29,0x6c, 0,0,0x24,0xc6, 0,0,0,0, 0,0,0,1, 1, 0,0,0xec,1,
+    ]);
+    let assets = nec_game::find_media_dir().unwrap();
+    game.set_world(std::sync::Arc::new(nec_world::WorldMap::open(&assets, "Muldraugh, KY").unwrap()));
+    assert_eq!(game.site(at).unwrap(), before);
+    game.load_topology(Some(&assets)).unwrap();
+    assert_eq!(game.site(at).unwrap(), expected);
+    let other = Job {
+        kind: Kind::CleanSurface((10603, 9414, 0), ItemRef { container: ROOT, id: 501 }, SurfaceMark::Graffiti),
+        duration: 3000,
+    };
+    game.finish_laundry_action(ACTOR, &other).unwrap();
+    let spent = record(&mut game, 501);
+    assert!((game.inventory_fluid(&spent).unwrap().amount() - 8.75001).abs() < 0.00001);
 }
 
 #[test]
@@ -85,7 +151,7 @@ fn grime_cleanup_only_changes_attached_layers_after_commit_and_survives_reload()
     game.inventory.insert_item(&ROOT, bottle).unwrap();
     game.inventory.insert_item(&ROOT, cloth).unwrap();
     let job = Job {
-        kind: Kind::CleanBlood(at, ItemRef { container: ROOT, id: 501 }),
+        kind: Kind::CleanSurface(at, ItemRef { container: ROOT, id: 501 }, SurfaceMark::Grime),
         duration: 3000,
     };
     game.outbox.clear();
@@ -426,6 +492,36 @@ fn medical_bandage_cleaning_draws_reserve_at_the_stock_water_cutoff() {
         game.available_water(ACTOR, sink).unwrap().amount(),
         amount - 1.0
     );
+}
+
+#[test]
+fn instant_towel_debits_one_charge_and_finishes_even_after_retry() {
+    let (mut game, fail_next) = game();
+    let towel = stock_item(&game, "Base.BathTowel", 201)
+        .with_uses(10)
+        .unwrap();
+    game.inventory.insert_item(&ROOT, towel).unwrap();
+    let condition = &mut game.bodies.get_mut(&ACTOR).unwrap().condition;
+    condition.stats[WETNESS] = 80.0;
+    for part in &mut condition.body.parts {
+        part.wetness = 80.0;
+    }
+    let bytes = request("ISDryMyself", Some(201), None, 7);
+    let request = NetTimedAction::decode(&bytes).unwrap().request.unwrap();
+    let mut job = game.prepare_laundry_action(ACTOR, &request).unwrap();
+    assert_eq!(job.start_towel(job.duration), 200);
+    assert_eq!(job.start_towel(DURATION_UNIT_MS), 20);
+    fail_next();
+    assert!(matches!(
+        game.advance_laundry_towel(ACTOR, &job),
+        Err(Reject::Storage(_))
+    ));
+    assert_eq!(current_uses(&record(&mut game, 201)), 10);
+    assert_eq!(game.bodies[&ACTOR].condition.stats[WETNESS], 80.0);
+    assert_eq!(game.advance_laundry_towel(ACTOR, &job).unwrap(), None);
+    assert_eq!(current_uses(&record(&mut game, 201)), 9);
+    assert_eq!(game.bodies[&ACTOR].condition.stats[WETNESS], 72.0);
+    assert_eq!(game.bodies[&ACTOR].condition.body.parts[0].wetness, 72.0);
 }
 
 #[test]

@@ -84,7 +84,7 @@ impl Game {
             target.index,
             state,
             Some(health),
-            after,
+            after | (nec_game::object_state::door_flags(self.inventory.store(), at, target.index) & !7),
         ));
         self.inventory.apply_item_edits(edits, writes)?;
         self.announce_m8_square(

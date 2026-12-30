@@ -535,7 +535,7 @@ impl Game {
         let mut next = self.services.accounts.clone();
         match self.services.options.int("BadWordPolicy") {
             1 => {
-                next.banned_users.insert(
+                next.ban_account(
                     key.clone(),
                     Ban {
                         username: username.to_owned(),

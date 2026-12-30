@@ -280,7 +280,7 @@ fn constructed_campfire_migrates_cooks_and_drops_original_contents_after_restart
     let roll = item(&mut game, &PLAYER, paper);
     let edit = game.camping_add_fuel_edit(ItemRef(PLAYER, paper), roll).unwrap();
     game.outbox.clear();
-    game.publish_fire_consumption(1, [edit]);
+    game.publish_consumed_items(1, [edit]);
     let update = game.outbox.last().unwrap();
     assert_eq!(update.kind, PacketType::ItemStats);
     assert_eq!(&update.payload[11..15], &31_i32.to_be_bytes());

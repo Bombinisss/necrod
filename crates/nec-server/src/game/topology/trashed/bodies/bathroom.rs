@@ -70,7 +70,7 @@ impl Game {
                 if initial.is_some() || close {
                     records.push(object_state::door_with_sheet(
                         at, index, (open && !close, locked, by_key, key), Some(health),
-                        object_state::door_sheet(store, at, index),
+                        object_state::door_flags(store, at, index),
                     ));
                 }
                 if close {

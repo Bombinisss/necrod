@@ -891,6 +891,7 @@ fn carried_spoilage_clears_saved_hands_and_targets_nested_bag_ids_atomically() {
     };
     let key = world.inventory.loaded_player_profile_key(1).unwrap();
     let profile = SavedProfile {
+        self_cheats: Default::default(),
         admin_overrides: [false; 3],
         position: (12.5, 10.5, 0.0),
         hands: (9002, 9003),

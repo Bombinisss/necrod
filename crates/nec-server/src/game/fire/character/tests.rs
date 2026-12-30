@@ -640,6 +640,7 @@ fn burn_severity_and_legacy_profile_defaults_are_stock_compatible() {
         assert!((50.0 * scale..100.0 * scale).contains(&wound.burn_time));
     }
     let profile = SavedProfile {
+        self_cheats: Default::default(),
         admin_overrides: [false; 3],
         position: (1.0, 2.0, 0.0),
         hands: (7, 8),
@@ -649,6 +650,17 @@ fn burn_severity_and_legacy_profile_defaults_are_stock_compatible() {
         condition: nec_proto::health::Condition::default(),
     };
     let mut legacy = profile.encode();
+    // V6 appends a counted self-power list after the three V5 overrides.
+    // Reconstruct V5 before exercising the older override layouts.
+    assert_eq!(legacy[0], 6);
+    assert!(legacy.ends_with(&0_i32.to_be_bytes()));
+    legacy.truncate(legacy.len() - 4);
+    assert!(SavedProfile::decode(&legacy).is_err());
+    legacy[0] = 5;
+    let v5 = SavedProfile::decode(&legacy).unwrap();
+    assert!(v5.on_fire);
+    assert_eq!(v5.self_cheats, Default::default());
+    assert_eq!(v5.admin_overrides, [false; 3]);
     *legacy.last_mut().unwrap() = 2;
     assert!(SavedProfile::decode(&legacy).is_err());
     legacy.pop();

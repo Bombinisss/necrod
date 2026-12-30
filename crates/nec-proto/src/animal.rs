@@ -183,6 +183,9 @@ pub enum Location {
 
 pub struct Animal<'a> {
     pub online_id: i16,
+    /// NetworkPlayerAI sends the receiving player's acceptance, never another
+    /// player's value. This is separate from the serialized animal body.
+    pub acceptance: Option<u8>,
     pub durable_id: i32,
     pub kind: &'a str,
     pub breed: &'a str,
@@ -209,14 +212,20 @@ pub struct Animal<'a> {
     pub milk_removed: i32,
     pub last_milk_millis: i64,
     pub max_milk: f32,
+    pub show_milk_capacity: bool,
     pub eggs: Option<i32>,
     /// Elapsed days. Some(0) means the animal is newly pregnant.
     pub pregnant_days: Option<i32>,
     pub mother_id: Option<i32>,
     /// NetworkPlayerAI resolves this short against the live AnimalInstanceManager.
     pub mother_online_id: Option<i16>,
-    /// Hours elapsed since avian fertilization, with 1 as the first active value.
+    /// The editor can start at zero, natural fertilization starts at one.
     pub fertilized_hours: Option<i32>,
+    pub inactive_fertility_hours: i32,
+    /// Only the update flags depend on the receiver. The saved body uses
+    /// the actual state, including elapsed hours after deactivation.
+    pub show_breeding: bool,
+    pub sire_hours: Option<u8>,
     pub item_id: i32,
     pub world_millis: i64,
     pub location: Location,
@@ -231,19 +240,35 @@ impl Animal<'_> {
     }
 
     pub fn network_action(&self, full: bool, attacking: bool, out: &mut Vec<u8>) {
-        let mut flags = if full { 4 } else { 2 };
-        if self.sitting || self.eating { flags |= 2; }
+        self.network_with_idle(full, attacking, None, out);
+    }
+
+    /// NetworkPlayerAI transmits idleAction only while it is nonempty.
+    /// A missing bit clears the last animation on the receiver.
+    pub fn network_with_idle(&self, full: bool, attacking: bool, action: Option<&str>, out: &mut Vec<u8>) {
+        let idle = action.or(if self.eating { Some("eat") } else if self.sitting { Some("sit") } else { None });
+        let mut flags = if full { 5 } else { 1 };
+        if idle.is_some() { flags |= 2; }
         if self.producing_milk {
-            flags |= 32 | 1024;
+            flags |= 32;
+        }
+        if self.show_milk_capacity && self.location != Location::Hidden {
+            flags |= 1024;
         }
         if self.wool.is_some() {
             flags |= 64;
         }
-        if self.pregnant_days.is_some() {
+        if self.acceptance.is_some() && self.location != Location::Hidden {
+            flags |= 128;
+        }
+        if self.show_breeding && self.pregnant_days.is_some() {
             flags |= 16;
         }
-        if self.fertilized_hours.is_some() {
+        if self.show_breeding && self.fertilized_hours.is_some() {
             flags |= 2048;
+        }
+        if self.sire_hours.is_some() {
+            flags |= 4096;
         }
         if !self.name.is_empty() {
             flags |= 256;
@@ -278,16 +303,20 @@ impl Animal<'_> {
         put_f32(out, angle);
         put_f32(out, if self.moving { 0.025 } else { 0.0 });
         out.push(0);
-        if flags & 2 != 0 {
-            put_utf(out, if self.eating { "eat" } else if self.sitting { "sit" } else { "idle" });
+        if let Some(action) = idle {
+            put_utf(out, action);
         }
         if full {
             put_utf(out, self.kind);
             put_utf(out, self.breed);
         }
-        put_i32(out, self.position[0].floor() as i32);
-        put_i32(out, self.position[1].floor() as i32);
-        out.push(self.position[2].floor() as i8 as u8);
+        // AnimalPacket.parse takes the square only for idle and init.
+        // A regular update derives it from prediction.
+        if flags & 6 != 0 {
+            put_i32(out, self.position[0].floor() as i32);
+            put_i32(out, self.position[1].floor() as i32);
+            out.push(self.position[2].floor() as i8 as u8);
+        }
         if self.location == Location::Hidden {
             return;
         }
@@ -298,7 +327,10 @@ impl Animal<'_> {
         if let Some(wool) = self.wool {
             put_f32(out, wool);
         }
-        if let Some(pregnant) = self.pregnant_days {
+        if let Some(value) = self.acceptance {
+            out.push(value);
+        }
+        if let Some(pregnant) = self.pregnant_days.filter(|_| self.show_breeding) {
             put_i32(out, pregnant);
         }
         if !self.name.is_empty() {
@@ -307,11 +339,14 @@ impl Animal<'_> {
         if let Some(id) = self.mother_online_id {
             put_i16(out, id);
         }
-        if self.producing_milk {
+        if self.show_milk_capacity {
             put_f32(out, self.max_milk);
         }
-        if let Some(hours) = self.fertilized_hours {
+        if let Some(hours) = self.fertilized_hours.filter(|_| self.show_breeding) {
             put_i32(out, hours);
+        }
+        if let Some(hours) = self.sire_hours {
+            out.push(hours);
         }
         put_i32(out, self.age_days);
         put_f32(out, self.weight);
@@ -380,7 +415,7 @@ impl Animal<'_> {
         if let Some(wool) = self.wool {
             put_f32(&mut out, wool);
         }
-        put_i32(&mut out, self.fertilized_hours.unwrap_or(0));
+        put_i32(&mut out, self.fertilized_hours.unwrap_or(self.inactive_fertility_hours));
         out.push(self.fertilized_hours.is_some().into());
         if let Some(eggs) = self.eggs {
             put_i32(&mut out, eggs);
@@ -480,6 +515,21 @@ pub fn trailer_removal(removal: TrailerRemoval, animal: i16, player: i16, vehicl
 /// AnimalCommandPacket.Type.AttachAnimalToPlayer uses bit 0 for release.
 pub fn player_lead(animal: i16, player: i16, remove: bool) -> Vec<u8> {
     itemless_command(5, u8::from(remove), animal, player, 0)
+}
+
+/// AttachAnimalToTree carries the live NetObject on attach and null on release.
+pub fn tree_lead(animal: i16, player: i16, tree: Option<crate::timed_action::ObjectRef>) -> Vec<u8> {
+    let mut out = itemless_command(6, u8::from(tree.is_none()), animal, player, 0);
+    if let Some(tree) = tree {
+        let tail = out.split_off(9);
+        out[8] = 1;
+        put_i16(&mut out, tree.index);
+        put_i32(&mut out, tree.x);
+        put_i32(&mut out, tree.y);
+        out.push(tree.z as u8);
+        out.extend(tail);
+    }
+    out
 }
 
 fn itemless_command(subtype: u8, flags: u8, animal: i16, player: i16, vehicle: i16) -> Vec<u8> {

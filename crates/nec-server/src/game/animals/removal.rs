@@ -14,6 +14,14 @@ fn retired(record: &Record) -> Record {
 }
 
 impl Game {
+    pub(super) fn remove_editor_animal(&mut self, id: i16) {
+        let Some(record) = self.animals.records.get(&id) else { return };
+        let Ok(write) = retired(record).write() else { return };
+        if self.inventory.store_mut().commit(&[write]).is_ok() {
+            self.finish_removed_animals(&[id]);
+        }
+    }
+
     pub(in crate::game) fn stage_removed_trailer_animals(
         &self,
         trailers: &BTreeSet<i32>,

@@ -16,8 +16,9 @@ pub use health::{HealthAction, HealthArgs, ItemRef, PlayerRef};
 /// What each known action declares as its `getDuration()`. The wire carries
 /// `getDuration() * 20` milliseconds (`M4-PERSISTENCE.md` 6f), and the client divides
 /// by 20 again, so the table holds the Lua number, not the product.
-const DECLARED_DURATION: [(&str, i64); 12] = [
+const DECLARED_DURATION: [(&str, i64); 13] = [
     ("ISRadioAction", 30),
+    ("ISRestAction", 10_000),
     ("ISAddSheetRope", 20),
     ("ISRemoveSheetRope", 20),
     ("ISOpenCloseWindow", 1),
@@ -363,6 +364,7 @@ pub enum Argument {
     Player(i16, u8),
     Container(ContainerId),
     Part(i16, String),
+    BloodPart(u8),
     Vehicle(i16),
     Square(i32, i32, i8),
     Animal(i16),
@@ -442,6 +444,10 @@ fn read_typed_argument(r: &mut Reader<'_>, depth: u8, tag: u8) -> Result<Argumen
         11 | 24 => Argument::Part(r.i16()?, r.utf()?),
         12 => Argument::Vehicle(r.i16()?),
         13 => Argument::Square(r.i32()?, r.i32()?, r.u8()? as i8),
+        15 => match r.i32()? {
+            index @ 0..=17 => Argument::BloodPart(index as u8),
+            _ => return Err(DecodeError::BadItem("invalid blood body part")),
+        },
         16 => Argument::Corpse(r.i16()?, r.u8()?),
         17 => Argument::Animal(r.i16()?),
         20 => Argument::NestBox(r.i32()?),
@@ -509,6 +515,27 @@ fn saved_argument(value: crate::classes::LuaValue) -> Argument {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stock_garment_action_has_a_typed_body_part() {
+        let frame = hex(concat!(
+            "0201000000104953526570616972436c6f7468696e670000000000060100096368617261637465",
+            "7208000000010008636c6f7468696e67060700001ef220a1010004706172740f00000006010006",
+            "66616272696306070000328bfef40100067468726561640607000047db92530100066e6565646c",
+            "650607000051c1a2a4",
+        ));
+        let request = NetTimedAction::decode(&frame).unwrap().request.unwrap();
+        assert_eq!(request.kind, "ISRepairClothing");
+        let args = arguments(&request.arguments).unwrap();
+        assert_eq!(Argument::named(&args, "part"), Some(&Argument::BloodPart(6)));
+        assert!(matches!(Argument::named(&args, "needle"), Some(Argument::Item(_, 0x51c1a2a4))));
+        for invalid in [-1_i32, 18, 256] {
+            let mut table = request.arguments.clone();
+            let at = table.windows(5).position(|w| w == [15, 0, 0, 0, 6]).unwrap() + 1;
+            table[at..at + 4].copy_from_slice(&invalid.to_be_bytes());
+            assert!(arguments(&table).is_err());
+        }
+    }
 
     #[test]
     fn stock_corpse_storage_and_retrieval_name_the_container() {
@@ -699,6 +726,7 @@ mod tests {
         assert_eq!(duration_ms("ISOpenCloseWindow"), DURATION_UNIT_MS);
         assert_eq!(duration_ms("ISOpenCloseWindow"), 20);
         assert_eq!(duration_ms("ISRadioAction"), 600);
+        assert_eq!(duration_ms("ISRestAction"), 200_000);
         assert_eq!(duration_ms("ISOpenCloseDoor"), 0);
         assert_eq!(duration_ms("ISWaitWhileGettingUp"), -1);
         assert_eq!(duration_ms("ISSitOnGround"), -1);

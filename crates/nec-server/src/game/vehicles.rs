@@ -19,14 +19,19 @@ mod crash;
 mod stories;
 mod fire_crew;
 mod mechanics;
+mod service;
+mod dismantle;
 mod fixing;
+pub(super) use fixing::CarriedRepair;
 mod trails;
 mod pump;
 mod pump_fill;
 pub(super) use pump_fill::PumpFill;
 mod thermal;
+mod tire;
 mod wash;
 mod command;
+mod editor;
 mod removal;
 mod clearance;
 use pump::{pump_fields, write_supply, Change as PumpChange, Supply as PumpSupply};
@@ -173,6 +178,8 @@ struct Saved {
     #[serde(default)]
     door_key: Option<Vec<u8>>,
     hotwired: bool,
+    #[serde(default)]
+    hotwire_broken: bool,
     alarms: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     alarm_started: Option<f64>,
@@ -180,6 +187,11 @@ struct Saved {
     blood: [u8; 4],
     #[serde(default)]
     rusty: bool,
+    // Older saves and authored stories store only a binary rust choice.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    rust_level: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    paint: Option<[f32; 3]>,
     headlights: bool,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     active_headlights: BTreeSet<String>,
@@ -201,6 +213,11 @@ struct Saved {
 fn parked_quality() -> u8 { 90 }
 
 impl Saved {
+    fn color(&self) -> [f32; 4] {
+        let [h, s, v] = self.paint.unwrap_or([0.64, 0.55, 0.65]);
+        [self.rust_level.unwrap_or(f32::from(u8::from(self.rusty))), h, s, v]
+    }
+
     fn alarm_sound<'a>(&self, script: &'a Script) -> &'a str {
         let sounds = &script.alarm_loops;
         if sounds.is_empty() {
@@ -663,6 +680,9 @@ impl Vehicles {
         for spec in &script.parts {
             if let Some(part) = saved.parts.get_mut(&spec.name) {
                 part.initialize_storage(inventory, spec);
+                if spec.air {
+                    part.initialize_tire(inventory, saved.spawn.starts_with("command:"), durable);
+                }
             }
         }
         let live = Live::new(id, saved, script);
@@ -919,10 +939,13 @@ fn sample(
         ignition: None,
         door_key: None,
         hotwired: false,
+        hotwire_broken: false,
         alarms: false,
         alarm_started: None,
         blood: [0; 4],
         rusty: false,
+        rust_level: None,
+        paint: None,
         headlights: false,
         active_headlights: BTreeSet::new(),
         lightbar: 0,
@@ -983,6 +1006,9 @@ fn sample(
             ..PartState::default()
         };
         state.initialize_storage(inventory, part);
+        if part.air {
+            state.initialize_tire(inventory, thing.key.starts_with("command:"), id);
+        }
         if part.gas_tank {
             let max = tank_capacity(inventory, &state);
             let fuel = if rules.easy {
@@ -1355,7 +1381,7 @@ impl Game {
             .parts
             .iter()
             .zip(&states)
-            .map(|(part, state)| part_mod_data(&part.name, state, &saved.cabin))
+            .map(|(part, state)| part_mod_data(part, state, &saved.cabin))
             .collect();
         let parts: Vec<_> = script
             .parts
@@ -1399,7 +1425,7 @@ impl Game {
             reversing: car.backup_beep,
             lightbar: saved.lightbar,
             siren: saved.siren,
-            color: [f32::from(u8::from(saved.rusty)), 0.64, 0.55, 0.65],
+            color: saved.color(),
             engine_power: script.power,
             mechanical_id: saved.durable,
             alarmed: saved.alarms,
@@ -1409,7 +1435,7 @@ impl Game {
             ignition_key: saved.ignition.as_deref(),
             door_key: saved.door_key.as_deref(),
             hotwired: saved.hotwired,
-            hotwired_broken: false,
+            hotwired_broken: saved.hotwire_broken,
             parts: &parts,
             auth: self.vehicles.auth(id, now),
             passengers: &car.seats,
@@ -1475,9 +1501,9 @@ impl Game {
         }
     }
 
-    fn engine_fields(&self, out: &mut Vec<u8>, script: &Script, state: u8) {
+    fn engine_fields(&self, out: &mut Vec<u8>, script: &Script, state: u8, quality: u8) {
         out.push(state);
-        put_i32(out, 90);
+        put_i32(out, i32::from(quality));
         put_i32(out, if self.vehicles.rules.easy { 35 } else { 75 });
         put_i32(out, script.power);
         match state {
@@ -1532,10 +1558,10 @@ impl Game {
             } else {
                 0
             };
-            self.engine_fields(&mut sections, script, state);
+            self.engine_fields(&mut sections, script, state, saved.engine_quality);
         }
         if mask & vehicle::PROPERTIES != 0 {
-            sections.extend_from_slice(&[saved.hotwired.into(), 0]);
+            sections.extend_from_slice(&[saved.hotwired.into(), saved.hotwire_broken.into()]);
             put_f32(&mut sections, 0.0);
             sections.extend_from_slice(&[saved.entered.into(), saved.ignition.is_some().into()]);
             put_i32(&mut sections, car.ignition_ring.unwrap_or(-1));
@@ -1544,11 +1570,12 @@ impl Game {
                 &mut sections,
                 saved.ignition.as_deref().or(saved.door_key.as_deref()),
             );
-            put_f32(&mut sections, f32::from(u8::from(saved.rusty)));
+            let [rust, h, s, v] = saved.color();
+            put_f32(&mut sections, rust);
             for intensity in saved.blood {
                 put_f32(&mut sections, f32::from(intensity) / 100.0);
             }
-            for number in [0.64, 0.55, 0.65] {
+            for number in [h, s, v] {
                 put_f32(&mut sections, number);
             }
             put_i32(&mut sections, saved.skin);
@@ -2130,7 +2157,7 @@ impl Game {
                     && matches!(
                         &action.effect,
                         Effect::Vehicle(Job {
-                            operation: Operation::Pump(_),
+                            operation: Operation::Pump(_) | Operation::Tire(_),
                             ..
                         })
                     )
@@ -2192,7 +2219,11 @@ impl Game {
 
     pub(super) fn on_vehicle_command(&mut self, actor: i16, command: &Command, now: i64) {
         let id = |name| i16::try_from(command.integer(name)?).ok();
-        if command.verb == "attachTrailer" {
+        if editor::handles(&command.verb) {
+            if let Some(id) = id("vehicle") {
+                self.edit_vehicle(actor, id, command, now);
+            }
+        } else if command.verb == "attachTrailer" {
             let (Some(from), Some(to), Some(first), Some(second)) = (
                 id("vehicleA"),
                 id("vehicleB"),
@@ -2287,6 +2318,23 @@ impl Game {
             .values()
             .find(|vehicle| vehicle.seat(actor).is_some())
             .map(Live::position)
+    }
+
+    // ISInventoryPaneContextMenu.dropItem uses the occupied seat's primary
+    // door even if it is closed. Derive the square again at completion.
+    pub(super) fn passenger_drop_square(&self, actor: i16, id: i16, door: &str) -> Option<(i32, i32, i8)> {
+        let car = self.vehicles.live.get(&id)?;
+        let script = self.vehicles.content.scripts.get(&car.saved.script)?;
+        let seat = script.passengers.get(car.seat(actor)?)?;
+        if script.passenger_access.get(seat)?.door.as_deref()? != door {
+            return None;
+        }
+        let spec = script.parts.iter().find(|p| p.name == door && p.door)?;
+        let [x, y, z] = match spec.area.as_ref().and_then(|area| script.areas.get(area)) {
+            Some(area) => car.area_center(*area)?,
+            None => car.position(),
+        };
+        Some((x.floor() as i32, y.floor() as i32, z.floor() as i8))
     }
 
     pub(super) fn vehicle_lighter_available(&self, actor: i16) -> bool {
@@ -2541,8 +2589,11 @@ fn fuel_data(amount: f32) -> Vec<u8> {
     out
 }
 
-fn part_mod_data(name: &str, part: &PartState, cabin: &thermal::Cabin) -> Option<Vec<u8>> {
-    part.fuel.map(fuel_data).or_else(|| cabin.mod_data(name))
+fn part_mod_data(spec: &Part, part: &PartState, cabin: &thermal::Cabin) -> Option<Vec<u8>> {
+    if spec.air {
+        return Some(fuel_data(part.pressure().map_or(0.0, |p| p.psi)));
+    }
+    part.fuel.map(fuel_data).or_else(|| cabin.mod_data(&spec.name))
 }
 
 fn door(part: &PartState) -> vehicle::Door {
@@ -2600,7 +2651,7 @@ fn part_sections(
             match flag {
                 vehicle::PART_CONDITION => put_i32(&mut row, part.condition),
                 vehicle::PART_DATA => {
-                    let Some(data) = part_mod_data(&spec.name, part, &saved.cabin) else {
+                    let Some(data) = part_mod_data(spec, part, &saved.cabin) else {
                         continue;
                     };
                     put_i16(&mut row, data.len() as i16);
@@ -2872,7 +2923,7 @@ local distributionTable = { CarNormal = { Normal = VehicleDistributions.Test } }
         stock_vehicle_game_with_store(Box::new(MemoryStore::new()))
     }
 
-    fn stock_vehicle_game_with_store(store: Box<dyn nec_persist::Store>) -> Game {
+    pub(super) fn stock_vehicle_game_with_store(store: Box<dyn nec_persist::Store>) -> Game {
         let media = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets");
         let scripts = nec_game::scripts::scan(&media.join("scripts")).unwrap();
         let inventory = Inventory::new(
@@ -2909,6 +2960,82 @@ local distributionTable = { CarNormal = { Normal = VehicleDistributions.Test } }
         game.vehicle_chunk(1, 1, 1);
         game.tick_vehicles();
         game
+    }
+
+    #[test]
+    fn passenger_drop_rechecks_seat_door_and_square_before_removing_the_item() {
+        let mut game = stock_vehicle_game();
+        let source = ContainerId::PlayerInventory { player: 1 };
+        let reg = game.inventory.catalog().lookup("Base.EngineParts").unwrap();
+        let item = game.inventory.build_item(reg, 52013).unwrap();
+        game.inventory.insert_item(&source, item.clone()).unwrap();
+        let door = "DoorFrontLeft";
+        assert!(game.passenger_drop_square(1, 1, door).is_none());
+        game.vehicles.live.get_mut(&1).unwrap().seats[0] = 1;
+        assert!(game.passenger_drop_square(1, 1, "DoorFrontRight").is_none());
+        let (x, y, z) = game.passenger_drop_square(1, 1, door).unwrap();
+        let args = |id, x| {
+            let mut bytes = Vec::new();
+            put_i32(&mut bytes, 4);
+            bytes.push(1);
+            put_utf(&mut bytes, "item");
+            bytes.push(6);
+            ContainerId::PlayerInventory { player: 0 }.write(&mut bytes);
+            put_i32(&mut bytes, item.id());
+            bytes.push(1);
+            put_utf(&mut bytes, "vehicle");
+            bytes.push(12);
+            put_i16(&mut bytes, 1);
+            bytes.push(1);
+            put_utf(&mut bytes, "door");
+            bytes.push(11);
+            put_i16(&mut bytes, id);
+            put_utf(&mut bytes, door);
+            bytes.push(1);
+            put_utf(&mut bytes, "dropSquare");
+            bytes.push(13);
+            put_i32(&mut bytes, x);
+            put_i32(&mut bytes, y);
+            bytes.push(z as u8);
+            bytes
+        };
+        assert!(game.prepare_item_placement(1, &args(2, x), true).is_err());
+        assert!(game.prepare_item_placement(1, &args(1, x + 1), true).is_err());
+        let job = game.prepare_item_placement(1, &args(1, x), true).unwrap();
+        assert_eq!(job.duration, 100);
+        game.vehicles.live.get_mut(&1).unwrap().seats[0] = -1;
+        assert!(game.finish_item_placement(1, job.clone()).is_err());
+        assert_eq!(game.inventory.items_in(&source).unwrap(), [item]);
+        game.vehicles.live.get_mut(&1).unwrap().seats[0] = 1;
+        game.finish_item_placement(1, job.clone()).unwrap();
+        assert!(game.finish_item_placement(1, job).is_err());
+        assert!(game.inventory.items_in(&source).unwrap().is_empty());
+        let floor = game.inventory.loaded_floor_items((x, y, i32::from(z)));
+        assert_eq!(floor.len(), 1);
+        assert!(floor[0].ignore_remove_sandbox);
+        assert_eq!(floor[0].record.id(), 52013);
+    }
+
+    #[test]
+    fn ranged_vehicle_contacts_do_not_grant_mechanics_access() {
+        let mut game = stock_vehicle_game();
+        let id = *game.vehicles.live.keys().next().unwrap();
+        let [x, y, z] = game.vehicles.live[&id].position();
+        game.positions.insert(1, (x - 4.35, y + 6.03, z));
+        assert!(!game.vehicle_access(1, id, true));
+        assert!(!game.can_hit_vehicle(1, id, None));
+        assert!(game.can_hit_vehicle(1, id, Some(8.0)));
+        assert!(!game.can_hit_vehicle(1, id, Some(f32::NAN)));
+        assert!(!game.can_hit_vehicle(1, id, Some(f32::INFINITY)));
+        assert!(!game.can_hit_vehicle(1, id + 1, Some(8.0)));
+        game.positions.insert(1, (x, y, z + 1.0));
+        assert!(!game.can_hit_vehicle(1, id, Some(8.0)));
+        game.positions.insert(1, (x + 13.1, y, z));
+        assert!(!game.can_hit_vehicle(1, id, Some(8.0)));
+        game.positions.insert(1, (x, y, z));
+        assert!(game.can_hit_vehicle(1, id, None));
+        game.vehicles.live.get_mut(&id).unwrap().seats[0] = 1;
+        assert!(!game.can_hit_vehicle(1, id, Some(8.0)));
     }
 
     #[test]
@@ -4424,6 +4551,50 @@ local distributionTable = { CarNormal = { Normal = VehicleDistributions.Test } }
         game.vehicles.live.get_mut(&1).unwrap().physics.quaternion = [0., 1., 0., 0.];
         assert!(!game.trailer_reaches_animal(1, (10642, 9455, 0), true));
         assert!(game.trailer_reaches_animal(1, (10642, 9461, 0), false));
+    }
+
+    #[test]
+    fn instant_vehicle_wash_consumes_only_this_side_and_rechecks_authorization() {
+        let mut game = stock_vehicle_game();
+        game.setup_m7_options("", None, None).unwrap();
+        game.load_services().unwrap();
+        let login = nec_proto::Login {
+            username: "driver".into(),
+            password: crate::game::services::FIXTURE_VERIFIER.into(),
+            client_version: "42.23.0".into(),
+            auth_type: 1,
+        };
+        game.login_account(1, std::net::Ipv4Addr::LOCALHOST.into(), &login).unwrap();
+        game.mark_services_joined(1);
+        game.console_command("setrole driver admin");
+        game.on_role_packet(1, PacketType::Cheats, &[0, 0, 0, 0, 0, 1, 13]);
+        let car = game.vehicles.live.get_mut(&1).unwrap();
+        car.saved.blood = [12, 0, 7, 0];
+        let area = game.vehicles.content.scripts["Base.CarNormal"].areas["Engine"];
+        game.positions.insert(1, car.area_center(area).unwrap().into());
+        let top = ContainerId::PlayerInventory { player: 1 };
+        let registry = game.inventory.catalog().lookup("Base.WaterBottle").unwrap();
+        for id in 42..=45 {
+            let bottle = game.inventory.build_item(registry, id).unwrap();
+            let water = nec_proto::fluid::FluidContainer::filled(1.0, "BottlePlastic", "Water", 1.0).unwrap();
+            game.inventory.insert_item(&top, water.write_item(&bottle).unwrap()).unwrap();
+        }
+        let args = vec![
+            (Argument::Text("vehicle".into()), Argument::Vehicle(1)),
+            (Argument::Text("id".into()), Argument::Text("Front".into())),
+            (Argument::Text("area".into()), Argument::Text("Engine".into())),
+        ];
+        let mut job = game.prepare_vehicle_wash(1, &args).unwrap();
+        job.duration = 20;
+        game.on_role_packet(1, PacketType::Cheats, &[0; 6]);
+        assert_eq!(game.advance_vehicle_wash(1, &job).unwrap(), Some(600));
+        assert_eq!(game.vehicles.live[&1].saved.blood[0], 7);
+        game.on_role_packet(1, PacketType::Cheats, &[0, 0, 0, 0, 0, 1, 13]);
+        assert_eq!(game.advance_vehicle_wash(1, &job).unwrap(), None);
+        assert_eq!(game.vehicles.live[&1].saved.blood, [0, 0, 7, 0]);
+        assert_eq!(game.advance_vehicle_wash(1, &job).unwrap(), None);
+        let items = game.inventory.items_in(&top).unwrap();
+        assert_eq!(items.iter().map(|item| game.inventory_fluid(item).unwrap().amount()).sum::<f32>(), 1.0);
     }
 
     #[test]
@@ -7189,13 +7360,16 @@ enum Operation {
     Window(bool),
     Smash,
     Wash(wash::Wash),
+    Dismantle { durable: i32, torch: i32 },
     Install(ContainerId, i32),
     Uninstall,
     Repair {
         tool: (ContainerId, i32),
         condition: i32,
+        kind: service::Kind,
     },
     Fix(usize, usize),
+    Tire(tire::Change),
     Pump(Pump),
     Fuel {
         item: (ContainerId, i32),
@@ -7241,9 +7415,14 @@ impl Job {
                 | "ISOpenCloseVehicleWindow"
                 | "ISSmashVehicleWindow"
                 | "ISWashVehicle"
+                | "ISRemoveBurntVehicle"
                 | "ISInstallVehiclePart"
                 | "ISUninstallVehiclePart"
                 | "ISRepairEngine"
+                | "ISTakeEngineParts"
+                | "ISRepairLightbar"
+                | "ISInflateTire"
+                | "ISDeflateTire"
                 | "ISFixVehiclePartAction"
                 | "ISAddGasolineToVehicle"
                 | "ISTakeGasolineFromVehicle"
@@ -7375,7 +7554,7 @@ impl Game {
         has_key: bool,
         edits: &mut Vec<ItemEdit>,
     ) -> Result<(), &'static str> {
-        if self.has_capability(actor, "UseMechanicsCheat") {
+        if self.player_mechanics_cheat(actor) {
             return Ok(());
         }
         let has_part = |name: &str| {
@@ -7569,43 +7748,6 @@ impl Game {
         }
     }
 
-    fn engine_repair_xp(
-        &self,
-        actor: i16,
-        vehicle: i32,
-        tool: i32,
-        done: usize,
-        script_skill: Option<u8>,
-    ) -> Result<(f32, StoreWrite), &'static str> {
-        let Some(Key::Meta(profile)) = self.inventory.loaded_player_profile_key(actor) else {
-            return Err("mechanic profile unavailable");
-        };
-        let key = Key::Meta(format!("m8:mechanics-xp:{profile}"));
-        let mut stamps: BTreeMap<String, f64> = match self.inventory.store().get(&key) {
-            Some(bytes) => {
-                serde_json::from_slice(&bytes).map_err(|_| "invalid saved mechanic stamps")?
-            }
-            None => BTreeMap::new(),
-        };
-        let now = self.world_age;
-        stamps.retain(|_, age| now - *age <= 24.0);
-        let vehicle_stamp = format!("vehicle:{vehicle}");
-        let tool_stamp = format!("tool:{vehicle}:{tool}");
-        let mut rng = nec_game::loot::Rng::new(
-            now.to_bits() ^ vehicle as u64 ^ (tool as u64).rotate_left(32),
-        );
-        let mut bonus = || mechanics::bonus(script_skill, &mut rng);
-        let mut xp = 0;
-        if stamps.insert(vehicle_stamp, now).is_none() {
-            xp += done as u32 + bonus();
-        }
-        if stamps.insert(tool_stamp, now).is_none() {
-            xp += bonus();
-        }
-        let bytes = serde_json::to_vec(&stamps).map_err(|_| "invalid mechanic stamp time")?;
-        Ok((xp as f32, StoreWrite::put(key, bytes)))
-    }
-
     fn vehicle_door_key(&mut self, actor: i16, id: i16, command: &Command, now: i64) {
         if !self.vehicle_access(actor, id, true) {
             return;
@@ -7729,6 +7871,7 @@ impl Game {
         let named = |key| Argument::named(&args, key);
         let job = match request.kind.as_str() {
             "ISWashVehicle" => return self.prepare_vehicle_wash(actor, &args),
+            "ISRemoveBurntVehicle" => return self.prepare_dismantle(actor, &args),
             "ISLockDoors" => {
                 let Some(Argument::Vehicle(id)) = named("vehicle") else {
                     return Err("action names no vehicle");
@@ -7819,19 +7962,39 @@ impl Game {
                             .time;
                         (Operation::Uninstall, units)
                     }
-                    "ISRepairEngine" => {
+                    "ISInflateTire" | "ISDeflateTire" => {
+                        let start = car.saved.parts.get(key)
+                            .filter(|_| script.parts[part].air)
+                            .and_then(PartState::pressure)
+                            .ok_or("no installed air container")?;
+                        let pump = if kind == "ISInflateTire" {
+                            Some(item(self)?)
+                        } else {
+                            None
+                        };
+                        let change = tire::Change::new(start, pump, named("psiTarget").and_then(Argument::number))?;
+                        let units = change.units();
+                        (Operation::Tire(change), units)
+                    }
+                    "ISRepairEngine" | "ISTakeEngineParts" | "ISRepairLightbar" => {
+                        let kind = match kind {
+                            "ISTakeEngineParts" => service::Kind::Salvage,
+                            "ISRepairLightbar" => service::Kind::Lightbar,
+                            _ => service::Kind::Engine,
+                        };
                         let condition = car
                             .saved
                             .parts
                             .get(key)
-                            .ok_or("engine is missing")?
+                            .ok_or("service part is missing")?
                             .condition;
                         (
                             Operation::Repair {
                                 tool: item(self)?,
                                 condition,
+                                kind,
                             },
-                            300,
+                            if kind == service::Kind::Lightbar { 200 } else { 300 },
                         )
                     }
                     "ISFixVehiclePartAction" => {
@@ -7889,9 +8052,13 @@ impl Game {
                     _ => return Err("unknown vehicle action"),
                 };
                 let duration = if matches!(operation, Operation::Install(..) | Operation::Uninstall) {
-                    let level = self.bodies.get(&actor).map_or(0, |body|
-                        nec_proto::health::perk_level(body.condition.mechanics_xp, false));
-                    units * DURATION_UNIT_MS * (15 - i64::from(level)) / 15
+                    if self.player_mechanics_cheat(actor) {
+                        DURATION_UNIT_MS
+                    } else {
+                        let level = self.bodies.get(&actor).map_or(0, |body|
+                            nec_proto::health::perk_level(body.condition.mechanics_xp, false));
+                        units * DURATION_UNIT_MS * (15 - i64::from(level)) / 15
+                    }
                 } else {
                     units * DURATION_UNIT_MS
                 };
@@ -7940,8 +8107,7 @@ impl Game {
         let mut edits = Vec::new();
         let mut fuel_update = None;
         let mut pump_change = None;
-        let mut writes = Vec::new();
-        let mut body = None;
+        let writes = Vec::new();
         let mut fix_attempt = None;
         let mut sync_part = job.part;
         let mask = match &job.operation {
@@ -8121,6 +8287,9 @@ impl Game {
                             .unwrap_or(0.0);
                         part.item = Some(record.into_bytes());
                         part.initialize_storage(&self.inventory, &spec);
+                        if spec.air {
+                            part.install_tire(&self.inventory, contents).ok_or("invalid tire")?;
+                        }
                         if spec.gas_tank {
                             part.initialize_tank(
                                 &self.inventory,
@@ -8134,7 +8303,7 @@ impl Game {
                         });
                         vehicle::PART_ITEM
                             | vehicle::PART_CONDITION
-                            | if spec.gas_tank { vehicle::PART_DATA } else { 0 }
+                            | if spec.gas_tank || spec.air { vehicle::PART_DATA } else { 0 }
                     }
                     Operation::Uninstall if !engine => {
                         let record =
@@ -8159,7 +8328,11 @@ impl Game {
                         }
                         vehicle::PART_ITEM
                             | vehicle::PART_CONDITION
-                            | if spec.gas_tank { vehicle::PART_DATA } else { 0 }
+                            | if spec.gas_tank || spec.air { vehicle::PART_DATA } else { 0 }
+                    }
+                    Operation::Tire(change) if spec.air => {
+                        change.apply(self, actor, part, progress)?;
+                        vehicle::PART_DATA
                     }
                     Operation::Fix(fixing, fixer) if !engine && part.condition < 100 => {
                         let item = installed_item(part).ok_or("repair item is missing")?;
@@ -8195,100 +8368,48 @@ impl Game {
                         });
                         vehicle::PART_ITEM | vehicle::PART_CONDITION
                     }
-                    Operation::Repair { tool, condition }
-                        if !engine && part.condition < 100 && spec.name == "Engine" =>
-                    {
-                        if part.condition != *condition {
-                            return Err("engine condition changed during repair");
+                    Operation::Repair { tool, condition, kind } => {
+                        if part.condition != *condition || !kind.accepts(&spec.name, *condition) {
+                            return Err("wrong part or condition changed during service");
                         }
-                        let car = &self.vehicles.live[&job.id];
-                        let exposed = script.parts.iter().any(|candidate| {
-                            car.saved.parts.get(&candidate.name).is_some_and(|state| {
-                                (candidate.name != "EngineDoor"
-                                    && candidate.door
-                                    && (state.door_open
-                                        || !state.door_locked
-                                        || state.item.is_none()))
-                                    || (candidate.window
-                                        && (state.window_open
-                                            || state.condition <= 0
+                        if *kind != service::Kind::Lightbar {
+                            if engine { return Err("stop the engine first"); }
+                            let car = &self.vehicles.live[&job.id];
+                            let exposed = script.parts.iter().any(|candidate| {
+                                car.saved.parts.get(&candidate.name).is_some_and(|state| {
+                                    (candidate.name != "EngineDoor"
+                                        && candidate.door
+                                        && (state.door_open
+                                            || !state.door_locked
                                             || state.item.is_none()))
-                            })
-                        });
-                        if (spec.require_key
-                            && !(has_key
-                                || easy
-                                || exposed
-                                || self.has_capability(actor, "UseMechanicsCheat")))
-                            || car
-                                .saved
-                                .parts
-                                .get("EngineDoor")
-                                .is_some_and(|hood| hood.item.is_some() && !hood.door_open)
-                            || self.seated_position(actor).is_some()
-                            || !self
-                                .positions
-                                .get(&actor)
-                                .copied()
-                                .zip(spec.area.as_ref().and_then(|name| script.areas.get(name)))
-                                .is_some_and(|(at, area)| car.in_area(at, *area))
-                        {
-                            return Err("engine is not accessible");
-                        }
-                        let mut actor_body = self
-                            .bodies
-                            .get(&actor)
-                            .ok_or("mechanic profile unavailable")?
-                            .clone();
-                        let skill =
-                            nec_proto::health::perk_level(actor_body.condition.mechanics_xp, false);
-                        if skill < script.engine_repair_level {
-                            return Err("mechanic skill too low");
-                        }
-                        let skill_bonus = spec.uninstall.as_ref().and_then(|rules| rules.skill);
-                        let level = script.engine_repair_level;
-                        let tool_item = self
-                            .own_inventory_item(actor, &tool.0, tool.1)
-                            .ok_or("wrench is no longer owned")?;
-                        if tool_item.condition() == Some(0)
-                            || !self
-                                .inventory
-                                .catalog()
-                                .info(tool_item.registry_id())
-                                .is_some_and(|info| {
-                                    info.script.tags.iter().any(|tag| tag == "base:wrench")
+                                        || (candidate.window
+                                            && (state.window_open
+                                                || state.condition <= 0
+                                                || state.item.is_none()))
                                 })
-                        {
-                            return Err("engine repair requires a wrench");
+                            });
+                            if (spec.require_key
+                                && !(has_key
+                                    || easy
+                                    || exposed
+                                    || self.player_mechanics_cheat(actor)))
+                                || car
+                                    .saved
+                                    .parts
+                                    .get("EngineDoor")
+                                    .is_some_and(|hood| hood.item.is_some() && !hood.door_open)
+                                || self.seated_position(actor).is_some()
+                                || !self
+                                    .positions
+                                    .get(&actor)
+                                    .copied()
+                                    .zip(spec.area.as_ref().and_then(|name| script.areas.get(name)))
+                                    .is_some_and(|(at, area)| car.in_area(at, *area))
+                            {
+                                return Err("engine is not accessible");
+                            }
                         }
-                        let per_part = i32::from(1 + (skill - level) / 2).min(5);
-                        let needed = (100 - part.condition + per_part - 1) / per_part;
-                        let used = self.engine_repair_parts(actor, needed as usize)?;
-                        let count = used.len();
-                        edits.extend(used);
-                        part.condition = (part.condition + per_part * count as i32).min(100);
-                        let mut mask = vehicle::PART_CONDITION;
-                        if let Some(mut item) = installed_item(part) {
-                            item.set_condition(part.condition as u8)
-                                .ok_or("cannot encode repaired engine")?;
-                            part.item = Some(item.into_bytes());
-                            mask |= vehicle::PART_ITEM;
-                        }
-                        let (xp, stamp) = self.engine_repair_xp(
-                            actor,
-                            saved.durable,
-                            tool.1,
-                            count,
-                            skill_bonus,
-                        )?;
-                        self.award_xp(actor, &mut actor_body.condition, "Mechanics", xp);
-                        writes.push(stamp);
-                        writes.push(
-                            self.profile_write(actor, &actor_body)
-                                .ok_or("mechanic profile unavailable")?,
-                        );
-                        body = Some(actor_body);
-                        mask
+                        self.plan_service(actor, *kind, tool, script.engine_repair_level, part, &mut edits)?
                     }
                     Operation::Fuel {
                         item: (container, item),
@@ -8410,7 +8531,7 @@ impl Game {
             fuel_update,
             pump_change,
             writes,
-            body,
+            body: None,
         })
     }
 
@@ -8423,7 +8544,7 @@ impl Game {
     }
 
     pub(super) fn stop_vehicle_action(&mut self, actor: i16, job: Job, due_ms: u64) {
-        if !matches!(job.operation, Operation::Pump(_)) {
+        if !matches!(job.operation, Operation::Pump(_) | Operation::Tire(_)) {
             return;
         }
         let duration = job.duration.max(1) as u64;
@@ -8451,9 +8572,17 @@ impl Game {
         job: &Job,
         progress: f32,
     ) -> Result<(), &'static str> {
+        if let Operation::Dismantle { durable, torch } = job.operation {
+            return self.dismantle_wreck(actor, job.id, durable, torch);
+        }
         let mut result = self.vehicle_action_result(actor, job, progress)?;
         let mut rng = nec_game::loot::Rng::new(crate::server_nanos() as u64 ^ self.zombie_seed);
-        let service = self.resolve_service(actor, job, &mut result, &mut rng)?;
+        let service = match &job.operation {
+            Operation::Repair { kind, tool, condition } => {
+                self.complete_service(actor, *kind, tool.1, *condition, &mut result, &mut rng)?
+            }
+            _ => self.resolve_service(actor, job, &mut result, &mut rng)?,
+        };
         let fix_failed = self.resolve_fix(actor, &mut result, &mut rng)?;
         let VehicleActionResult {
             fix: _,
@@ -8586,7 +8715,7 @@ impl Game {
             for state in [ENGINE_STARTING, ENGINE_STARTING_SUCCESS] {
                 let car = &self.vehicles.live[&job.id];
                 let mut fields = Vec::new();
-                self.engine_fields(&mut fields, &self.vehicles.content.scripts[&car.saved.script], state);
+                self.engine_fields(&mut fields, &self.vehicles.content.scripts[&car.saved.script], state, car.saved.engine_quality);
                 let body = vehicle::delta(job.id, car.physics.position, vehicle::ENGINE, &fields);
                 self.vehicle_broadcast(job.id, None, PacketType::VehicleUpdate, &body);
             }
@@ -9071,13 +9200,22 @@ impl Game {
         self.vehicles.live.get(&id).map(|car| car.position())
     }
 
-    pub(super) fn can_hit_vehicle(&self, actor: i16, id: i16) -> bool {
-        self.vehicle_access(actor, id, true)
-            && self
-                .vehicles
-                .live
-                .get(&id)
-                .is_some_and(|car| car.seat(actor).is_none())
+    pub(super) fn can_hit_vehicle(&self, actor: i16, id: i16, range: Option<f32>) -> bool {
+        let Some(car) = self.vehicles.live.get(&id) else { return false };
+        if car.seat(actor).is_some() {
+            return false;
+        }
+        // PlayerHitVehicle is a ranged contact too. Do not apply a parked
+        // mechanic's reach to it. Bound it by the server's held weapon,
+        // independently of the connection-level HitLongDistance check.
+        let Some(range) = range else { return self.vehicle_access(actor, id, true) };
+        let [x, y, _] = car.tile();
+        !self.dead.contains(&actor)
+            && self.vehicles.knows(actor, id)
+            && range.is_finite()
+            && range > 0.0
+            && self.house_interaction_allowed(actor, x, y)
+            && near(self.positions.get(&actor).copied(), car.position(), range + 5.0)
     }
 
     pub(super) fn hit_vehicle_by_player(
@@ -9086,9 +9224,8 @@ impl Game {
         id: i16,
         entry: &nec_proto::lifecycle::PlayerHitEntry,
     ) {
-        if !self.can_hit_vehicle(actor, id) {
-            return;
-        }
+        // Only called for entries admitted by accepts_hit, including the
+        // target vehicle and the authoritative weapon's range.
         let damage: f32 = entry
             .hits
             .iter()

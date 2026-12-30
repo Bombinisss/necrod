@@ -27,10 +27,27 @@ pub(in crate::game) struct Job {
     source: Source,
     target: Source,
     source_target: f64,
+    pour: Option<ItemPour>,
     pub(in crate::game) duration: i64,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+struct ItemPour {
+    started: u64,
+    initial: f64,
+}
+
 impl Job {
+    pub(in crate::game) fn start(&mut self, now: u64, duration: i64) -> u64 {
+        self.duration = duration;
+        if let Some(pour) = &mut self.pour {
+            pour.started = now;
+            duration.clamp(0, FLUID_STEP_MS as i64) as u64
+        } else {
+            duration.max(0) as u64
+        }
+    }
+
     pub(in crate::game) fn targets_trough(&self, target: ObjectRef) -> bool {
         [&self.source, &self.target].iter().any(|source|
             matches!(source, Source::Trough(object, _) if *object == target))
@@ -506,6 +523,7 @@ mod tests {
             source: Source::Item(ItemRef { container: root, id: 15 }, bottle),
             target: game.world_fluid_source(1, trough).unwrap(),
             source_target: 0.75,
+            pour: None,
             duration: 400,
         };
         assert!(job.targets_trough(trough));
@@ -523,11 +541,84 @@ mod tests {
             source: job.target.clone(),
             target: job.source.clone(),
             source_target: 0.0,
+            pour: None,
             duration: 400,
         };
         game.finish_fluid_transfer(1, &back).unwrap();
         assert_eq!(game.transfer_source_fluid(1, &job.source).unwrap().amount(), 1.0);
         assert_eq!(volume(&game, trough), 0.0);
+    }
+
+    #[test]
+    fn add_fluid_from_item_uses_elapsed_steps_and_retries_both_endpoints_together() {
+        let assets = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets");
+        let data = nec_game::GameData::load_default(&assets, "Muldraugh, KY").unwrap();
+        let (store, fail_next) = store_with_failure_injection(Box::new(MemoryStore::new()));
+        let mut game = Game::new(data.inventory(store, 41));
+        game.set_world(data.world.clone());
+        game.prepare_character(1, "pour", 0, &[], &[], &[]).unwrap();
+        game.slots.insert(1, 0);
+        let (x, y) = (10635, 9466);
+        game.positions.insert(1, (10635.5, 9466.5, 0.0));
+        let root = ContainerId::PlayerInventory { player: 1 };
+        let registry = game.inventory.catalog().lookup("Base.WaterBottle").unwrap();
+        let water = FluidContainer::filled(1.0, "BottlePlastic", "Water", 1.0).unwrap();
+        let item = game.inventory.build_item(registry, 11).unwrap();
+        game.inventory.insert_item(&root, water.write_item(&item).unwrap()).unwrap();
+        let object = ObjectRef { index: game.inventory.ground_objects(x, y, 0).unwrap() as i16, x, y, z: 0 };
+        let mug = game.inventory.catalog().lookup("Base.MugWhite").unwrap();
+        let target = game.inventory.build_item(mug, 12).unwrap();
+        game.inventory.drop_on_ground(x, y, 0, target, (0.25, 0.75, 0.0)).unwrap();
+        let ground = game.world_fluid_source(1, object).unwrap();
+        let levels = |game: &mut Game, expected: f32| {
+            let item = game.own_inventory_item(1, &root, 11).unwrap();
+            let source = FluidContainer::from_item(&item).unwrap().amount();
+            let poured = game.transfer_source_fluid(1, &ground).unwrap().amount();
+            assert!((source + poured - 1.0).abs() < 1e-5);
+            assert!((poured - expected).abs() < 1e-5, "{poured} vs {expected}");
+        };
+        // Stock pourRegular frame 151 uses direct item + world object arguments.
+        let peer = "127.0.0.1:64122".parse().unwrap();
+        let request = |id, item| {
+            let mut bytes = vec![id, 1, 0, 0];
+            put_utf(&mut bytes, "ISAddFluidFromItemAction");
+            put_utf(&mut bytes, "");
+            put_i32(&mut bytes, 3);
+            bytes.push(1);
+            put_utf(&mut bytes, "character");
+            bytes.extend([8, 0, 0, 0, 1]);
+            put_utf(&mut bytes, "itemFrom");
+            bytes.extend(&item_target(&ContainerId::PlayerInventory { player: 0 }, item)[1..]);
+            bytes.push(1);
+            put_utf(&mut bytes, "objectTo");
+            bytes.extend(&object_target(object)[1..]);
+            bytes
+        };
+        game.on_net_timed_action(peer, 1, &request(1, 55));
+        assert_eq!(action_reply(&mut game, 1).state, TransactionState::Reject);
+        game.on_net_timed_action(peer, 1, &request(2, 11));
+        assert_eq!(action_reply(&mut game, 2), NetTimedAction::accept(2, 1, 840));
+        let start = game.timed[0].due_ms - 100;
+        game.finish_after_animals(start + 99);
+        levels(&mut game, 0.0);
+        game.finish_after_animals(start + 420);
+        levels(&mut game, 0.1);
+        game.on_net_timed_action(peer, 1, &NetTimedAction::reject(2, 0).encode());
+        game.finish_after_animals(start + 940);
+        levels(&mut game, 0.1);
+        assert!(game.timed.is_empty());
+        game.on_net_timed_action(peer, 1, &request(3, 11));
+        let end = game.timed[0].due_ms + 740;
+        fail_next();
+        game.finish_after_animals(end);
+        levels(&mut game, 0.1);
+        assert_eq!(game.timed[0].due_ms, end + 100);
+        game.finish_after_animals(end + 100);
+        levels(&mut game, 0.2);
+        assert_eq!(action_reply(&mut game, 3).state, TransactionState::Done);
+        game.on_net_timed_action(peer, 1, &request(4, 11));
+        assert_eq!(action_reply(&mut game, 4).state, TransactionState::Reject);
+        levels(&mut game, 0.2);
     }
 
     #[test]
@@ -561,6 +652,7 @@ mod tests {
             source: Source::Item(ItemRef { container: root, id: 11 }, bottle),
             target,
             source_target: 0.9,
+            pour: None,
             duration: 400,
         };
         game.outbox.clear();
@@ -614,6 +706,7 @@ mod tests {
             source: Source::Item(reference(11), registry),
             target: Source::Item(reference(12), registry),
             source_target: 0.4,
+            pour: None,
             duration: 480,
         };
         fail_next();
@@ -822,6 +915,7 @@ mod tests {
                 registry,
             ),
             source_target: 2.65,
+            pour: None,
             duration: 480,
         };
         fail_next();
@@ -854,6 +948,7 @@ mod tests {
             ),
             target: Source::Collector(object, 1),
             source_target: 0.0,
+            pour: None,
             ..job.clone()
         };
         fail_next();
@@ -983,13 +1078,7 @@ impl Game {
         if !self.near_site(actor, at, 2.75) || !self.house_interaction_allowed(actor, at.0, at.1) {
             return None;
         }
-        let base = self.inventory.ground_objects(at.0, at.1, at.2)?;
-        let index = usize::try_from(i8::try_from(object.index).ok()?).ok()?;
-        let gates = self.inventory.gate_layout(at);
-        self.inventory.floor_items_at(at).into_iter().enumerate().find_map(|(pos, item)| {
-            let panels = gates.iter().filter(|(_, _, _, before)| !before.contains(&item.record.id())).count();
-            (base + pos + panels == index && self.inventory_fluid(&item.record).is_some()).then_some(item)
-        })
+        self.floor_object_at(object).filter(|item| self.inventory_fluid(&item.record).is_some())
     }
 
     fn world_fluid_source(&self, actor: i16, object: ObjectRef) -> Result<Source, &'static str> {
@@ -1101,13 +1190,19 @@ impl Game {
         if !self.medical_range(actor, actor) {
             return Err("invalid fluid transfer");
         }
-        let source = match Argument::named(&args, "sourceFluidObject") {
-            Some(Argument::Object(object)) => self.world_fluid_source(actor, *object)?,
-            value => self.fluid_item_source(actor, value)?,
-        };
-        let target = match Argument::named(&args, "targetFluidObject") {
-            Some(Argument::Object(object)) => self.world_fluid_source(actor, *object)?,
-            value => self.fluid_item_source(actor, value)?,
+        let pouring = request.kind == "ISAddFluidFromItemAction";
+        let (source, target) = if pouring {
+            let Some(Argument::Object(object)) = Argument::named(&args, "objectTo") else {
+                return Err("missing pour destination");
+            };
+            (self.fluid_item_source(actor, Argument::named(&args, "itemFrom"))?,
+             self.world_fluid_source(actor, *object)?)
+        } else {
+            let mut endpoint = |name| match Argument::named(&args, name) {
+                Some(Argument::Object(object)) => self.world_fluid_source(actor, *object),
+                value => self.fluid_item_source(actor, value),
+            };
+            (endpoint("sourceFluidObject")?, endpoint("targetFluidObject")?)
         };
         if source == target {
             return Err("invalid fluid transfer");
@@ -1118,21 +1213,43 @@ impl Game {
                     || job.source == target || job.target == source)
                 || matches!(&action.effect, Effect::FluidEmpty(job)
                     if job.target == source || job.target == target)
+                || matches!(&action.effect, Effect::EmptyCollector(job)
+                    if [&source, &target].iter().any(|endpoint|
+                        matches!(endpoint, Source::Collector(object, id)
+                            if job.targets((object.x, object.y, i32::from(object.z)), *id))))
                 || matches!(&action.effect, Effect::Animal(job)
                     if [&source, &target].iter().any(|endpoint|
                         matches!(endpoint, Source::Trough(object, _) if job.targets_trough(*object))))
         }) {
             return Err("fluid container already in use");
         }
-        let amount = Argument::named(&args, "amount")
-            .and_then(Argument::number)
-            .filter(|value| value.is_finite() && *value > 0.0 && *value <= f32::MAX as f64)
-            .ok_or("invalid transfer amount")? as f32;
         let mut fluid = self.transfer_source_fluid(actor, &source)?;
         let mut dest = self.transfer_source_fluid(actor, &target)?;
         if !self.fluid_blend_allowed(&fluid, &dest) {
             return Err("fluids cannot be mixed");
         }
+        if pouring {
+            // The context menu has no amount field. Bound the total by both
+            // authoritative endpoints before the first animation event.
+            if !fluid.can_player_empty() {
+                return Err("cannot pour from this vessel");
+            }
+            let initial = f64::from(fluid.amount());
+            let amount = transferable_amount(&fluid, &dest, fluid.amount());
+            self.transfer_fluid(&mut fluid, &mut dest, amount)
+                .ok_or("destination cannot accept fluid")?;
+            return Ok(Job {
+                source,
+                target,
+                source_target: initial - f64::from(amount),
+                pour: Some(ItemPour { started: 0, initial }),
+                duration: (amount.max(6.0) * 7.0 * nec_proto::timed_action::DURATION_UNIT_MS as f32) as i64,
+            });
+        }
+        let amount = Argument::named(&args, "amount")
+            .and_then(Argument::number)
+            .filter(|value| value.is_finite() && *value > 0.0 && *value <= f32::MAX as f64)
+            .ok_or("invalid transfer amount")? as f32;
         // Bound the timer by the largest request the stock UI could select for
         // these capacities, even if the contents changed after selection.
         let maximum = fluid.capacity().min(dest.capacity());
@@ -1150,8 +1267,28 @@ impl Game {
             source,
             target,
             source_target,
+            pour: None,
             duration: ((amount * 40.0).max(20.0) * 20.0).round() as i64,
         })
+    }
+
+    // ISAddFluidFromItemAction schedules addFluid every 100 real ms.
+    // Recompute the cumulative goal, so a late tick or storage retry
+    // never repeats a withdrawal. Cancellation retains committed steps.
+    pub(in crate::game) fn advance_item_pour(
+        &mut self, actor: i16, job: &Job, now: u64,
+    ) -> Option<Result<Option<u64>, Reject>> {
+        let pour = job.pour.as_ref()?;
+        let duration = job.duration.max(0) as u64;
+        let elapsed = now.saturating_sub(pour.started);
+        if elapsed >= duration {
+            return Some(self.finish_fluid_transfer(actor, job).map(|()| None));
+        }
+        let progress = elapsed as f64 / duration as f64;
+        let mut step = job.clone();
+        step.source_target = pour.initial - (pour.initial - job.source_target) * progress;
+        Some(self.finish_fluid_transfer(actor, &step)
+            .map(|()| Some(FLUID_STEP_MS.min(duration - elapsed))))
     }
 
     // Dedicated NetTimedAction skips Lua update(). ISFluidTransferAction
@@ -1170,6 +1307,9 @@ impl Game {
         let mut to = self
             .transfer_source_fluid(actor, &job.target)
             .map_err(refused)?;
+        if job.pour.is_some() && !from.can_player_empty() {
+            return Err(refused("cannot pour from this vessel"));
+        }
         if !self.fluid_blend_allowed(&from, &to) {
             return Err(refused("fluids cannot be mixed"));
         }

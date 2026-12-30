@@ -12,6 +12,7 @@ pub mod content;
 pub mod dictionary;
 pub mod electricity;
 pub mod falling;
+pub mod fences;
 pub mod firearm_aim;
 pub mod inventory;
 pub mod item_build;

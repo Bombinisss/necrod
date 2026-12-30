@@ -32,6 +32,7 @@ pub struct Crop {
     pub later_water: Option<i32>,
     pub later_water_max: Option<i32>,
     pub cold_hardy: bool,
+    pub scythe_harvest: bool,
 }
 
 fn blocks(text: &str, table: &str) -> Vec<(String, String)> {
@@ -167,6 +168,7 @@ pub fn load(media: &Path) -> HashMap<String, Crop> {
                     later_water: field("waterLvl").parse().ok(),
                     later_water_max: field("waterLvlMax").parse().ok(),
                     cold_hardy: field("coldHardy") == "true",
+                    scythe_harvest: field("scytheHarvest") == "true",
                     ..Crop::default()
                 },
             );

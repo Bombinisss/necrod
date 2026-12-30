@@ -23,8 +23,31 @@ impl Floor {
         Self { sprite, name: "StairDeck".into(), health: 0, materials: BuildMaterials::new(), revision: 1 }
     }
 
+    pub(super) fn revision(&self) -> i32 { self.revision }
+
+    pub(super) fn excavated(sprite: i32, revision: i32, shovel: bool) -> Self {
+        Self {
+            sprite, revision, health: 0, materials: BuildMaterials::new(),
+            name: if shovel { "Shovelled" } else { "CollectedSand" }.into(),
+        }
+    }
+
+    pub(super) fn shovelled(&self) -> bool { self.name == "Shovelled" }
+
+    pub(super) fn shovel_data() -> Vec<u8> {
+        let mut data = Vec::new();
+        nec_proto::table::write_save(&vec![(Value::Text("shovelled".into()), Value::Bool(true))], &mut data);
+        data
+    }
+
     pub(super) fn body(&self) -> ObjectBody {
-        if self.name == "StairLanding" || self.is_deck() {
+        if self.shovelled() {
+            // Plain IsoObject with a modData table in the extended header.
+            let mut body = 4_u16.to_be_bytes().to_vec();
+            body.extend(Self::shovel_data());
+            return ObjectBody::Custom { class: 0, special: false, header: 64, body };
+        }
+        if matches!(self.name.as_str(), "StairLanding" | "CollectedSand") || self.is_deck() {
             return ObjectBody::Plain;
         }
         let mut body = vec![8];
@@ -468,7 +491,7 @@ mod tests {
             actor: 1, id: 1, at, recipe: "Wood_Stairs".into(),
             sprite: id(if north { "carpentry_02_90" } else { "carpentry_02_98" }),
             north, open_sprite: None, due: 0, material_sources: vec![bag.clone()],
-            entity_recipe: true, land_trap: None,
+            entity_recipe: true, special: None,
         };
         let demolish = |game: &mut Game, at: At| {
             let durable = game.object_rows(at)[0].id;
@@ -525,7 +548,7 @@ mod tests {
             actor: 1, id: 1, at, recipe: "Wood_Stairs".into(),
             sprite: id(if north { "carpentry_02_90" } else { "carpentry_02_98" }),
             north, open_sprite: None, due: 0, material_sources: vec![bag.clone()],
-            entity_recipe: true, land_trap: None,
+            entity_recipe: true, special: None,
         };
         for (x,y,north,dx,dy) in [(10638,9463,true,1,0),(10642,9464,false,0,1)] {
             let first = job((x,y,0),north);
@@ -638,7 +661,7 @@ mod tests {
             due: 0,
             material_sources: vec![bag.clone()],
             entity_recipe: true,
-            land_trap: None,
+            special: None,
         };
         let before = game.site(at).unwrap();
         assert!(before.sprites.len() > 1);

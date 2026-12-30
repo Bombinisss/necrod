@@ -1,12 +1,16 @@
 use super::topology::{position_square, At};
 use super::{Game, Target};
-use nec_game::inventory::ItemEdit;
 use nec_persist::{Key, StoreWrite};
+#[cfg(test)]
 use nec_proto::inventory::ContainerId;
 use nec_proto::services::{put_f32, put_i16, put_i32, put_utf};
 use nec_proto::{PacketType, Reader};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
+
+mod editor_alarms;
+mod clocks;
+pub(super) use clocks::StopAlarm;
 
 #[derive(Clone, Copy)]
 struct Clip {
@@ -44,6 +48,7 @@ pub(super) struct Sounds {
     clips: HashMap<String, Clip>,
     event_paths: HashMap<String, String>,
     initial_alarms: HashMap<nec_world::BuildingId, i32>,
+    edited_alarms: HashMap<nec_world::BuildingId, (At, bool)>,
     building_alarms: HashMap<At, BuildingAlarm>,
     alarm_entry_squares: HashMap<i16, At>,
     loops: HashMap<(i16, String), Loop>,
@@ -55,8 +60,7 @@ pub(super) struct Sounds {
     rates: HashMap<(i16, u16), (u64, u8)>,
     combat: HashMap<i16, u64>,
     tick: u64,
-    next_alarm: i64,
-    world_alarms: HashSet<(At, i32)>,
+    next_alarm: Option<i64>,
 }
 
 fn collect(
@@ -181,9 +185,13 @@ impl Game {
     }
 
     fn send_noise_pulse(&mut self, at: At, radius: i32, payload: Vec<u8>) {
+        self.relay_noise_pulse(at, radius, payload, None);
+    }
+
+    fn relay_noise_pulse(&mut self, at: At, radius: i32, payload: Vec<u8>, origin: Option<i16>) {
         // Stock RelevantTo uses an axis-aligned range with no floor check.
         let recipients: Vec<_> = self.positions.iter().filter_map(|(&id, &(x, y, _))| {
-            ((x - at.0 as f32).abs() <= radius as f32
+            (Some(id) != origin && (x - at.0 as f32).abs() <= radius as f32
                 && (y - at.1 as f32).abs() <= radius as f32).then_some(id)
         }).collect();
         for id in recipients {
@@ -527,6 +535,33 @@ impl Game {
             || !stress.is_finite()
             || !self.sound_budget(actor, PacketType::WorldSoundPacket, 6)
         {
+            return;
+        }
+        // IsoAnimal.playSoundDebug is a world noise, not an audio file.
+        // Allow one tile of interpolation around the identified live source.
+        if !zombie && id_type == 3 && radius == 40 && volume == 30
+            && !human && ignore == 0. && stress == 1. && !repeat
+            && animals == 0 && stresses_zombies == 1
+            && self.animal_debug_sound_at(actor, id, at)
+        {
+            self.fish_noise(at, radius / 6);
+            self.relay_noise_pulse(at, radius, bytes.to_vec(), Some(actor));
+            return;
+        }
+        // DebugContextMenu.onMakeNoise uses the six-argument addSound on
+        // the cursor square, outside normal callout range. Admit only its
+        // native signature, within reach and under the existing rate cap.
+        if !zombie && id_type == 1 && id == actor
+            && matches!(radius, 10 | 20 | 50 | 100 | 200 | 500) && volume == 100
+            && !human && ignore == 0. && stress == 1. && !repeat
+            && animals == 0 && stresses_zombies == 1
+            && self.has_capability(actor, "UseDebugContextMenu")
+            && self.near_site(actor, at, 24.)
+            && self.sound_actor_at(actor).is_some_and(|(_, _, z)| z == at.2)
+            && self.site(at).is_some()
+        {
+            self.fish_noise(at, radius / 6);
+            self.relay_noise_pulse(at, radius, bytes.to_vec(), Some(actor));
             return;
         }
         if zombie {
@@ -893,7 +928,7 @@ impl Game {
             self.inventory.store_mut().set_meta(KEY, &bytes)?;
         }
         self.sounds.initial_alarms = armed;
-        Ok(())
+        self.load_editor_alarms()
     }
 
     fn stage_building_alarm(&self, (x, y, z): At, writes: &mut Vec<StoreWrite>) -> Option<At> {
@@ -924,6 +959,7 @@ impl Game {
         if self.inventory.store_mut().commit(&writes).is_err() {
             return "Could not save building alarm.";
         }
+        self.editor_alarm_consumed((x,y,z));
         if let Some(center) = center {
             self.start_armed_building_alarm(center);
         }
@@ -978,6 +1014,9 @@ impl Game {
                 continue;
             }
             self.sounds.alarm_entry_squares.insert(actor, at);
+            if !writes.is_empty() {
+                self.editor_alarm_consumed(at);
+            }
             if let Some(center) = alarm {
                 self.start_armed_building_alarm(center);
             }
@@ -1158,169 +1197,6 @@ impl Game {
         }
         self.sounds.combat.remove(&actor);
         self.sounds.rates.retain(|(id, _), _| *id != actor);
-    }
-
-    fn on_alarm(&mut self, actor: i16, kind: PacketType, bytes: &[u8]) {
-        let mut r = Reader::new(bytes);
-        let (container, at) = if kind == PacketType::SyncPlayerAlarmClock {
-            if r.i16()
-                .ok()
-                .is_none_or(|slot| self.slots.get(&actor).copied() != Some(slot))
-            {
-                return;
-            }
-            let Some(at) = self.sound_actor_at(actor) else {
-                return;
-            };
-            (ContainerId::PlayerInventory { player: actor }, at)
-        } else {
-            let (Ok(x), Ok(y), Ok(z)) = (r.i32(), r.i32(), r.u8()) else {
-                return;
-            };
-            let at = (x, y, i32::from(z as i8));
-            if !self.near_site(actor, at, 3.0) || !self.house_interaction_allowed(actor, x, y) {
-                return;
-            }
-            let Some(id) = r.i32().ok() else {
-                return;
-            };
-            let _ = self.apply_alarm(
-                actor,
-                kind,
-                ContainerId::WorldObject {
-                    x,
-                    y,
-                    z: z as i8,
-                    world_item_id: id,
-                },
-                at,
-                id,
-                &mut r,
-            );
-            return;
-        };
-        let Ok(id) = r.i32() else {
-            return;
-        };
-        let _ = self.apply_alarm(actor, kind, container, at, id, &mut r);
-    }
-
-    fn apply_alarm(
-        &mut self,
-        actor: i16,
-        kind: PacketType,
-        container: ContainerId,
-        at: At,
-        id: i32,
-        r: &mut Reader<'_>,
-    ) -> Option<()> {
-        let stop = r.bool().ok()?;
-        let item = self
-            .inventory
-            .items_in(&container)
-            .ok()?
-            .into_iter()
-            .find(|item| item.id() == id)?;
-        let info = self.inventory.catalog().info(item.registry_id())?;
-        let clothing = info.script.kind == "alarmclockclothing";
-        if !clothing && info.script.kind != "alarmclock" {
-            return None;
-        }
-        let mut alarm = if clothing {
-            item.alarm_clothing()?.alarm
-        } else {
-            item.alarm_clock()?
-        };
-        if stop {
-            alarm.ring_since = -1.0;
-            alarm.force_dont_ring = self.clock().time_of_day as i32;
-        } else {
-            alarm.hour = r.i32().ok()?;
-            alarm.minutes = r.i32().ok()?;
-            let _untrusted_ring_suppression = r.i32().ok()?;
-            alarm.set = r.bool().ok()?;
-            if !(0..24).contains(&alarm.hour) || !(0..60).contains(&alarm.minutes) {
-                return None;
-            }
-        }
-        r.finish().ok()?;
-        let next = item.with_alarm(alarm, clothing)?;
-        let edits = [ItemEdit {
-            container,
-            remove: Some(id),
-            insert: Some(next),
-        }];
-        self.inventory.apply_item_edits(&edits, Vec::new()).ok()?;
-        let mut payload = Vec::new();
-        if kind == PacketType::SyncPlayerAlarmClock {
-            put_i16(&mut payload, actor);
-        } else {
-            put_i32(&mut payload, at.0);
-            put_i32(&mut payload, at.1);
-            payload.push(at.2 as i8 as u8);
-            self.sounds.world_alarms.insert((at, id));
-        }
-        put_i32(&mut payload, id);
-        payload.push(stop.into());
-        if !stop {
-            put_i32(&mut payload, alarm.hour);
-            put_i32(&mut payload, alarm.minutes);
-            put_i32(&mut payload, alarm.force_dont_ring);
-            payload.push(alarm.set.into());
-        }
-        self.announce_m8_square(at, kind, payload);
-        Some(())
-    }
-
-    fn tick_alarms(&mut self) {
-        let minute = (self.world_age * 60.0).floor() as i64;
-        if self.sounds.next_alarm == minute {
-            return;
-        }
-        self.sounds.next_alarm = minute;
-        let local = (self.clock().time_of_day * 60.0).floor() as i32;
-        let world: Vec<_> = self.sounds.world_alarms.iter().copied().collect();
-        let clock = |catalog: &nec_game::inventory::ItemCatalog, item: &nec_proto::item::ItemRecord| {
-            let alarm = match catalog.info(item.registry_id()).map(|info| info.script.kind.as_str()) {
-                Some("alarmclock") => item.alarm_clock(),
-                Some("alarmclockclothing") => item.alarm_clothing().map(|clothing| clothing.alarm),
-                _ => None,
-            };
-            alarm.is_some_and(|alarm| {
-                alarm.set
-                    && (0..24).contains(&alarm.hour)
-                    && (0..60).contains(&alarm.minutes)
-                    && alarm.hour * 60 + alarm.minutes == local
-                    && alarm.force_dont_ring != alarm.hour
-            })
-        };
-        let players: Vec<_> = self.positions.keys().copied().collect();
-        for player in players {
-            let Some(at) = self.sound_actor_at(player) else {
-                continue;
-            };
-            let items = self
-                .inventory
-                .items_in(&ContainerId::PlayerInventory { player })
-                .unwrap_or_default();
-            if items.iter().any(|item| clock(self.inventory.catalog(), item)) {
-                self.emit_world_audio(at, "AlarmClockLoop");
-                self.inject_world_noise(at, 35, 35, player, 1, false, true);
-            }
-        }
-        for (at, id) in world {
-            let container = ContainerId::WorldObject {
-                x: at.0,
-                y: at.1,
-                z: at.2 as i8,
-                world_item_id: id,
-            };
-            let items = self.inventory.items_in(&container).unwrap_or_default();
-            if items.iter().any(|item| clock(self.inventory.catalog(), item)) {
-                self.emit_world_audio(at, "AlarmClockLoop");
-                self.inject_world_noise(at, 35, 35, -1, 0, false, true);
-            }
-        }
     }
 }
 
@@ -1532,8 +1408,59 @@ mod tests {
             );
             game.inventory.insert_item(&root, item).unwrap();
         }
-        game.sounds.next_alarm = -1;
+        game.sounds.next_alarm = None;
         game.tick_alarms();
+        assert!(game.outbox.is_empty());
+    }
+
+    #[test]
+    fn debug_noise_is_scoped_to_native_pulses_from_authorized_players() {
+        let media = nec_game::find_media_dir().unwrap();
+        let data = nec_game::GameData::load(&media, "Muldraugh, KY").unwrap();
+        let mut game = Game::new(data.inventory(Box::new(nec_persist::MemoryStore::new()), 19));
+        game.set_world(data.world.clone());
+        game.setup_m7_options("", None, None).unwrap();
+        game.load_services().unwrap();
+        let login = nec_proto::Login {
+            username: "noiseuser".into(),
+            password: crate::game::services::FIXTURE_VERIFIER.into(),
+            client_version: "42.23.0".into(),
+            auth_type: 1,
+        };
+        game.login_account(0, std::net::Ipv4Addr::LOCALHOST.into(), &login).unwrap();
+        game.prepare_character(0, "noiseuser", 0, &[], &[], &[]).unwrap();
+        game.mark_services_joined(0);
+        game.positions.extend([
+            (0, (10779.5, 9409.5, 0.)),
+            (1, (10788.5, 9407.5, 1.)),
+            (2, (11279.5, 9417.5, 0.)),
+        ]);
+        let pulse = |radius, id| {
+            let mut p = world_noise_packet((10779, 9417, 0), radius, 100, id, 1, false, false);
+            p[31] = 0;
+            p
+        };
+        game.outbox.clear();
+        game.on_world_noise(0, &pulse(100, 0));
+        assert!(game.outbox.is_empty() && game.sounds.noise.is_empty());
+        game.console_command("setrole noiseuser admin");
+        game.outbox.clear();
+        game.on_world_noise(0, &pulse(100, 1));
+        game.on_world_noise(0, &pulse(800, 0));
+        assert!(game.outbox.is_empty() && game.sounds.noise.is_empty());
+        game.sounds.rates.clear();
+        for r in [10, 20, 50, 100, 200, 500] {
+            let bytes = pulse(r, 0);
+            game.on_world_noise(0, &bytes);
+            // A disturbed school can independently refresh FishingData.
+            game.outbox.retain(|p| p.kind != PacketType::FishingData);
+            assert_eq!(game.outbox.len(), 1);
+            let out = game.outbox.pop().unwrap();
+            assert_eq!(out.kind, PacketType::WorldSoundPacket);
+            assert!(matches!(out.target, Target::Player(1)));
+            assert_eq!(out.payload, bytes);
+        }
+        game.on_world_noise(0, &pulse(500, 0));
         assert!(game.outbox.is_empty());
     }
 

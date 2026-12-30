@@ -191,11 +191,11 @@ impl Game {
             due: 0,
             material_sources: Vec::new(),
             entity_recipe: false,
-            land_trap: Some(Placement {
+            special: Some(crate::game::topology::SpecialBuild::Trap(Placement {
                 container,
                 item: *item,
                 trap_type,
-            }),
+            })),
         })
     }
 

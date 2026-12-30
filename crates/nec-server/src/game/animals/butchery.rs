@@ -1,4 +1,6 @@
 mod yields;
+mod ground;
+pub(super) use ground::FollowUp;
 use super::{
     animal, Argument, At, FluidContainer, Game, ItemEdit, ItemRef, Place, Record, Species, Target,
 };
@@ -30,6 +32,8 @@ fn blood_quantity(limits: Option<[f32; 4]>, weight: f32) -> f32 {
 #[derive(Clone, Debug, Default)]
 pub(super) struct Definition {
     pub(super) parts: Vec<yields::Part>,
+    bones: Vec<yields::Part>,
+    skull: Option<String>,
     pub(super) xp: f32,
     pub(super) no_skeleton: bool,
     pub(super) offset: Option<[f32; 3]>,
@@ -99,7 +103,9 @@ impl Definitions {
         };
         Definition {
             no_skeleton: self.parts.contains(&format!("{key}.noSkeleton = true")),
-            parts: yields::parts(&self.parts, &self.labels, key),
+            parts: yields::parts(&self.parts, &self.labels, key, "parts"),
+            bones: yields::parts(&self.parts, &self.labels, key, "bones"),
+            skull: reward("skull"),
             xp: self
                 .parts
                 .lines()
@@ -124,6 +130,8 @@ pub(super) struct Carcass {
     rot_base: Option<u8>,
     pub(super) meat: bool,
     pub(super) head: bool,
+    #[serde(default)]
+    skull_remaining: bool,
     pub(super) leather: bool,
     pub(super) blood: f32,
     bleed_due: Option<f64>,
@@ -142,6 +150,7 @@ impl Carcass {
             rot_base: None,
             meat: true,
             head: species.butchery.head.is_some(),
+            skull_remaining: false,
             leather: species.butchery.leather.is_some(),
             blood: blood_quantity(species.blood_limits, weight),
             bleed_due: None,
@@ -182,12 +191,15 @@ impl Record {
         .into_iter()
         .map(|(key, value)| (Value::Text(key.to_owned()), value))
         .collect::<Table>();
+        if let Some((_, n)) = self.feathers(species) {
+            result.push((Value::Text("MaxFeather".into()), Value::Number(n.into())));
+        }
         for (name, set) in [
             ("parts", carcass.meat),
             ("head", carcass.head),
-            ("headless", !carcass.head),
+            ("headless", !carcass.head && !carcass.skull_remaining),
             ("leather", carcass.leather),
-            ("skeleton", carcass.exhausted()),
+            ("skeleton", self.editor_skeleton || carcass.exhausted()),
         ] {
             if set {
                 let value = if name == "skeleton" {
@@ -271,6 +283,15 @@ impl Game {
         actor: i16,
         identity: (i16, u8),
     ) -> Option<CorpseSquare> {
+        Some(self.nearby_body(actor, identity, 2.5)?.square)
+    }
+
+    pub(in crate::game) fn nearby_body(
+        &self,
+        actor: i16,
+        identity: (i16, u8),
+        radius: f32,
+    ) -> Option<nec_persist::CorpseRecord> {
         if identity.1 != lifecycle::DEAD_BODY_TYPE {
             return None;
         }
@@ -279,16 +300,17 @@ impl Game {
             (x.floor() as i32).div_euclid(8),
             (y.floor() as i32).div_euclid(8),
         );
-        for cy in wy - 1..=wy + 1 {
-            for cx in wx - 1..=wx + 1 {
+        let chunks = (radius / 8.0).ceil() as i32;
+        for cy in wy - chunks..=wy + chunks {
+            for cx in wx - chunks..=wx + chunks {
                 for record in self.inventory.store().corpses_in_chunk(cx, cy) {
                     let square = record.square;
                     let at = (square.x, square.y, square.z);
-                    if self.near_site(actor, at, 2.5)
+                    if self.near_site(actor, at, radius)
                         && self.house_interaction_allowed(actor, square.x, square.y)
                         && DeadBody::saved_id(&record.appearance) == Ok(identity)
                     {
-                        return Some(square);
+                        return Some(record);
                     }
                 }
             }
@@ -651,6 +673,8 @@ impl Game {
         c.rot_stage = stage;
         c.rot_base = Some(baseline);
         if stage >= 2 {
+            // Natural decay retains the skull. Removing a head for meat does not.
+            c.skull_remaining |= c.head;
             c.meat = false;
             c.head = false;
             c.leather = false;
@@ -704,6 +728,34 @@ impl Game {
             self.animals.records.insert(id, dead);
         }
         Ok(())
+    }
+
+    // Reuse the saved animal identity, genome and appearance. Only a
+    // registered ground carcass has the live record needed for this.
+    pub(in crate::game) fn raise_ground_animal(&mut self, square: CorpseSquare, body: i16) -> Option<()> {
+        let (id, dead) = self.ground_carcass(body)?;
+        let mut record = dead.clone();
+        let (stored, items, _) = self.inventory.corpse_at(
+            square.x, square.y, square.z, (body, lifecycle::DEAD_BODY_TYPE),
+        )?;
+        if stored != square || !items.items.is_empty() { return None; }
+        let bytes = self.inventory.store().get(&Key::CorpseAppearance(square))?;
+        record.position = lifecycle::DeadBody::saved_position(&bytes).ok()?;
+        record.origin = (square.x, square.y, square.z);
+        record.place = Place::Ground;
+        record.health = 1.;
+        record.updated = self.world_age;
+        record.carcass = None;
+        self.inventory.retire_corpse(square, vec![
+            record.write().ok()?,
+            StoreWrite::delete(Key::Meta(reward_key(body))),
+            self.world_age_write(),
+        ]).ok()?;
+        self.animals.records.insert(id, record);
+        self.publish_retired_body(square, body, lifecycle::DEAD_BODY_TYPE, 3);
+        self.animals.next_relevance = 0;
+        self.publish_animal_baseline(id);
+        Some(())
     }
 
     pub(super) fn ground_carcass(&self, body: i16) -> Option<(i16, &Record)> {
@@ -1020,13 +1072,37 @@ impl Game {
     }
 
     fn unhang_butchery_body(&mut self, id: i16, at: At) -> Result<(), &'static str> {
-        let mut record = self
+        let record = self
             .animals
             .records
             .get(&id)
             .cloned()
             .filter(|record| matches!(record.place, Place::Hook(host) if host == at))
             .ok_or("carcass changed hooks")?;
+        let (_, packet) = self.restore_ground_body(id, at, record, Vec::new(), &[])?;
+        for known in self.animals.known.values_mut() {
+            known.remove(&id);
+        }
+        self.announce_m8_square(
+            at,
+            PacketType::AnimalOwnership,
+            animal::ownership_deleted(&[id]),
+        );
+        if let Some(sync) = self.butchery_hook_sync(at, None) {
+            self.announce_m8_square(at, PacketType::SyncIsoObject, sync);
+        }
+        self.announce_m8_square(at, PacketType::AddCorpseToMap, packet);
+        Ok(())
+    }
+
+    fn restore_ground_body(
+        &mut self,
+        id: i16,
+        at: At,
+        mut record: Record,
+        mut writes: Vec<StoreWrite>,
+        edits: &[ItemEdit],
+    ) -> Result<(i16, Vec<u8>), &'static str> {
         let species = self
             .animals
             .species
@@ -1043,6 +1119,7 @@ impl Game {
         carcass.bleed_due = None;
         carcass.bleed_start = None;
         let corpse = carcass.id;
+        let skeleton = carcass.exhausted();
         let container = carcass.container;
         let death_age = carcass.death_age;
         let baseline = carcass.baseline();
@@ -1061,7 +1138,7 @@ impl Game {
             &data,
         );
         let bytes = DeadBody::encode_saved(&appearance, &inventory)
-            .map_err(|_| "invalid carcass after unhooking")?;
+            .map_err(|_| "invalid ground carcass")?;
         let index = i16::try_from(self.inventory.corpses_on(at.0, at.1, at.2))
             .map_err(|_| "too many corpses")?;
         let square = CorpseSquare {
@@ -1070,40 +1147,24 @@ impl Game {
             z: at.2,
             index,
         };
+        if !edits.is_empty() && !skeleton {
+            writes.push(record.ground_reward(corpse));
+        }
+        writes.push(record.write()?);
         self.inventory
-            .add_encoded_corpse(
+            .add_encoded_corpse_with_edits(
                 square,
                 appearance,
                 corpse,
                 &inventory,
-                vec![record.write()?],
+                writes, edits,
             )
             .map_err(|_| "could not restore carcass to ground")?;
         self.animals.records.insert(id, record);
-        for known in self.animals.known.values_mut() {
-            known.remove(&id);
-        }
-        self.announce_m8_square(
-            at,
-            PacketType::AnimalOwnership,
-            animal::ownership_deleted(&[id]),
+        let packet = lifecycle::corpse_packet(
+            (corpse, lifecycle::DEAD_BODY_TYPE), -1, at.0, at.1, at.2 as i8, &bytes,
         );
-        if let Some(sync) = self.butchery_hook_sync(at, None) {
-            self.announce_m8_square(at, PacketType::SyncIsoObject, sync);
-        }
-        self.announce_m8_square(
-            at,
-            PacketType::AddCorpseToMap,
-            lifecycle::corpse_packet(
-                (corpse, lifecycle::DEAD_BODY_TYPE),
-                -1,
-                at.0,
-                at.1,
-                at.2 as i8,
-                &bytes,
-            ),
-        );
-        Ok(())
+        Ok((corpse, packet))
     }
 
     fn active_hook_users(&self) -> impl Iterator<Item = (At, i16)> + '_ {

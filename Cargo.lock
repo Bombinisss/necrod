@@ -526,7 +526,7 @@ dependencies = [
 
 [[package]]
 name = "nec-game"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "clipper2-rust",
  "mlua",
@@ -543,14 +543,14 @@ dependencies = [
 
 [[package]]
 name = "nec-lua"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "nec-world",
 ]
 
 [[package]]
 name = "nec-persist"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "nec-world",
  "rusqlite",
@@ -558,14 +558,14 @@ dependencies = [
 
 [[package]]
 name = "nec-proto"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "nec-wire",
 ]
 
 [[package]]
 name = "nec-raknet"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "nec-proto",
  "socket2",
@@ -574,7 +574,7 @@ dependencies = [
 
 [[package]]
 name = "nec-server"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "argon2",
  "bcrypt",
@@ -600,18 +600,18 @@ dependencies = [
 
 [[package]]
 name = "nec-sim"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "nec-world",
 ]
 
 [[package]]
 name = "nec-wire"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "nec-world"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "serde",
 ]

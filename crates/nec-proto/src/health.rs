@@ -1039,6 +1039,8 @@ impl Condition {
 
 #[derive(Debug, Clone)]
 pub struct SavedProfile {
+    /// Player-selected CheatType ordinals, subject to the current role on login.
+    pub self_cheats: crate::join::PlayerCheats,
     /// Server-assigned God Mode, invisibility and noclip, separate from self toggles.
     pub admin_overrides: [bool; 3],
     pub position: (f32, f32, f32),
@@ -1051,7 +1053,7 @@ pub struct SavedProfile {
 
 impl SavedProfile {
     pub fn encode(&self) -> Vec<u8> {
-        let mut out = vec![5];
+        let mut out = vec![6];
         for value in [self.position.0, self.position.1, self.position.2] {
             put_f32(&mut out, value);
         }
@@ -1064,13 +1066,14 @@ impl SavedProfile {
         put_i32(&mut out, self.hands.1);
         out.push(u8::from(self.on_fire));
         out.extend(self.admin_overrides.map(u8::from));
+        self.self_cheats.write(&mut out);
         out
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Self, DecodeError> {
         let mut reader = Reader::new(bytes);
         let version = reader.u8()?;
-        if !(1..=5).contains(&version) {
+        if !(1..=6).contains(&version) {
             return Err(DecodeError::BadItem("unsupported player record version"));
         }
         let position = (reader.f32()?, reader.f32()?, reader.f32()?);
@@ -1104,8 +1107,24 @@ impl SavedProfile {
                 };
             }
         }
+        let mut self_cheats = crate::join::PlayerCheats::default();
+        if version >= 6 {
+            let count = reader.i32()?;
+            if !(0..=self_cheats.0.len() as i32).contains(&count) {
+                return Err(DecodeError::BadItem("invalid saved cheat count"));
+            }
+            for &id in reader.take(count as usize)? {
+                let flag = self_cheats.0.get_mut(usize::from(id))
+                    .ok_or(DecodeError::BadItem("unknown saved cheat"))?;
+                if *flag {
+                    return Err(DecodeError::BadItem("duplicate saved cheat"));
+                }
+                *flag = true;
+            }
+        }
         reader.finish()?;
         Ok(Self {
+            self_cheats,
             admin_overrides,
             position,
             hands,
@@ -1173,6 +1192,36 @@ pub fn medical_view(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn saved_cheats_preserve_legacy_profiles_and_validate_ordinals() {
+        let mut profile = SavedProfile {
+            self_cheats: Default::default(),
+            admin_overrides: [true, false, false],
+            position: (0.0, 0.0, 0.0),
+            hands: (-1, -1),
+            on_fire: false,
+            descriptor: vec![],
+            visual: vec![],
+            condition: Condition::default(),
+        };
+        let mut legacy = profile.encode();
+        legacy[0] = 5;
+        legacy.truncate(legacy.len() - 4);
+        let original = SavedProfile::decode(&legacy).unwrap();
+        assert_eq!(original.self_cheats, Default::default());
+        assert_eq!(original.admin_overrides, profile.admin_overrides);
+        profile.self_cheats.0[0] = true;
+        profile.self_cheats.0[24] = true;
+        let mut bytes = profile.encode();
+        assert_eq!(SavedProfile::decode(&bytes).unwrap().self_cheats, profile.self_cheats);
+        for invalid in [0, 25, 255] {
+            *bytes.last_mut().unwrap() = invalid;
+            assert!(SavedProfile::decode(&bytes).is_err());
+        }
+        bytes.pop();
+        assert!(SavedProfile::decode(&bytes).is_err());
+    }
+
     #[test]
     fn zombie_kill_credit_extends_existing_saved_conditions() {
         let mut condition = Condition::default();

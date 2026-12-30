@@ -20,7 +20,7 @@ Under the conditions described in section 2.1, redistribution must not make Proj
 
 ### Bundled game data
 
-The following groups contain 20,873 unmodified files from the Project Zomboid
+The following groups contain 20,876 unmodified files from the Project Zomboid
 42.23.0 client. The path after `assets/` is relative to the original `media/`
 directory. The same files accompany the server downloads. See the [complete
 path and SHA-256 inventory](notices/game-files.sha256). Original attribution
@@ -34,7 +34,7 @@ the executable. Players need their own copy of the game.
 | `assets/clothing` | 1,797 | Outfits and clothing definitions |
 | `assets/fileGuidTable.xml` | 1 | File identifiers |
 | `assets/hairStyles` | 2 | Character appearance |
-| `assets/lua` | 531 | Game data, presets, scripts and translations |
+| `assets/lua` | 534 | Game data, presets, scripts and translations |
 | `assets/maps` | 17,145 | World cells, map data, images and spawn regions |
 | `assets/profanity` | 10 | Language filters |
 | `assets/radio` | 1 | Radio data |

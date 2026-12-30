@@ -799,9 +799,16 @@ mod persistence_tests {
             type_index: nec_proto::lifecycle::DEAD_BODY_TYPE,
         });
         game.zombies.insert(raised.clone());
+        let mut awakened = raised.clone();
+        awakened.id = 1;
+        awakened.reanimated_body.as_mut().unwrap().id = 22;
+        game.zombies.insert(awakened.clone());
+        game.zombies.zombie_mut(1).unwrap().reanimated_player = false;
         assert_eq!(game.restore_ordinary_zombies(), Ok(1));
         assert_eq!(game.zombies.packet(0), Some(&raised));
-        assert_eq!(game.zombies.ordinary_identity(1), Some(identity));
+        assert_eq!(game.zombies.packet(1), Some(&awakened));
+        assert!(!game.zombies.zombie(1).unwrap().reanimated_player);
+        assert_eq!(game.zombies.ordinary_identity(2), Some(identity));
         assert!(game.restore_ordinary_zombies().is_err());
     }
 

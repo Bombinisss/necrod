@@ -327,8 +327,14 @@ impl Game {
         let Some(Argument::Text(original_sprite)) = Argument::named(args, "origSpriteName") else {
             return Err("missing original moveable sprite");
         };
-        let Some(Argument::Text(direction)) = Argument::named(args, "direction") else {
-            return Err("missing moveable facing");
+        let direction = match Argument::named(args, "direction") {
+            Some(Argument::Text(d)) => d.as_str(),
+            // The native cursor sends an explicit null for non-directional storage.
+            Some(Argument::Null) if self.map.as_ref().is_some_and(|map| {
+                map.tiles().moveable_by_name(original_sprite).is_some_and(|tile|
+                    tile.get("Facing").is_none() && tile.get("container").is_some())
+            }) => "W",
+            _ => return Err("missing moveable facing"),
         };
         let Some(Argument::Item(ContainerId::PlayerInventory { player }, item_id)) =
             Argument::named(args, "item")
@@ -336,7 +342,7 @@ impl Game {
             return Err("moveable must be in the main inventory");
         };
         if !self.wire_player_is(actor, *player)
-            || !matches!(direction.as_str(), "N" | "W" | "S" | "E")
+            || !matches!(direction, "N" | "W" | "S" | "E")
         {
             return Err("invalid moveable owner or facing");
         }
@@ -344,7 +350,7 @@ impl Game {
             at: (*x, *y, i32::from(*z)),
             item_id: *item_id,
             original_sprite: original_sprite.clone(),
-            direction: direction.clone(),
+            direction: direction.to_owned(),
             duration: 0,
         };
         let (_, _, _, _, duration) = self.fixture_placement_at(actor, &job)?;
@@ -357,7 +363,7 @@ impl Game {
         actor: i16,
         job: &FixturePlacement,
     ) -> Result<(i32, i16, f32, i16, i64), &'static str> {
-        let items = self.check_fixture_move_access(actor, job.at)?;
+        let items = self.check_moveable_cursor_access(actor, job.at)?;
         let hands = self.hands.get(&actor).copied().unwrap_or((-1, -1));
         let item = items
             .iter()
@@ -396,7 +402,8 @@ impl Game {
         let weight = picked_tile
             .pick_up_weight()
             .ok_or("fixture weight is unavailable")?;
-        let duration = self.fixture_move_duration(actor, &items, chosen, weight)?;
+        let built_storage = self.restore_storage(item, chosen, 0).is_some();
+        let duration = self.fixture_move_duration(actor, &items, chosen, weight, built_storage)?;
         let props = |sprite| tiles.moveable_by_id(sprite);
         let rows = self.object_rows(job.at);
         let sprites = site
@@ -405,6 +412,7 @@ impl Game {
             .copied()
             .chain(rows.iter().map(|row| row.sprite));
         if self.ordinary_furniture(chosen)
+            || built_storage
             || self.pillar_offset(chosen).is_some()
             || self.scarecrow_sprite(chosen)
         {
@@ -485,14 +493,46 @@ impl Game {
     pub(in crate::game) fn check_fixture_move_access(
         &mut self,
         actor: i16,
+        at: At,
+    ) -> Result<Vec<ItemRecord>, &'static str> {
+        self.check_fixture_reach(actor, at, 1)
+    }
+
+    // Only the moveable cursor skips adjacency. Other actions sharing the
+    // fixture inventory lookup (trees, grass, refrigeration) stay local.
+    pub(super) fn check_moveable_cursor_access(
+        &mut self,
+        actor: i16,
+        at: At,
+    ) -> Result<Vec<ItemRecord>, &'static str> {
+        let reach = self.moveable_cursor_reach(actor);
+        self.check_fixture_reach(actor, at, reach)
+    }
+
+    pub(super) fn moveable_cursor_reach(&self, actor: i16) -> u32 {
+        if self.player_movables_cheat(actor) {
+            u32::from(self.player_relevant_range(actor)) * 8
+        } else {
+            1
+        }
+    }
+
+    pub(in crate::game) fn within_fixture_reach(&self, actor: i16, (x, y, z): At, reach: u32) -> bool {
+        self.positions.get(&actor).is_some_and(|&(px, py, pz)| {
+            pz.floor() as i32 == z
+                && (px.floor() as i32).abs_diff(x) <= reach
+                && (py.floor() as i32).abs_diff(y) <= reach
+        })
+    }
+
+    fn check_fixture_reach(
+        &mut self,
+        actor: i16,
         (x, y, z): At,
+        reach: u32,
     ) -> Result<Vec<ItemRecord>, &'static str> {
         if self.dead.contains(&actor)
-            || !self.positions.get(&actor).is_some_and(|&(px, py, pz)| {
-                pz.floor() as i32 == z
-                    && (px.floor() as i32).abs_diff(x) <= 1
-                    && (py.floor() as i32).abs_diff(y) <= 1
-            })
+            || !self.within_fixture_reach(actor, (x, y, z), reach)
             || !self.services.house_container_allowed(
                 actor,
                 &ContainerId::Floor {
@@ -516,8 +556,12 @@ impl Game {
         items: &[ItemRecord],
         sprite: i32,
         raw_weight: f32,
+        built_storage: bool,
     ) -> Result<i64, &'static str> {
-        if self.ordinary_furniture(sprite)
+        if self.player_movables_cheat(actor) {
+            return Ok(DURATION_UNIT_MS);
+        }
+        if built_storage || self.ordinary_furniture(sprite)
             || self.wheel_recipe(sprite).is_some()
             || self.pillar_offset(sprite).is_some()
             || self.scarecrow_sprite(sprite)
@@ -653,6 +697,9 @@ impl Game {
             max_health,
             form,
         };
+        let object = self.own_inventory_item(
+            actor, &ContainerId::PlayerInventory { player: actor }, job.item_id,
+        ).and_then(|item| self.restore_storage(&item, sprite, id)).unwrap_or(object);
         let consumed = ItemEdit {
             container: ContainerId::PlayerInventory { player: actor },
             remove: Some(job.item_id),
@@ -713,9 +760,10 @@ impl Game {
         job: &FixturePickup,
         rotating: bool,
     ) -> Result<(i16, bool, i64), &'static str> {
-        let items = self.check_fixture_move_access(actor, job.at)?;
+        let items = self.check_moveable_cursor_access(actor, job.at)?;
         let map = self.map.as_ref().ok_or("world is unavailable")?;
         let tiles = map.tiles();
+        let mut built_storage = false;
         let (sprite, item_registry) = match job.source {
             FixturePickupSource::Placed(durable) => {
                 let (_, row) = self
@@ -739,6 +787,10 @@ impl Game {
                             None
                         }
                     Form::Furniture { .. } | Form::Pillar(_) => None,
+                    Form::Thumpable { .. } if self.movable_storage(row, row.sprite) => {
+                        built_storage = true;
+                        None
+                    }
                     Form::Fixture {
                         class: CLASS_MANNEQUIN,
                         ..
@@ -788,7 +840,7 @@ impl Game {
         if laundry && tile.get("PickUpTool") != Some("Electrician") {
             return Err("target is not a movable laundry appliance");
         }
-        let furniture = self.ordinary_furniture(sprite) || self.wheel_recipe(sprite).is_some();
+        let furniture = built_storage || self.ordinary_furniture(sprite) || self.wheel_recipe(sprite).is_some();
         if furniture && tile.get("IsTable").is_some() {
             let at = job.at;
             let site = map.square(at.0, at.1, at.2).ok_or("missing furniture square")?;
@@ -823,8 +875,8 @@ impl Game {
         let weight = tile
             .pick_up_weight()
             .ok_or("fixture weight is unavailable")?;
-        let can_break = tile.get("CanBreak").is_some();
-        let duration = self.fixture_move_duration(actor, &items, sprite, weight)?;
+        let can_break = tile.get("CanBreak").is_some() && !self.player_movables_cheat(actor);
+        let duration = self.fixture_move_duration(actor, &items, sprite, weight, built_storage)?;
         if laundry || (furniture && tiles.containers_of(sprite).is_some()) {
             let (x, y, z) = job.at;
             let empty = match job.source {
@@ -841,7 +893,7 @@ impl Game {
                             .all(|container| container.explored && container.items.is_empty())
                     }),
             };
-            if !empty {
+            if !empty && !(built_storage && !rotating && self.player_movables_cheat(actor)) {
                 return Err("open and empty the container first");
             }
         }
@@ -853,7 +905,7 @@ impl Game {
         }) {
             return Err("furniture is occupied");
         }
-        if !rotating && (laundry || furniture) {
+        if !rotating && (laundry || furniture) && !self.player_movables_cheat(actor) {
             let capacity = self
                 .inventory
                 .player_inventory(actor)
@@ -918,6 +970,16 @@ impl Game {
         }
         let mut drops = Vec::new();
         let mut edits = Vec::new();
+        if let Some((_, row)) = self.dynamic_object(job.at, i32::from(job.index))
+            .filter(|(_, row)| self.movable_storage(row, row.sprite))
+        {
+            // Stock silently loses contents on privileged pickup. Use the same
+            // atomic floor transfer as demolition, including unchanged item IDs.
+            drops = self.topology_contents(&row.clone()).map_err(Reject::Unsupported)?;
+            if !drops.is_empty() && !self.player_movables_cheat(actor) {
+                return Err(Reject::Unsupported("empty the container first"));
+            }
+        }
         if can_break && rng.below(100) < 25 {
             for _ in 0..rng.below(4) {
                 if rng.below(101) < 10 {
@@ -939,6 +1001,10 @@ impl Game {
             let item = picked_up_moveable(registry, id, &job.sprite, tile)
                 .ok_or(Reject::Unsupported("invalid moveable metadata"))?;
             let item = match self.dynamic_object(job.at, i32::from(job.index)) {
+                Some((_, row)) if self.movable_storage(row, row.sprite) => {
+                    item.with_mod_data(&row.storage_mod_data(None))
+                        .ok_or(Reject::Unsupported("cannot pack storage"))?
+                }
                 Some((
                     _,
                     Object {
@@ -1084,7 +1150,13 @@ impl Game {
     ) -> Result<AuthoredRemoval, Reject> {
         let (x, y, z) = at;
         let mut writes = self.shift_plumbing_connections(at, sprites, live_index as usize);
-        writes.push(nec_game::object_state::remove_authored_object_state(at, live_index));
+        if self.topology.editor_tiles.contains_key(&at)
+            && self.map.as_ref().is_some_and(|map| map.tiles().containers_of(sprite).is_some())
+        {
+            writes.extend(self.inventory.map_object_burn_writes(at, live_index));
+        } else {
+            writes.push(nec_game::object_state::remove_authored_object_state(at, live_index));
+        }
         let laundry = self.reindex_authored_laundry(at, live_index);
         writes.extend(
             laundry
@@ -1169,6 +1241,7 @@ mod tests {
             arguments.push(1);
             put_utf(&mut arguments, name);
             match value {
+                Argument::Null => arguments.push(27),
                 Argument::Text(text) => {
                     arguments.push(1);
                     put_utf(&mut arguments, text);
@@ -1204,6 +1277,56 @@ mod tests {
             lock: None,
             health: None,
         }
+    }
+
+    #[test]
+    fn moveable_cheat_rechecks_capability_and_keeps_unrelated_interactions_local() {
+        let assets = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets");
+        let data = nec_game::GameData::load(&assets, "Muldraugh, KY").unwrap();
+        let mut game = Game::new(data.inventory(Box::new(MemoryStore::new()), 82));
+        game.set_world(data.world.clone());
+        game.console_command("adduser medic necrod-fixture");
+        let login = nec_proto::Login {
+            username: "medic".into(),
+            password: crate::game::services::FIXTURE_VERIFIER.into(),
+            client_version: "42.23.0".into(),
+            auth_type: 1,
+        };
+        game.login_account(1, "127.0.0.1".parse().unwrap(), &login).unwrap();
+        game.prepare_character(1, "medic", 0, &[], &[], &[]).unwrap();
+        game.player_ready(1, (10640.5, 9463.5, 0.));
+        game.mark_services_joined(1);
+        let root = ContainerId::PlayerInventory { player: 1 };
+        let registry = game.inventory.catalog().lookup("Base.Mov_PlasticChair").unwrap();
+        let chair = game.inventory.build_item(registry, 77).unwrap();
+        let job = FixturePlacement {
+            at: (10644, 9463, 0), item_id: chair.id(),
+            original_sprite: chair.moveable().unwrap().world_sprite,
+            direction: "S".into(), duration: 20,
+        };
+        game.inventory.insert_item(&root, chair.clone()).unwrap();
+        let request = |game: &mut Game| {
+            game.on_role_packet(1, PacketType::Cheats, &[0, 0, 0, 0, 0, 1, 12]);
+        };
+        request(&mut game);
+        assert!(game.fixture_placement_at(1, &job).is_err());
+        game.console_command("setrole medic admin");
+        assert!(game.fixture_placement_at(1, &job).is_err());
+        request(&mut game);
+        assert!(game.player_movables_cheat(1));
+        assert_eq!(game.fixture_placement_at(1, &job).unwrap().4, 20);
+        assert!(game.check_fixture_move_access(1, job.at).is_err());
+        assert!(game.check_moveable_cursor_access(1, (10644, 9463, 1)).is_err());
+        assert!(game.check_moveable_cursor_access(1, (11644, 9463, 0)).is_err());
+        let washer = data.world.square(10775, 10134, 0).unwrap().sprites.iter().copied()
+            .find(|&sprite| game.moveable_laundry(sprite).is_some()).unwrap();
+        assert_eq!(game.fixture_move_duration(1, &[], washer, 300., false).unwrap(), 20);
+        game.console_command("setrole medic user");
+        assert!(!game.player_movables_cheat(1));
+        assert!(game.fixture_move_duration(1, &[], washer, 300., false).is_err());
+        assert!(game.finish_fixture_placement(1, job.clone()).is_err());
+        assert!(game.object_rows(job.at).is_empty());
+        assert_eq!(game.inventory.items_in(&root).unwrap(), [chair]);
     }
 
     #[test]
@@ -1803,6 +1926,95 @@ mod tests {
             assert_eq!(items.len(), 1);
             assert_eq!(items[0].moveable().unwrap().world_sprite, anchor);
         }
+    }
+
+    #[test]
+    fn built_storage_pickup_rechecks_permission_and_preserves_every_item() {
+        let assets = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets");
+        let data = nec_game::GameData::load(&assets, "Muldraugh, KY").unwrap();
+        let (store, fail) = store_with_failure_injection(Box::new(MemoryStore::new()));
+        let mut game = Game::new(data.inventory(store, 82));
+        game.set_world(data.world.clone());
+        game.load_topology(Some(&assets)).unwrap();
+        game.console_command("adduser mover necrod-fixture");
+        let login = nec_proto::Login {
+            username: "mover".into(),
+            password: crate::game::services::FIXTURE_VERIFIER.into(),
+            client_version: "42.23.0".into(),
+            auth_type: 1,
+        };
+        game.login_account(1, "127.0.0.1".parse().unwrap(), &login).unwrap();
+        game.prepare_character(1, "mover", 0, &[], &[], &[]).unwrap();
+        game.player_ready(1, (10636.5, 9465.5, 0.));
+        game.mark_services_joined(1);
+        let root = ContainerId::PlayerInventory { player: 1 };
+        let registry = game.inventory.catalog().lookup("Base.Moveable").unwrap();
+        let tile = data.world.tiles().moveable_by_name("carpentry_01_19").unwrap();
+        let mut params = nec_proto::classes::LuaTable::default();
+        params.insert_str("name", "Wood_Crate_Lvl1");
+        params.insert_num("health", 0.);
+        params.insert_num("maxHealth", 0.);
+        params.insert_bool("canBeLockedByPadlock", true);
+        let item = picked_up_moveable(registry, 953, "carpentry_01_19", tile)
+            .unwrap().with_mod_data(&params).unwrap();
+        let metal = data.world.tiles().sprite_id("constructedobjects_01_45").unwrap();
+        assert!(game.restore_storage(&item, metal, 1).is_none());
+        let at = (10637, 9465, 0);
+        game.inventory.insert_item(&root, item).unwrap();
+        let place = |id| request("ISMoveablesAction", &[
+            ("mode", Argument::Text("place".into())),
+            ("origSpriteName", Argument::Text("carpentry_01_19".into())),
+            ("square", Argument::Square(at.0, at.1, 0)),
+            ("item", Argument::Item(root.clone(), id)),
+            ("direction", Argument::Null),
+        ]);
+        let FixtureMove::Place(job) = game.prepare_fixture_move(1, &place(953)).unwrap() else { panic!() };
+        game.finish_fixture_placement(1, job).unwrap();
+        let row = game.object_rows(at)[0].clone();
+        let index = game.site(at).unwrap().dynamic_index(0) as i16;
+        let pickup = FixturePickup {
+            at, index, source: FixturePickupSource::Placed(row.id),
+            sprite: "carpentry_01_19".into(), duration: 20,
+        };
+        let storage = ContainerId::ObjectContainer { x: at.0, y: at.1, z: 0, index, container_index: 0 };
+        let floor = ContainerId::Floor { x: at.0, y: at.1, z: 0, squares: vec![] };
+        let pencil = game.inventory.catalog().lookup("Base.Pencil").unwrap();
+        let original = game.inventory.build_item(pencil, 652).unwrap();
+        game.inventory.insert_item(&storage, original.clone()).unwrap();
+        let enable = |g: &mut Game| {
+            g.console_command("setrole mover admin");
+            g.on_role_packet(1, PacketType::Cheats, &[0, 0, 0, 0, 0, 1, 12]);
+        };
+        assert!(game.check_fixture_target(1, &pickup, false).is_err());
+        enable(&mut game);
+        assert_eq!(game.check_fixture_target(1, &pickup, false).unwrap().2, 20);
+        assert!(game.check_fixture_target(1, &pickup, true).is_err());
+        let mut locked = row.clone();
+        if let Form::Thumpable { lock_code, .. } = &mut locked.form { *lock_code = 1234; }
+        assert!(!game.movable_storage(&locked, row.sprite));
+        game.console_command("setrole mover user");
+        assert!(game.finish_fixture_pickup(1, pickup.clone()).is_err());
+        enable(&mut game);
+        fail();
+        assert!(game.finish_fixture_pickup(1, pickup.clone()).is_err());
+        assert_eq!(game.inventory.items_in(&storage).unwrap(), vec![original.clone()]);
+        assert!(game.inventory.items_in(&floor).unwrap().is_empty());
+        game.finish_fixture_pickup(1, pickup.clone()).unwrap();
+        assert!(game.finish_fixture_pickup(1, pickup).is_err());
+        assert!(game.inventory.built_contents(row.id).is_none());
+        assert_eq!(game.inventory.items_in(&floor).unwrap(), vec![original.clone()]);
+        let packed = game.inventory.items_in(&root).unwrap().into_iter()
+            .find(|i| i.registry_id() == registry).unwrap();
+        let FixtureMove::Place(job) = game.prepare_fixture_move(1, &place(packed.id())).unwrap() else { panic!() };
+        game.finish_fixture_placement(1, job).unwrap();
+        let mut restored = Game::new(game.inventory);
+        restored.set_world(data.world.clone());
+        restored.load_topology(Some(&assets)).unwrap();
+        let new = &restored.object_rows(at)[0];
+        assert_eq!((new.health, new.max_health), (0, 0));
+        assert_eq!(new.container(), Some(("crate".into(), 40)));
+        assert!(restored.inventory.items_in(&storage).unwrap().is_empty());
+        assert_eq!(restored.inventory.items_in(&floor).unwrap(), vec![original]);
     }
 
     #[test]

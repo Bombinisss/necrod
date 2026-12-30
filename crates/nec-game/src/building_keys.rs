@@ -97,6 +97,7 @@ pub struct KeyNames {
     restaurants: Vec<String>,
     restaurant_substrings: Vec<String>,
     translations: HashMap<String, String>,
+    vehicle_names: HashMap<String, String>,
     key_label: Option<String>,
 }
 
@@ -137,11 +138,19 @@ impl KeyNames {
             target.push(room.to_owned());
         }
         for (key, text) in texts {
+            if let Some(model) = key.strip_prefix("IGUI_VehicleName") {
+                names.vehicle_names.insert(model.to_owned(), text);
+                continue;
+            }
             if let Some(category) = key.strip_prefix("IGUI_").and_then(|k| k.strip_suffix("Key")) {
                 names.translations.insert(category.to_owned(), text);
             }
         }
         names
+    }
+
+    pub fn vehicle_name(&self, model: &str) -> Option<&str> {
+        self.vehicle_names.get(model).map(String::as_str)
     }
 
     pub fn for_room(&self, building: &[&str], room: &str) -> Option<String> {
@@ -204,7 +213,7 @@ pub fn lock_id(store: &mut dyn Store, building: BuildingId, seed: u64) -> io::Re
 }
 
 /// A map-loot roll must commit the new lock together with its first key.
-pub(crate) fn plan_lock(store: &dyn Store, building: BuildingId, seed: u64)
+pub fn plan_lock(store: &dyn Store, building: BuildingId, seed: u64)
     -> io::Result<(i32, Option<nec_persist::StoreWrite>)> {
     let name = format!(
         "building-lock/{}/{}/{}",

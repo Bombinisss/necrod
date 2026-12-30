@@ -79,7 +79,8 @@ impl Game {
     pub(super) fn region_dynamic_flags(&self, rows: &[Object]) -> u16 {
         let Some(map) = &self.map else { return 0 };
         rows.iter().fold(0, |flags, row| {
-            if row.name == "BurntRubble" {
+            if row.name == "BurntRubble" || (matches!(row.form, Form::Furniture { storage: None })
+                && map.tiles().sprite_id(&row.name) == Some(row.sprite)) {
                 return flags | map.tiles().region_properties(row.sprite);
             }
             let Form::Thumpable {

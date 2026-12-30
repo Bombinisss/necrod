@@ -310,6 +310,9 @@ pub fn encode_equip(player: i16, primary: Option<&[u8]>, secondary: Secondary<'_
 #[derive(Debug, Clone, PartialEq)]
 pub struct WornGarment {
     pub item_id: i32,
+    /// The live slot still displays an instance removed by the item editor.
+    /// Session-only: never encoded in SyncClothing or rebound on next load.
+    pub detached: bool,
     /// The item's full type, `Base.Belt`.
     pub item_type: String,
     pub location: String,
@@ -607,6 +610,7 @@ mod tests {
     fn sync_clothing_is_a_counted_list_of_garments_each_ending_in_a_zero_patch_count() {
         let garment = WornGarment {
             item_id: 5,
+            detached: false,
             item_type: "Base.Belt".to_owned(),
             location: "Belt".to_owned(),
             texture_choice: 1,

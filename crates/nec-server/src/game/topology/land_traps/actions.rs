@@ -1,11 +1,10 @@
-use super::{position_square, At, Form, Game, LandTrap, Target};
+use super::{At, Form, Game, LandTrap, Target};
 use crate::game::{
-    animals::trapping::{scale_catch_food, Grant, Release},
+    animals::trapping::{scale_catch_food, Grant},
     farming::argument_square,
     medical::{consumption::scale_food_remainder, evolved::effective_hunger},
 };
 use nec_game::{inventory::ItemEdit, loot::Rng};
-use nec_persist::StoreWrite;
 use nec_proto::{
     inventory::ContainerId,
     item::ItemRecord,
@@ -233,8 +232,9 @@ impl Game {
                     self.award_xp(actor, &mut body.condition, "Trapping", xp);
                     updated_body = Some(body);
                 }
+                let heavy = self.heavy_hand_items(actor);
                 floor_drops =
-                    self.stage_trap_hand_drops(actor, &mut edits, &mut writes, &mut releases)?;
+                    self.stage_heavy_hand_drops(actor, heavy, &mut edits, &mut writes, &mut releases)?;
                 trap.clear_catch();
                 rows[offset].sprite = trap.open_sprite_id;
                 sprite = Some(trap.open_sprite_id);
@@ -357,84 +357,6 @@ impl Game {
         };
         Ok((edit, None, (size as f32 / 3.0).max(3.0)))
     }
-
-    pub(in crate::game) fn heavy_hand_items(&mut self, actor: i16) -> Vec<ItemRecord> {
-        let root = ContainerId::PlayerInventory { player: actor };
-        let (primary, secondary) = self.hands.get(&actor).copied().unwrap_or((-1, -1));
-        let mut drops = Vec::new();
-        for id in [Some(primary), (secondary != primary).then_some(secondary)]
-            .into_iter()
-            .flatten()
-            .filter(|id| *id >= 0)
-        {
-            let Some(item) = self.own_inventory_item(actor, &root, id) else {
-                continue;
-            };
-            let heavy = self
-                .inventory
-                .catalog()
-                .info(item.registry_id())
-                .is_some_and(|info| {
-                    matches!(
-                        info.full_type.as_str(),
-                        "Base.Animal"
-                            | "Base.CorpseAnimal"
-                            | "Base.CorpseMale"
-                            | "Base.CorpseFemale"
-                            | "Base.Generator"
-                    ) || info.script.tags.iter().any(|tag| tag == "base:heavyitem")
-                });
-            if heavy {
-                drops.push(item);
-            }
-        }
-        drops
-    }
-
-    fn stage_trap_hand_drops(
-        &mut self,
-        actor: i16,
-        edits: &mut Vec<ItemEdit>,
-        writes: &mut Vec<StoreWrite>,
-        releases: &mut Vec<Release>,
-    ) -> Result<Option<(At, usize, Vec<ItemRecord>)>, &'static str> {
-        let &(x, y, z) = self
-            .positions
-            .get(&actor)
-            .ok_or("missing trapper position")?;
-        let square = position_square([x, y, z]).ok_or("invalid trapper position")?;
-        let root = ContainerId::PlayerInventory { player: actor };
-        let mut drops = Vec::new();
-        for item in self.heavy_hand_items(actor) {
-            let id = item.id();
-            edits.push(ItemEdit {
-                container: root.clone(),
-                remove: Some(id),
-                insert: None,
-            });
-            if let Some(release) = self.stage_caught_animal_release(actor, square, &item)? {
-                writes.push(release.write.clone());
-                releases.push(release);
-            } else {
-                drops.push(item);
-            }
-        }
-        if drops.is_empty() {
-            return Ok(None);
-        }
-        let base = self
-            .site(square)
-            .ok_or("missing heavy item drop square")?
-            .sprites
-            .len();
-        let first = self.append_topology_drops(
-            square,
-            base + self.object_rows(square).len(),
-            &drops,
-            edits,
-        )?;
-        Ok(Some((square, first, drops)))
-    }
 }
 
 #[cfg(test)]
@@ -483,11 +405,11 @@ mod tests {
             due: 0,
             material_sources: Vec::new(),
             entity_recipe: false,
-            land_trap: Some(Placement {
+            special: Some(crate::game::topology::SpecialBuild::Trap(Placement {
                 container: root.clone(),
                 item: 21,
                 trap_type: "Base.TrapStick".into(),
-            }),
+            })),
         })
         .unwrap();
         let object = game.object_rows(at)[0].id;
@@ -661,11 +583,11 @@ mod tests {
             due: 0,
             material_sources: Vec::new(),
             entity_recipe: false,
-            land_trap: Some(Placement {
+            special: Some(crate::game::topology::SpecialBuild::Trap(Placement {
                 container: root.clone(),
                 item,
                 trap_type: crate_type.to_owned(),
-            }),
+            })),
         };
         game.finish_build(&build(21)).unwrap();
         assert!(game.finish_build(&build(22)).is_err());

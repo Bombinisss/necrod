@@ -327,6 +327,19 @@ impl Game {
         }
         let square = self.site(at)?;
         let live = usize::try_from(object.index).ok()?;
+        let (fixture, kind) = self.fire_fixture_at(at, &square, live)?;
+        if !matches!(kind, Kind::Fireplace { .. }) {
+            let actor_at = self.fire_actor_square(actor)?;
+            if actor_at.2 != at.2 || !self.heat_line_clear(actor_at, at) {
+                return None;
+            }
+        }
+        Some(fixture)
+    }
+
+    fn fire_fixture_at(
+        &self, at: At, square: &nec_world::ChunkSquare, live: usize,
+    ) -> Option<(Fixture, Kind)> {
         let (index, sprite) = if let Some(local) = square.dynamic_slot(live) {
             let row = self.object_rows(at).get(local)?;
             if (row.name != "Trash" && !row.is_built_fireplace()) || self.authored_fire_kind(row.sprite)?.is_propane() {
@@ -336,14 +349,27 @@ impl Game {
         } else {
             (square.legacy_object_index(live), *square.sprites.get(live)?)
         };
-        let kind = self.authored_fire_kind(sprite)?;
-        if !matches!(kind, Kind::Fireplace { .. }) {
-            let actor_at = self.fire_actor_square(actor)?;
-            if actor_at.2 != at.2 || !self.heat_line_clear(actor_at, at) {
-                return None;
-            }
-        }
-        Some((at, index, sprite))
+        Some(((at, index, sprite), self.authored_fire_kind(sprite)?))
+    }
+
+    pub(super) fn set_editor_fixture_fuel(
+        &mut self, at: At, fireplace: bool, fuel: i32,
+    ) -> Option<()> {
+        // ClientCommands.lua addresses the first object of the specified class,
+        // not an arbitrary index supplied by the editor.
+        let square = self.site(at)?;
+        let count = square.authored_len() + self.object_rows(at).len();
+        let (index, fixture, kind) = (0..count).find_map(|live| {
+            let (fixture, kind) = self.fire_fixture_at(at, &square, live)?;
+            (matches!(kind, Kind::Fireplace { .. }) == fireplace)
+                .then_some((i16::try_from(live).ok()?, fixture, kind))
+        })?;
+        let mut state = self.authored_fire_state(fixture, kind);
+        state.fuel = fuel;
+        self.inventory.commit_item_edits(&[], vec![write_state(fixture, kind, state)]).ok()?;
+        self.fires.authored.fixtures.insert(fixture, state);
+        self.announce_authored_fire(at, index, kind, state);
+        Some(())
     }
 
     fn authored_fire_live_index(&self, (at, authored_index, sprite): Fixture) -> Option<i16> {
@@ -1128,6 +1154,98 @@ mod tests {
         game.on_net_timed_action("127.0.0.1:16261".parse().unwrap(), 1, &packet);
     }
 
+    #[test]
+    fn editor_fuel_permissions_fixture_identity_and_failure() {
+        use super::super::{Campfire, CAMP_SYSTEM};
+        use nec_game::fixtures::store_with_failure_injection;
+        use nec_proto::table::{Command, Value};
+
+        let media = nec_game::find_media_dir().unwrap();
+        let data = nec_game::GameData::load(&media, "Muldraugh, KY").unwrap();
+        let (store, fail) = store_with_failure_injection(Box::new(nec_persist::MemoryStore::new()));
+        let mut game = Game::new(data.inventory(store, 42));
+        game.set_world(data.world.clone());
+        game.load_topology(Some(&media)).unwrap();
+        game.load_fires("").unwrap();
+        game.setup_m7_options("", None, None).unwrap();
+        game.load_services().unwrap();
+        let login = nec_proto::Login {
+            username: "fireuser".into(),
+            password: crate::game::services::FIXTURE_VERIFIER.into(),
+            client_version: "42.23.0".into(),
+            auth_type: 1,
+        };
+        game.login_account(0, std::net::Ipv4Addr::LOCALHOST.into(), &login).unwrap();
+        game.prepare_character(0, "fireuser", 0, &[], &[], &[]).unwrap();
+        game.mark_services_joined(0);
+        game.slots.insert(0, 0);
+
+        // Native 42.23.0 setFuel requests from 20261229-184334-stock3-restart.
+        let decode = |hex: &str| (0..hex.len()).step_by(2)
+            .map(|i| u8::from_str_radix(&hex[i..i+2],16).unwrap()).collect::<Vec<_>>();
+        let fp = decode("00000966697265706c61636500077365744675656c0100000004000001780140c50d8000000000000001790140c26180000000000000017a0100000000000000000000076675656c416d74014051800000000000");
+        let bbq = decode("00000362627100077365744675656c0100000004000001780140c4c30000000000000001790140c40680000000000000017a0100000000000000000000076675656c416d74014051800000000000");
+        let saved = |g: &Game, at: At| g.fires.authored.fixtures.iter()
+            .find_map(|(&(site, _, _), s)| (site == at).then_some(s.fuel));
+        let hearth = (10779, 9411, 0);
+        let grill = (10630, 10253, 0);
+        game.positions.insert(0, (10778., 9412., 0.));
+        game.on_client_command(0, &fp);
+        assert_eq!(saved(&game, hearth), None);
+        game.console_command("setrole fireuser admin");
+        game.on_client_command(0, &bbq);
+        assert_eq!(saved(&game, grill), None);
+        fail();
+        game.on_client_command(0, &fp);
+        assert_eq!(saved(&game, hearth), None);
+        let mut invalid = Command::decode(&fp).unwrap();
+        invalid.module = "bbq".into();
+        assert_eq!(game.editor_fuel(0, &invalid), None);
+        invalid.module = "fireplace".into();
+        for bad in [101., -1., f64::NAN, f64::INFINITY] {
+            invalid.args[3].1 = Value::Number(bad);
+            assert_eq!(game.editor_fuel(0, &invalid), None);
+        }
+        game.on_client_command(0, &fp);
+        assert_eq!(saved(&game, hearth), Some(70));
+        game.positions.insert(0, (10630., 10252., 0.));
+        game.on_client_command(0, &bbq);
+        assert_eq!(saved(&game, grill), Some(70));
+        game.fires.authored.fixtures.clear();
+        game.load_fires("").unwrap();
+        assert_eq!(saved(&game, hearth), Some(70));
+        assert_eq!(saved(&game, grill), Some(70));
+
+        let at = (10760, 9423, 0);
+        game.positions.insert(0, (10760., 9424., 0.));
+        let camp = Campfire {
+            id: 201, fuel: 72., lit: true, update: game.world_age,
+            flame: None, flame_started: None,
+        };
+        game.commit_camp(at, Some(camp), &[]).unwrap();
+        let global = |fuel| {
+            let mut request = Command::decode(&fp).unwrap();
+            request.module = CAMP_SYSTEM.into();
+            request.args[0].1 = Value::Number(at.0.into());
+            request.args[1].1 = Value::Number(at.1.into());
+            request.args[3].1 = Value::Number(fuel);
+            let mut bytes = vec![0, 2];
+            bytes.extend(request.encode_server());
+            bytes
+        };
+        game.on_global_objects(0, &global(32.5));
+        assert_eq!(game.fires.campfires[&at].fuel, 32.5);
+        assert!(game.fires.campfires[&at].lit);
+        fail();
+        game.on_global_objects(0, &global(0.));
+        assert!(game.fires.campfires[&at].lit);
+        game.on_global_objects(0, &global(0.));
+        assert!(!game.fires.campfires[&at].lit);
+        game.console_command("setrole fireuser user");
+        game.on_global_objects(0, &global(99.));
+        assert_eq!(game.fires.campfires[&at].fuel, 0.);
+    }
+
     fn grill_game(at: At, sprite: i32) -> (Game, ObjectRef, Fixture, Kind) {
         let media = nec_game::find_media_dir().expect("grill requires installed assets");
         let data = nec_game::GameData::load(&media, "Muldraugh, KY").unwrap();
@@ -1208,6 +1326,53 @@ mod tests {
         assert!(state.lit);
         assert_eq!(state.fuel, before);
         assert!((read(&mut game) - 0.4).abs() < 0.00001);
+    }
+
+    #[test]
+    fn instant_kindling_finishes_before_the_first_event_and_reset_restores_the_timer() {
+        use crate::game::Effect;
+
+        let (mut game, object, fixture, kind) = grill_game((10779, 9411, 0), 166_912);
+        game.setup_m7_options("", None, None).unwrap();
+        game.load_services().unwrap();
+        let login = nec_proto::Login {
+            username: "fireuser".into(),
+            password: crate::game::services::FIXTURE_VERIFIER.into(),
+            client_version: "42.23.0".into(),
+            auth_type: 1,
+        };
+        game.login_account(1, std::net::Ipv4Addr::LOCALHOST.into(), &login).unwrap();
+        game.mark_services_joined(1);
+        game.positions.insert(1, (10779.5, 9412.5, 0.0));
+        let bag = ContainerId::PlayerInventory { player: 1 };
+        let log = seed(&mut game, &bag, "Base.Log");
+        let plank = seed(&mut game, &bag, "Base.PercedWood");
+        let stick = seed(&mut game, &bag, "Base.TreeBranch2");
+        let items = [("plank", plank), ("item", stick)];
+        act(&mut game, 1, "ISBBQAddFuel", object, &[("item", log)]);
+        game.console_command("setrole fireuser admin");
+        game.on_role_packet(1, nec_proto::PacketType::Cheats, &[0, 0, 0, 0, 0, 1, 13]);
+        assert!(game.instant_actions_enabled(1));
+        let original = game.authored_fire_state(fixture, kind);
+        request(&mut game, 2, "ISBBQLightFromKindle", object, &items);
+        let Effect::Fire(job) = &game.timed[0].effect else { panic!() };
+        assert_eq!(job.duration, 20);
+        let end = game.timed[0].due_ms;
+        game.finish_after_animals(end - 1);
+        assert_eq!(game.timed.len(), 1);
+        game.finish_after_animals(end);
+        assert!(game.timed.is_empty());
+        assert_eq!(game.authored_fire_state(fixture, kind), original);
+        assert!(game.own_inventory_item(1, &bag, stick).is_some());
+        assert!(game.own_inventory_item(1, &bag, plank).is_some());
+
+        game.on_role_packet(1, nec_proto::PacketType::Cheats, &[0, 0, 0, 0, 0, 0]);
+        assert!(!game.instant_actions_enabled(1));
+        request(&mut game, 3, "ISBBQLightFromKindle", object, &items);
+        let Effect::Fire(job) = &game.timed[0].effect else { panic!() };
+        assert_eq!(job.duration, 30_000);
+        game.finish_after_animals(game.timed[0].due_ms);
+        assert_eq!(game.timed.len(), 1);
     }
 
     #[test]

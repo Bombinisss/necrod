@@ -9,6 +9,7 @@ pub(super) struct Needs {
     pub(super) meat_ratio: Option<f32>,
     pub(super) egg_size: Option<f32>,
     pub(super) small_eggs: bool,
+    pub(super) no_eggs: bool,
     pub(super) sterile: bool,
     pub(super) fertile: bool,
     pub(super) poor_fertility: bool,
@@ -28,7 +29,7 @@ pub(super) struct Needs {
     pub(super) milk_inc: Option<f32>,
     pub(super) poor_milk: bool,
     pub(super) no_milk: bool,
-    max_wool: Option<f32>,
+    pub(super) max_wool: Option<f32>,
     wool_inc: Option<f32>,
     poor_wool: bool,
     no_wool: bool,
@@ -74,6 +75,7 @@ impl Needs {
                     "dieatbirth" => needs.die_at_birth = true,
                     "skinny" => needs.skinny = true,
                     "smalleggs" => needs.small_eggs = true,
+                    "noeggs" => needs.no_eggs = true,
                     "dwarf" => needs.dwarf = true,
                     "highstress" => needs.high_stress = true,
                     "poormilk" => needs.poor_milk = true,
@@ -195,6 +197,7 @@ impl Game {
     // IsoHutch.updateAnimalHealthInside rolls once per owner update,
     // independently of the hourly recovery gate in AnimalData.updateHealth.
     pub(super) fn hutch_exposure(&mut self, record: &mut Record, elapsed: f32) {
+        if record.invincible { return; }
         let Place::Hutch(at) = record.place else { return };
         let dirt = if record.nesting.is_some() {
             self.hutch_nest_dirt(at)
@@ -333,8 +336,10 @@ impl Game {
             // IsoHutch updates health before hunger and thirst. AnimalData
             // performs the two operations in the opposite order elsewhere.
             let hungry_before = record.hunger > 0.8 || record.thirst > 0.8;
-            record.hunger = (record.hunger + hunger).clamp(0.0, 1.0);
-            record.thirst = (record.thirst + thirst).clamp(0.0, 1.0);
+            if !record.invincible {
+                record.hunger = (record.hunger + hunger).clamp(0.0, 1.0);
+                record.thirst = (record.thirst + thirst).clamp(0.0, 1.0);
+            }
             let now = record.updated.floor() + hour as f64;
             let days = record.age_days(now);
             let hungry = if floor.is_some() && observed {
@@ -346,10 +351,10 @@ impl Game {
             // AnimalData.checkOld instead uses the last 30% of total life.
             let old = species.geriatric_age > 0
                 && f64::from(days) > f64::from(genes.lifespan(species) - species.min_age) * 0.8;
-            if hungry {
+            if hungry && !record.invincible {
                 record.health -= change;
             }
-            if old {
+            if old && !record.invincible {
                 record.health -= loss(30.0);
             }
             if !old && !hungry && !dirty && !record.overfull(species, genes) && record.health < 1.0
@@ -387,7 +392,7 @@ impl Game {
                     (record.wool + wool_step).min(max_wool)
                 };
             }
-            if !species.juvenile && genes.geriatric_fraction(species, days) >= 0.95 {
+            if !record.invincible && !species.juvenile && genes.geriatric_fraction(species, days) >= 0.95 {
                 record.health -= 0.1;
                 if record.health <= 0.0 {
                     break;

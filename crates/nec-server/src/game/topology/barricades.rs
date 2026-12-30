@@ -247,6 +247,67 @@ impl Game {
             && row.sprite.rem_euclid(4) == edge).unwrap_or(0)
     }
 
+    // DebugContextMenu passes nil for both character and material. Do not
+    // grant XP, multiply health by skill or mint salvage on debug removal.
+    // Derive the side from the authoritative position, never client input.
+    pub(super) fn editor_barricade(
+        &mut self, actor: i16, opening: At, north: bool, action: &str, expected: i32,
+    ) -> Option<()> {
+        let &(x,y,_) = self.positions.get(&actor)?;
+        let opposite = if north { y < opening.1 as f32 } else { x < opening.0 as f32 };
+        let (at, direction) = aperture_sides(opening,north)[usize::from(opposite)];
+        if !self.house_interaction_allowed(actor,at.0,at.1) { return None; }
+        let site = self.site(at)?;
+        let mut rows = self.objects_on_site(at);
+        let found = self.barricade_on_side(at,direction).map(|(i,_)|i);
+        let local = found.unwrap_or_else(||self.barricade_slot(at,direction,&rows));
+        let mut row = if found.is_some() {
+            rows[local].clone()
+        } else {
+            Object {
+                id: self.next_object_id()?, sprite: 0, name: "Barricade".into(),
+                health: 0, max_health: match action {
+                    "WindowAddMetal" => 5000,
+                    "WindowAddMetalBar" => 3000,
+                    "WindowAddPlank" => 4000,
+                    _ => return None,
+                },
+                form: Form::Barricade { direction, planks: [0; 4], metal_health: 0, metal_bar_health: 0 },
+            }
+        };
+        let Form::Barricade { planks, metal_health, metal_bar_health, .. } = &mut row.form else { return None };
+        let current = if *metal_health > 0 { 5 } else if *metal_bar_health > 0 { 6 }
+            else { planks.iter().filter(|&&hp|hp>0).count() as i32 };
+        if current != expected { return None; }
+        match (action,current) {
+            ("WindowAddPlank",0..=3) => *planks.iter_mut().find(|hp| **hp==0)?=1000,
+            ("WindowRemovePlank",1..=4) => *planks.iter_mut().rev().find(|hp| **hp>0)?=0,
+            ("WindowAddMetal",0) => *metal_health=5000,
+            ("WindowRemoveMetal",5) => *metal_health=0,
+            ("WindowAddMetalBar",0) => *metal_bar_health=3000,
+            ("WindowRemoveMetalBar",6) => *metal_bar_health=0,
+            _ => return None,
+        }
+        self.refresh_barricade(&mut row);
+        if row.health == 0 {
+            rows.remove(local);
+        } else if found.is_some() {
+            rows[local]=row.clone();
+        } else {
+            rows.insert(local,row.clone());
+        }
+        self.commit_topology(at,rows,&[],Vec::new()).ok()?;
+        if row.health == 0 {
+            self.tell_topology_removed(at,site.dynamic_index(local));
+        } else if found.is_some() {
+            self.tell_barricade_state(at,site.dynamic_index(local),&row);
+        } else {
+            let index=self.site(at).unwrap_or(site).dynamic_index(local);
+            self.tell_topology_added(at,index,&row);
+        }
+        Some(())
+    }
+
     pub(super) fn finish_barricade_build(
         &mut self,
         job: &BuildJob,
@@ -799,7 +860,7 @@ mod tests {
         let job = BuildJob {
             actor: 1, id: 1, at, recipe: "BarricadePlanks".into(), north: false,
             sprite: data.world.tiles().sprite_id("carpentry_01_0").unwrap(),
-            open_sprite: None, due: 0, material_sources: vec![root], entity_recipe: false, land_trap: None,
+            open_sprite: None, due: 0, material_sources: vec![root], entity_recipe: false, special: None,
         };
         let before = game.site(at).unwrap().sprites;
         assert_eq!(before.len(), 5);
@@ -902,7 +963,7 @@ mod tests {
             due: 0,
             material_sources: vec![root],
             entity_recipe: false,
-            land_trap: None,
+            special: None,
         };
         let across = (10759, 9426, 0);
         assert!(game.can_reach_ignition_tile(1, across));
@@ -1031,7 +1092,7 @@ mod tests {
                 due: 0,
                 material_sources: vec![root.clone()],
                 entity_recipe: false,
-                land_trap: None,
+                special: None,
             };
             assert_eq!(game.finish_build(&job), Err(super::super::METAL_SKILL_TOO_LOW));
             assert!(!game.aperture_is_barricaded((10640, 10265, 0), false));

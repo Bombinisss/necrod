@@ -149,7 +149,15 @@ impl Game {
         if available < 1.0 {
             return Ok(None);
         }
-        let mut remaining = 1.0_f32;
+        // ISWashVehicle.complete spends the remaining water for this side
+        // together on the finite (instant) path. Normal washes still step.
+        let instant = job.duration >= 0 && self.instant_actions_enabled(actor);
+        let spend = if instant {
+            available.min(f32::from(current.div_ceil(5)))
+        } else {
+            1.0
+        };
+        let mut remaining = spend;
         let mut edits = Vec::new();
         let mut updates = Vec::new();
         for (container, item, mut fluid) in water {
@@ -179,7 +187,7 @@ impl Game {
                 break;
             }
         }
-        let next = current.saturating_sub(5);
+        let next = (f32::from(current) - 5.0 * spend).max(0.0) as u8;
         let mut saved = self.vehicles.live[&job.id].saved.clone();
         saved.blood[wash.side] = next;
         let write = saved
@@ -201,6 +209,6 @@ impl Game {
             crate::server_nanos() / 1_000_000,
             None,
         );
-        Ok((next > 0 && available - 1.0 >= 1.0).then_some(WASH_STEP_MS))
+        Ok((!instant && next > 0 && available - spend >= 1.0).then_some(WASH_STEP_MS))
     }
 }

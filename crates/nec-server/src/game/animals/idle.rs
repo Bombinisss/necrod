@@ -14,6 +14,21 @@ pub(super) struct Idle {
 }
 
 impl Idle {
+    fn force_sit(&mut self, now: f64, hunger: f32, exposed_rain: f32, attached: bool) {
+        if hunger > 0.2 || attached || exposed_rain > 0.05 {
+            self.sit = None;
+            self.sitting = false;
+        } else if exposed_rain == 0.0 {
+            self.sitting = !self.sitting;
+            let start = now - 10.0 / 3600.0;
+            self.sit = self.sitting.then_some((start, start + 10.0));
+            if self.sitting {
+                self.destination = None;
+                self.moved = false;
+            }
+        }
+    }
+
     pub(super) fn ready_to_wander(now: f64) -> Self {
         Self { wander_at: Some(now), ..Self::default() }
     }
@@ -55,6 +70,49 @@ impl Idle {
 }
 
 impl Game {
+    // These are runtime behavior commands, not changes to IsoAnimal.save.
+    // Share one selected animation with every recipient of the animal.
+    pub(super) fn edit_animal_idle(&mut self, id: i16, command: &str) {
+        let animal = &self.animals.records[&id];
+        let species = &self.animals.species[&animal.kind];
+        match command {
+            "forceWander" => {
+                // Expire the idle wait. Ordinary route selection can still fail.
+                self.animals.idle.entry(id).or_default().wander_at = Some(self.world_age);
+            }
+            "forceSit" => {
+                let (x, y, z) = animal.at();
+                let mut rain = self.precipitation();
+                if rain > 0.0 && self.thermal_enclosure([x, y, z]).roof {
+                    rain = 0.0;
+                }
+                self.animals.idle.entry(id).or_default().force_sit(
+                    self.world_age, animal.hunger, rain, self.animals.leads.contains_key(&id),
+                );
+                self.publish_animal(id, true);
+            }
+            "randomIdle" | "happy" => {
+                let (prefix, count) = if command == "happy" {
+                    ("happy", species.happy_animations)
+                } else {
+                    if species.sitting_animations > 0 && self.animals.idle.get(&id).is_some_and(|s| s.sitting) {
+                        // Stock sets sittingAnim here. AnimalPacket only carries idleAction.
+                        return;
+                    }
+                    ("idle", species.idle_animations)
+                };
+                if count == 0 {
+                    return;
+                }
+                let action = format!("{prefix}{}", 1 + self.craft_wear_rng.below(u32::from(count)));
+                for actor in self.known_animal_recipients(id) {
+                    self.animal_update_with_idle(actor, &[], &[id], true, Some((id, &action)));
+                }
+            }
+            _ => {}
+        }
+    }
+
     pub(super) fn idle_cycle(
         &self,
         id: i16,
@@ -67,7 +125,7 @@ impl Game {
         if !observed
             || !matches!(record.place, Place::Ground)
             || self.animals.leads.contains_key(&id)
-            || record.tied.is_some()
+            || (record.tied.is_some() && !self.animals.idle.get(&id).is_some_and(|s| s.sitting))
             || self.timed.iter().any(|action| {
                 matches!(&action.effect, crate::game::Effect::Animal(job)
                     if job.id == id && matches!(job.operation, super::Operation::Shear(..) | super::Operation::Milk(..)))
@@ -79,7 +137,7 @@ impl Game {
         let now = self.world_age;
         let mut rng = Rng::new(hash);
         let rain = self.precipitation();
-        if species.sit_randomly {
+        if species.sit_randomly || idle.sitting {
             let (x, y, z) = record.at();
             let sheltered = rain > 0.0 && self.thermal_enclosure([x, y, z]).roof;
             idle.check_sit(
@@ -135,6 +193,36 @@ impl Game {
 mod tests {
     use super::super::tests::with_hen;
     use super::*;
+
+    #[test]
+    fn forced_sit_toggles_and_obeys_stock_cancellations() {
+        let mut idle = Idle { destination: Some((3, 5)), moved: true, ..Idle::default() };
+        idle.force_sit(50., 0.2, 0., false);
+        assert!(idle.sitting && idle.destination.is_none() && !idle.moved);
+        let (start, end) = idle.sit.unwrap();
+        assert!(((50. - start) * 3600. - 10.).abs() < 1e-8);
+        assert_eq!(end - start, 10.);
+        idle.force_sit(51., 0., 0., false);
+        assert!(!idle.sitting && idle.sit.is_none());
+        for (hunger, rain, attached) in [(0.21, 0., false), (0., 0.051, false), (0., 0., true)] {
+            idle.force_sit(51., 0., 0., false);
+            assert!(idle.sitting);
+            idle.force_sit(52., hunger, rain, attached);
+            assert!(!idle.sitting && idle.sit.is_none());
+        }
+    }
+
+    #[test]
+    fn forced_wander_expires_the_wait_without_overwriting_an_active_route() {
+        let mut game = with_hen();
+        let mut idle = Idle::ready_to_wander(game.world_age + 4.);
+        idle.destination = Some((1, 2));
+        game.animals.idle.insert(1, idle);
+        game.edit_animal_idle(1, "forceWander");
+        let result = game.animals.idle[&1];
+        assert_eq!(result.wander_at, Some(game.world_age));
+        assert_eq!(result.destination, idle.destination);
+    }
 
     #[test]
     fn immediate_story_wander_skips_only_the_first_wait() {

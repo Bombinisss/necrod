@@ -11,6 +11,7 @@ use nec_game::{
     build_content::{self, BarricadeMaterial, BuildRecipe, Kind},
 };
 use nec_persist::{Key, StoreWrite};
+use nec_world::map::SurfaceMark;
 use nec_proto::chunk::ObjectPos;
 use nec_proto::inventory::{ContainerId, SyncIsoObject};
 use nec_proto::item::ItemRecord;
@@ -24,6 +25,13 @@ use std::io;
 use std::path::Path;
 
 pub(super) mod barricades;
+mod editor;
+mod editor_keys;
+mod editor_fences;
+mod editor_mannequins;
+mod editor_bodies;
+mod editor_zombies;
+mod editor_enclosure;
 mod floors;
 pub(super) mod pillar;
 mod sheet;
@@ -35,10 +43,16 @@ mod container_reach;
 mod heat_vision;
 pub(super) use heat_vision::VisionSquares;
 pub(super) mod grass;
+pub(super) mod ashes;
+pub(super) mod gather;
+pub(super) mod soil;
+pub(super) mod graves;
 pub(super) mod cold;
 pub(super) mod trees;
 pub(super) mod land_traps;
 mod movable_plumbing;
+mod movable_storage;
+mod moveable_repair;
 mod trashed;
 pub(super) mod projectile;
 mod rain_collectors;
@@ -53,6 +67,7 @@ pub(super) use movable_plumbing::FixtureMove;
 
 const PREFIX: &str = "m8:square:";
 const CLEANED_GRIME: &str = "map:cleaned-grime:";
+const CLEANED_GRAFFITI: &str = "map:cleaned-graffiti:";
 const REMOVED_MAP_OBJECTS: &str = "map:removed-object:";
 const LEGACY_WOODWORK: &str = "m8:build:skill:";
 const OCCUPIED_BUILD_EDGE: &str = "construction edge is occupied";
@@ -148,10 +163,15 @@ pub(super) struct FurnitureBuild {
     #[serde(default)]
     completion_sound: Option<String>,
     material_order: Vec<String>,
+    // A placed moveable stores item condition in modData instead of the
+    // original construction table. Existing built objects retain their table.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    moved_condition: Option<(u8, u8)>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(super) enum Form {
+    Mannequin(editor_mannequins::Display),
     Outdoor {
         // ISBuildIsoEntity also uses this thumpable for crafted furniture.
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -166,6 +186,7 @@ pub(super) enum Form {
     },
     Pillar(pillar::Pillar),
     LandTrap(land_traps::LandTrap),
+    Grave(graves::Half),
     RainCollector(CollectorState),
     EmptyDispenser,
     Sheet { north: bool, open: bool, closed_sprite: i32 },
@@ -344,6 +365,7 @@ impl Object {
             Form::Thumpable { container: true, ref entity_build, .. } => entity_build.as_ref()
                 .and_then(|b| b.storage.clone())
                 .or_else(|| Some(("crate".to_owned(), if self.name == "Wood_Crate_Lvl1" { 40 } else { 25 }))),
+            Form::Mannequin(_) => Some(("mannequin".into(), 50)),
             Form::Furniture { ref storage } => storage.clone(),
             Form::Outdoor { furniture: Some(ref build), .. } => build.storage.clone(),
             Form::StashStorage { ref kind } => Some((kind.clone(), 50)),
@@ -365,6 +387,9 @@ impl Object {
         inventory: Option<&nec_proto::item::ItemContainerData>,
         overlay_sprite: Option<&str>,
     ) -> ObjectBody {
+        if self.name == "EnclosureFence" && matches!(self.form, Form::Outdoor { .. }) {
+            return editor_enclosure::fence_body(self);
+        }
         // The extra post is a bare IsoThumpable, without the recipe entity.
         if self.name == "StairSupport" {
             let mut flags = 0x40_0100_0020_u64;
@@ -416,6 +441,7 @@ impl Object {
             }
             Form::Pillar(light) => light.body(self),
             Form::LandTrap(trap) => trap.body(self),
+            Form::Grave(half) => half.body(self),
             Form::RainCollector(collector) => collector.body(self),
             Form::Sheet { north, open, closed_sprite } => ObjectBody::Curtain {
                 north: *north, open: *open, closed_sprite: *closed_sprite, open_sprite: self.sprite,
@@ -431,6 +457,7 @@ impl Object {
                 put_i32(&mut body, self.sprite);
                 ObjectBody::Custom { class: 18, special: true, header, body }
             }
+            Form::Mannequin(display) => display.body(inventory),
             Form::Furniture { storage: Some((kind, capacity)) } if kind == "shelter"
                 && matches!(self.name.strip_suffix(":panel").unwrap_or(&self.name),
                     "LeanTo_Shelter" | "Tarp_Shelter" | "Leather_Shelter") => {
@@ -737,6 +764,10 @@ impl Object {
                 }
                 if entity_build.is_some() {
                     flags |= (1 << 21) | (1_u64 << 38);
+                    if entity_build.as_ref().is_some_and(|build| build.moved_condition.is_some()) {
+                        flags &= !(131_072 | (1 << 21));
+                        flags |= 128 | (1 << 22); // thump damage, modData
+                    }
                     if *container { flags |= 8_388_608; }
                     if name == "LogWall" { flags |= 33_554_432; }
                     if self.health == self.max_health { flags &= !16; }
@@ -767,7 +798,15 @@ impl Object {
                 }
                 if let Some(build) = entity_build {
                     let lock = container.then_some((*lock_key, *lock_code));
-                    build.write(&mut body, name, *north, materials, lock, *container, log_opening || wood_frame);
+                    if let Some(condition) = build.moved_condition {
+                        put_i32(&mut body, 1);
+                        self.storage_mod_data(Some(condition)).write(&mut body);
+                        if *lock_key != -1 { put_i32(&mut body, *lock_key); }
+                        if *lock_code != 0 { put_i32(&mut body, *lock_code); }
+                        put_utf(&mut body, "ZombieThumpGeneric");
+                    } else {
+                        build.write(&mut body, name, *north, materials, lock, *container, log_opening || wood_frame);
+                    }
                 } else {
                     if *lock_key != -1 {
                         put_i32(&mut body, *lock_key);
@@ -1061,6 +1100,13 @@ fn put_entity_component(body: &mut Vec<u8>, id: i16, component: &[u8]) {
 }
 
 #[derive(Clone)]
+enum SpecialBuild {
+    Trap(land_traps::Placement),
+    Grave(i32),
+    Ramp(editor::Ramp),
+}
+
+#[derive(Clone)]
 struct BuildJob {
     actor: i16,
     id: u8,
@@ -1072,7 +1118,13 @@ struct BuildJob {
     due: u64,
     material_sources: Vec<ContainerId>,
     entity_recipe: bool,
-    land_trap: Option<land_traps::Placement>,
+    special: Option<SpecialBuild>,
+}
+
+struct PendingBuild {
+    job: BuildJob,
+    // Only affects the terminal reply. Never retain a grant across the timer.
+    cheat_at_accept: bool,
 }
 
 type BuildMaterials = std::collections::BTreeMap<String, u32>;
@@ -1258,6 +1310,11 @@ pub(super) struct StagedTopology {
 
 #[derive(Default)]
 pub(super) struct Topology {
+    repairs: moveable_repair::Parts,
+    editor_tiles: HashMap<At, Vec<String>>,
+    fences: nec_game::fences::Definitions,
+    mannequins: editor_mannequins::Scripts,
+    fence_sources: HashMap<(At, usize), i32>,
     tree_health: HashMap<At, trees::Damage>,
     pub(super) palette: nec_game::painting::Palette,
     floors: HashMap<At, floors::Floor>,
@@ -1275,7 +1332,10 @@ pub(super) struct Topology {
     pillar_sites: BTreeSet<At>,
     pillar_minute: Option<i32>,
     pub(super) charger_sites: BTreeSet<At>,
-    pending: HashMap<(i16, u8), BuildJob>,
+    pending: HashMap<(i16, u8), PendingBuild>,
+    ramp_editors: HashSet<i16>,
+    property_editors: HashSet<i16>,
+    zombie_editors: HashSet<i16>,
     next: i32,
     legacy_woodwork: HashMap<String, i32>,
     last_thumps: HashMap<i16, u64>,
@@ -1373,6 +1433,8 @@ impl Game {
     }
 
     pub fn load_topology(&mut self, media: Option<&Path>) -> io::Result<()> {
+        self.load_editor_tiles()?;
+        self.load_editor_fences(media)?;
         self.load_container_labels()?;
         self.load_tree_damage()?;
         for (_, bytes) in self.inventory.store().meta_entries(REMOVED_MAP_OBJECTS)? {
@@ -1384,8 +1446,10 @@ impl Game {
             });
         }
         if let Some(map) = &self.map {
-            for (_, bytes) in self.inventory.store().meta_entries(CLEANED_GRIME)? {
-                map.clean_grime(serde_json::from_slice(&bytes)?);
+            for (prefix, mark) in [(CLEANED_GRIME, SurfaceMark::Grime), (CLEANED_GRAFFITI, SurfaceMark::Graffiti)] {
+                for (_, bytes) in self.inventory.store().meta_entries(prefix)? {
+                    map.clean_surface(serde_json::from_slice(&bytes)?, mark);
+                }
             }
         }
         self.load_story_dirt()?;
@@ -1393,6 +1457,8 @@ impl Game {
         self.initialize_animal_fixture_sprites();
         if let Some(media) = media {
             self.topology.palette = nec_game::painting::Palette::load(media)?;
+            self.topology.repairs = moveable_repair::Parts::load(media)?;
+            self.topology.mannequins = editor_mannequins::Scripts::load(media)?;
             self.topology.recipes = build_content::load(media);
             self.topology.story_burners = build_content::story_burners(media);
             self.topology.story_loom = build_content::story_loom(media);
@@ -1467,6 +1533,9 @@ impl Game {
         // Earlier saves kept generated camp props as plain litter. Resolve
         // their stock sprite properties on both publication and restoration.
         for row in &mut objects {
+            if matches!(row.form, Form::Furniture { storage: None }) {
+                self.restore_editor_mannequin(row);
+            }
             if row.name == "Trash" && matches!(row.form, Form::Furniture { storage: None } | Form::Campfire { .. }) {
                 self.restore_scene_storage(at, row);
             }
@@ -1607,6 +1676,23 @@ impl Game {
         self.positions.get(&actor).is_some_and(|&(x, y, z)| {
             (x - (at.0 as f32 + 0.5)).hypot(y - (at.1 as f32 + 0.5)) <= radius
                 && (z - at.2 as f32).abs() < 0.75
+        })
+    }
+
+    pub(super) fn world_editor_connected(&self, player: i16) -> bool {
+        self.topology.property_editors.contains(&player)
+    }
+
+    // Stock references world inventory objects by their position among
+    // authored sprites, construction, loose items and inserted gate panels.
+    pub(super) fn floor_object_at(&self, object: nec_proto::timed_action::ObjectRef) -> Option<nec_game::inventory::FloorItem> {
+        let at = (object.x, object.y, i32::from(object.z));
+        let base = self.inventory.ground_objects(at.0, at.1, at.2)?;
+        let index = usize::try_from(i8::try_from(object.index).ok()?).ok()?;
+        let gates = self.inventory.gate_layout(at);
+        self.inventory.floor_items_at(at).into_iter().enumerate().find_map(|(pos, item)| {
+            let panels = gates.iter().filter(|(_, _, _, before)| !before.contains(&item.record.id())).count();
+            (base + pos + panels == index).then_some(item)
         })
     }
 
@@ -2249,7 +2335,11 @@ impl Game {
         }
         let job = self.build_request(actor, id, &mut r);
         let prepared = job.filter(|job| {
-            if let Some(placement) = &job.land_trap {
+            if let Some(SpecialBuild::Ramp(ramp)) = &job.special {
+                self.ramp_allowed(job, ramp)
+            } else if let Some(SpecialBuild::Grave(tool)) = job.special {
+                self.check_grave_site(job, tool).is_ok()
+            } else if let Some(SpecialBuild::Trap(placement)) = &job.special {
                 self.check_land_trap_placement(job, placement).is_ok()
             } else {
                 // Stock checks the metalworking recipe at consumption, after the timer.
@@ -2259,9 +2349,14 @@ impl Game {
         if let Some(mut job) = prepared {
             // BuildAction.start sets its clock after validation. The reply
             // advertises the full duration, even on a cold map lookup.
-            let duration = self.build_duration_ms(actor);
-            job.due = self.now_ms().saturating_add(duration as u64);
-            self.topology.pending.insert((actor, id), job);
+            let duration = if matches!(job.special, Some(SpecialBuild::Grave(_))) {
+                self.build_duration_units(actor, 150)
+            } else {
+                self.build_duration_ms(actor)
+            };
+            job.due = self.build_deadline(duration);
+            let cheat_at_accept = job.entity_recipe && self.player_build_cheat(actor);
+            self.topology.pending.insert((actor, id), PendingBuild { job, cheat_at_accept });
             self.push(
                 Target::Player(actor),
                 PacketType::BuildAction,
@@ -2290,6 +2385,12 @@ impl Game {
         let legacy_sprite = r.utf().ok()?;
         let arguments = timed_action::arguments(r.rest()).ok()?;
         let kind = build_class(&arguments)?;
+        if kind == "ISBuildRampCursor" {
+            return self.ramp_request(actor, id, at, &arguments);
+        }
+        if kind == "ISEmptyGraves" {
+            return self.grave_build_request(actor, id, at, legacy_north, &legacy_sprite, &arguments);
+        }
         if kind == "TrapBO" {
             return self.land_trap_build_request(actor, id, at, legacy_north, &legacy_sprite, &arguments);
         }
@@ -2384,13 +2485,19 @@ impl Game {
             due: 0,
             material_sources,
             entity_recipe: modern.is_some(),
-            land_trap: None,
+            special: None,
         })
     }
 
     fn woodwork_xp(&self, actor: i16, body: &BodyHealth) -> f32 {
         if let Some(&xp) = body.condition.other_skill_xp.get("Woodwork") {
             return xp;
+        }
+        // Only old worlds with a separate construction XP ledger need
+        // their original starting level reconstructed. A missing skill on
+        // a modern profile means zero, even after an admin profession edit.
+        if self.legacy_woodwork(actor).is_none() {
+            return 0.0;
         }
         let profession = self
             .descriptors
@@ -2405,16 +2512,30 @@ impl Game {
         )
     }
 
-    fn legacy_woodwork(&self, actor: i16) -> Option<(&str, i32)> {
+    pub(super) fn legacy_woodwork(&self, actor: i16) -> Option<(&str, i32)> {
         let name = self.names.get(&actor)?;
         Some((name.as_str(), *self.topology.legacy_woodwork.get(name)?))
     }
 
     pub(super) fn build_duration_ms(&self, actor: i16) -> i64 {
-        // Stock BuildAction uses Woodwork rather than the local recipe time.
-        let units = 200 - i64::from(self.build_skill(actor)) * 5
-            - if self.player_has_trait(actor, "handy") { 50 } else { 0 };
+        self.build_duration_units(actor, 200 - i64::from(self.build_skill(actor)) * 5)
+    }
+
+    fn build_duration_units(&self, actor: i16, ordinary: i64) -> i64 {
+        // BuildAction.getDuration applies Handy after the instant override.
+        let base = if self.instant_actions_enabled(actor) {
+            1
+        } else {
+            ordinary
+        };
+        let units = base - if self.player_has_trait(actor, "handy") { 50 } else { 0 };
         units * timed_action::DURATION_UNIT_MS
+    }
+
+    pub(super) fn build_deadline(&self, duration: i64) -> u64 {
+        // Action.setTimeData uses AnimEventEmulator.getDurationMax for any
+        // negative duration, including Handy with instant actions (-980).
+        self.now_ms().saturating_add(u64::try_from(duration).unwrap_or(1_800_000))
     }
 
     pub(super) fn build_skill(&self, actor: i16) -> u8 {
@@ -2518,8 +2639,14 @@ impl Game {
         } else {
             at
         };
+        // ISBuildingObject.tryBuild skips walkTo with Build Cheat. Limit the
+        // native cursor to the actor's current floor and streamed area.
+        let privileged = self.player_build_cheat(job.actor);
+        let remote = privileged && job.entity_recipe && self.within_fixture_reach(
+            job.actor, at, u32::from(self.player_relevant_range(job.actor)) * 8,
+        );
         if self.dead.contains(&job.actor)
-            || !self.near_site(job.actor, reach, 2.75)
+            || !(remote || self.near_site(job.actor, reach, 2.75))
             || !self.house_construction_allowed(job.actor, at.0, at.1)
         {
             return Err("invalid construction reach or permission");
@@ -2625,7 +2752,6 @@ impl Game {
         {
             return Err("identical build already occupies square");
         }
-        let privileged = self.player_build_cheat(job.actor);
         let metal = matches!(recipe.kind, Kind::Barricade(BarricadeMaterial::MetalSheet | BarricadeMaterial::MetalBar));
         let uses_trade_skill = recipe.uses_trade_skill();
         let workstation = matches!(recipe.kind, Kind::CraftBench | Kind::CookingPit);
@@ -2810,14 +2936,26 @@ impl Game {
         let mut jobs: Vec<_> = self
             .topology
             .pending
-            .extract_if(|_, job| job.due <= now)
+            .extract_if(|_, pending| pending.job.due <= now)
             .map(|(_, job)| job)
             .collect();
-        jobs.sort_by_key(|job| (job.due, job.actor, job.id));
-        for job in jobs {
+        jobs.sort_by_key(|p| (p.job.due, p.job.actor, p.job.id));
+        for PendingBuild { job, cheat_at_accept } in jobs {
             // Stock completes these actions without placing or consuming anything.
-            let complete = matches!(self.finish_build(&job),
-                Ok(()) | Err(OCCUPIED_BUILD_EDGE | METAL_SKILL_TOO_LOW));
+            let complete = match self.finish_build(&job) {
+                Ok(()) | Err(OCCUPIED_BUILD_EDGE | METAL_SKILL_TOO_LOW) => true,
+                // Stock ends the accepted timer with Done if Build Cheat was
+                // revoked and the player cannot perform the ordinary recipe.
+                // Keep placement, inventory and persistence failures distinct.
+                Err("invalid construction reach or permission"
+                    | "unlearned construction recipe"
+                    | "construction skill is too low"
+                    | "carpentry skill is too low"
+                    | "construction material or tool is missing") => {
+                    cheat_at_accept && !self.player_build_cheat(job.actor)
+                }
+                Err(_) => false,
+            };
             self.push(
                 Target::Player(job.actor),
                 PacketType::BuildAction,
@@ -2827,13 +2965,34 @@ impl Game {
     }
 
     pub(super) fn leave_topology(&mut self, actor: i16) {
-        self.topology.pending.retain(|_, job| job.actor != actor);
+        self.topology.ramp_editors.remove(&actor);
+        self.topology.property_editors.remove(&actor);
+        self.topology.zombie_editors.remove(&actor);
+        self.topology.pending.retain(|_, pending| pending.job.actor != actor);
         self.topology.region_requests.remove(&actor);
         self.topology.sent_regions.remove(&actor);
     }
 
+    // ISBuildIsoEntity computes a local minimum perk level for cheat builds,
+    // but its actual skillBonus uses CraftRecipe.getHighestRelevantSkillLevel.
+    // Recipe requirements gate construction and never grant levels or HP.
+    fn entity_build_health(&self, actor: i16, recipe: &BuildRecipe) -> i32 {
+        let skill = recipe.wear_skills.iter().map(|name| match name.as_str() {
+            "Woodwork" => self.build_skill(actor),
+            other => self.build_skill_level(actor, other),
+        }).max().unwrap_or(0);
+        recipe.health.max(0) + i32::from(skill) * recipe.skill_base_health
+            + recipe.scaled_bonus_health(self.sandbox.construction_bonus_points)
+    }
+
     fn finish_build(&mut self, job: &BuildJob) -> Result<(), &'static str> {
-        if let Some(placement) = &job.land_trap {
+        if let Some(SpecialBuild::Ramp(ramp)) = &job.special {
+            return self.finish_ramp(job, ramp);
+        }
+        if let Some(SpecialBuild::Grave(tool)) = job.special {
+            return self.dig_grave(job, tool);
+        }
+        if let Some(SpecialBuild::Trap(placement)) = &job.special {
             return self.finish_land_trap_placement(job, placement);
         }
         let selection = self.check_build(job)?;
@@ -2912,16 +3071,11 @@ impl Game {
         let max_health = if recipe.kind == Kind::Prop {
             // Stock shelter halves and log stools have 10 HP regardless of the builder's skill.
             10
-        } else if matches!(recipe.kind, Kind::CraftBench | Kind::Gate | Kind::Outdoor | Kind::Furniture | Kind::Container)
+        } else if matches!(recipe.kind, Kind::CraftBench | Kind::Gate | Kind::Outdoor | Kind::Furniture | Kind::Container
+            | Kind::Wall | Kind::Frame | Kind::Window | Kind::Door | Kind::LampPillar)
             || (recipe.kind != Kind::AnimalFixture && recipe.uses_trade_skill())
         {
-            // ISBuildIsoEntity uses the highest relevant skill, including XP-only
-            // skills (e.g. butter churn). A novice's bench can have zero health.
-            let skill = recipe.wear_skills.iter()
-                .map(|skill| self.build_skill_level(job.actor, skill))
-                .max().unwrap_or(0);
-            recipe.health.max(0) + i32::from(skill) * recipe.skill_base_health
-                + recipe.scaled_bonus_health(self.sandbox.construction_bonus_points)
+            self.entity_build_health(job.actor, &recipe)
         } else {
             let skill = self.build_skill(job.actor).max(recipe.carpentry);
             (recipe.health + i32::from(skill) * recipe.skill_base_health).max(50)
@@ -2958,6 +3112,7 @@ impl Game {
                 crafting_bank: recipe.crafting_bank.clone(),
                 completion_sound: recipe.completion_sound.clone(),
                 material_order,
+                moved_condition: None,
             })
         } else { None };
         let form = match recipe.kind {
@@ -3595,6 +3750,8 @@ impl Game {
         }
         let mut r = Reader::new(bytes);
         match kind {
+            PacketType::AddObjectToMap => self.brush_tile(actor, bytes),
+            PacketType::UpdateItemSprite => { self.edit_fence(actor, bytes); }
             PacketType::SyncThumpable => {
                 if r.u8().ok() != Some(1) {
                     return;
@@ -3628,10 +3785,11 @@ impl Game {
                     return;
                 };
                 let at = (x, y, i32::from(z as i8));
-                if !self.near_site(actor, at, 8.0) || !self.house_interaction_allowed(actor, x, y) {
+                if !self.near_site(actor, at, 24.0) || !self.house_interaction_allowed(actor, x, y) {
                     return;
                 }
                 let Some((local, row)) = self.dynamic_object(at, i32::from(index)) else {
+                    self.destroy_authored_tile(at, index, bytes);
                     return;
                 };
                 if matches!(row.form, Form::Fixture { .. }) {
@@ -3640,7 +3798,7 @@ impl Game {
                 let mut rows = self.objects_on_site(at);
                 rows.remove(local);
                 if self.commit_topology(at, rows, &[], Vec::new()).is_ok() {
-                    self.tell_topology_removed(at, index as usize);
+                    self.publish_editor_removal(at, index as usize, bytes);
                 }
             }
             PacketType::ZombieHitThumpable => self.zombie_thump(actor, bytes),
@@ -3800,7 +3958,7 @@ impl Game {
                 // A later record in a batch can hit this same door. Keep
                 // batches and destruction synchronous, but let movement
                 // pass a single health save. Publish nothing on failure.
-                let sheet = object_state::door_sheet(self.inventory.store(), at, index);
+                let sheet = object_state::door_flags(self.inventory.store(), at, index);
                 let write = object_state::door_with_sheet(at, index, state, Some(health), sheet);
                 if single {
                     match self.inventory.store_mut().queue_refresh(vec![write.clone()]) {
@@ -3838,7 +3996,7 @@ impl Game {
 
     fn damage_topology_from_zombie(&mut self, at: At, index: i32) -> bool {
         if self.dynamic_object(at, index).is_some_and(|(_, row)| {
-            matches!(row.form, Form::CraftBench { thumpable: false, .. } | Form::Outdoor { thumpable: false, .. })
+            matches!(row.form, Form::Grave(_) | Form::CraftBench { thumpable: false, .. } | Form::Outdoor { thumpable: false, .. })
                 || matches!(&row.form, Form::LandTrap(trap) if !trap.blocks_square())
         }) {
             return false;
@@ -3851,7 +4009,7 @@ impl Game {
             rows.iter().all(|row| {
                 matches!(
                     row.form,
-                    Form::Outdoor { can_pass_through: true, blocks_placement: false, .. } | Form::Thumpable {
+                    Form::Grave(_) | Form::Outdoor { can_pass_through: true, blocks_placement: false, .. } | Form::Thumpable {
                         container: false,
                         ..
                     }
@@ -4404,6 +4562,10 @@ impl Game {
             self.inventory.store_mut().commit(&writes)
                 .map_err(|error| Reject::Storage(error.to_string()))?;
         }
+        if shattered {
+            self.editor_alarm_consumed(at);
+            self.editor_alarm_consumed((at.0 - i32::from(!north), at.1 - i32::from(north), at.2));
+        }
         if let Some(center) = alarm {
             self.start_armed_building_alarm(center);
         }
@@ -4423,10 +4585,11 @@ impl Game {
         Some((square, self.broken_glass_at(square)?))
     }
 
-    // IsoGridSquare.removeGrime changes attachments without removing the host.
-    pub(super) fn stage_grime_cleanup(
+    // Both stock cleanup actions change attachments without removing the host.
+    pub(super) fn stage_surface_cleanup(
         &self,
         at: At,
+        mark: SurfaceMark,
         writes: &mut Vec<StoreWrite>,
     ) -> Result<Vec<Vec<u8>>, Reject> {
         let map = self.map.as_ref().ok_or(Reject::NotInSource)?;
@@ -4434,7 +4597,7 @@ impl Game {
         let tiles = map.tiles();
         let layers = || sq.floor_overlays.iter().chain(&sq.object_attachments);
         let changed: BTreeSet<_> = layers()
-            .filter(|(_, ids)| ids.iter().any(|&id| tiles.is_grime(id)))
+            .filter(|(_, ids)| ids.iter().any(|&id| mark.matches(tiles, id)))
             .map(|(index, _)| *index)
             .collect();
         if changed.is_empty() {
@@ -4447,7 +4610,7 @@ impl Game {
             let mut ids: Vec<_> = overlays.iter().filter(|(i, _)| *i == index)
                 .map(|(_, id)| *id).collect();
             for (_, list) in layers().filter(|(i, _)| *i == index) {
-                ids.extend(list.iter().copied().filter(|&id| !tiles.is_grime(id)));
+                ids.extend(list.iter().copied().filter(|&id| !mark.matches(tiles, id)));
             }
             let mut body = Vec::new();
             put_i32(&mut body, sprite);
@@ -4461,17 +4624,21 @@ impl Game {
             }
             packets.push(body);
         }
-        let key = Key::Meta(format!("{CLEANED_GRIME}{},{},{}", at.0, at.1, at.2));
+        let prefix = match mark {
+            SurfaceMark::Grime => CLEANED_GRIME,
+            SurfaceMark::Graffiti => CLEANED_GRAFFITI,
+        };
+        let key = Key::Meta(format!("{prefix}{},{},{}", at.0, at.1, at.2));
         writes.push(StoreWrite::put(key, serde_json::to_vec(&at).expect("integer coordinates")));
         Ok(packets)
     }
 
-    pub(super) fn publish_grime_cleanup(&mut self, at: At, packets: Vec<Vec<u8>>) {
+    pub(super) fn publish_surface_cleanup(&mut self, at: At, mark: SurfaceMark, packets: Vec<Vec<u8>>) {
         if packets.is_empty() {
             return;
         }
         if let Some(map) = &self.map {
-            map.clean_grime(at);
+            map.clean_surface(at, mark);
         }
         for body in packets {
             self.announce_m8_square(at, PacketType::UpdateItemSprite, body);
@@ -4626,6 +4793,7 @@ pub(super) fn position_square([x, y, z]: [f32; 3]) -> Option<At> {
 #[derive(Clone, Debug, PartialEq)]
 enum Edit {
     ToggleDoor,
+    Repair,
     Dismantle,
     ScrapWoodenCrate,
     ScrapWoodenStructure,
@@ -4702,7 +4870,8 @@ impl Game {
             ) && self.targets_built_object(request)
             || request.kind == "ISMoveablesAction" && (self.targets_built_object(request) || self.scrap_floor_target(request).is_some())
                 && timed_action::arguments(&request.arguments).is_ok_and(|args| {
-                    matches!(Argument::named(&args, "mode"), Some(Argument::Text(mode)) if mode == "scrap")
+                    matches!(Argument::named(&args, "mode"), Some(Argument::Text(mode))
+                        if mode == "scrap" || (mode == "repair" && self.targets_built_object(request)))
                 })
     }
 
@@ -4739,6 +4908,9 @@ impl Game {
             .ok_or("construction object missing")?;
         let durable = row.id;
         let (edit, duration) = match request.kind.as_str() {
+            "ISMoveablesAction" if timed_action::arguments(&request.arguments).is_ok_and(|args| {
+                matches!(Argument::named(&args, "mode"), Some(Argument::Text(mode)) if mode == "repair")
+            }) => (Edit::Repair, timed_action::DURATION_UNIT_MS),
             "ISMoveablesAction" if row.name == "Pottery_Wheel" => {
                 let tiles = self.map.as_ref().ok_or("missing wheel tiles")?.tiles();
                 // CustomTileProps.lua adds Wood + Nails to the east
@@ -4819,15 +4991,28 @@ impl Game {
 
     fn check_build_edit(&mut self, actor: i16, job: &EditJob) -> Result<(), &'static str> {
         let (at, index) = (job.at, job.index);
+        if job.edit == Edit::Repair {
+            return self.check_moveable_repair(actor, job);
+        }
+        // Only native scrap jobs use the moveable cursor. Recheck the
+        // toggle and permission at completion, including after a role edit.
+        let cursor = matches!(job.edit, Edit::ScrapFloor | Edit::ScrapWoodenCrate
+            | Edit::ScrapWoodenStructure | Edit::ScrapWoodenDoor)
+            && self.player_movables_cheat(actor);
+        let reachable = if cursor {
+            self.within_fixture_reach(actor, at, self.moveable_cursor_reach(actor))
+        } else {
+            self.near_site(actor, at, 2.1)
+        };
         if self.dead.contains(&actor)
-            || !self.near_site(actor, at, 2.1)
+            || !reachable
             || !self.house_interaction_allowed(actor, at.0, at.1)
         {
             return Err("construction object is out of reach");
         }
         if job.edit == Edit::ScrapFloor {
             self.check_floor_scrap(job)?;
-            return self.check_wood_tools(actor, false);
+            return if cursor { Ok(()) } else { self.check_wood_tools(actor, false) };
         }
         let (_, row) = self
             .dynamic_object(at, i32::from(index))
@@ -4857,7 +5042,9 @@ impl Game {
                     || matches!(form, Form::Thumpable { north, .. } if self.aperture_is_barricaded(at, north))) {
                     return Err("door is unavailable or barricaded");
                 }
-                self.check_wood_tools(actor, job.edit == Edit::ScrapWoodenDoor)?;
+                if !cursor {
+                    self.check_wood_tools(actor, job.edit == Edit::ScrapWoodenDoor)?;
+                }
             }
             Edit::PickupGlass if matches!(form, Form::Fixture { class: CLASS_BROKEN_GLASS, .. }) => {}
             Edit::ToggleDoor
@@ -5158,6 +5345,9 @@ impl Game {
             .dynamic_object(at, i32::from(index))
             .ok_or("construction object missing")?;
         let mut rows = self.objects_on_site(at);
+        if job.edit == Edit::Repair {
+            return self.finish_moveable_repair(actor, &job, rows, local);
+        }
         if job.edit == Edit::ToggleDoor && matches!(rows[local].name.split(':').next(),
             Some("DoubleDoor" | "DoubleWireGate" | "DoubleFenceGate")) {
             return self.toggle_four_panel_gate(actor, at, &rows[local]);
@@ -5233,18 +5423,19 @@ impl Game {
                     Form::Thumpable { door: true, lock_key, .. } => Some(lock_key),
                     _ => None,
                 };
+                let nails = tiles.is_some_and(|t| {
+                    t.uses_wood_scrap(row.sprite)
+                        && t.scrap_materials(row.sprite).iter().any(|m| m == "Nails")
+                });
                 if self.build_skill(actor) < self.sandbox.dismantle_xp_cutoff {
                     xp = self.stage_build_xp(actor, 5.0 * f32::from(multiplier), &mut writes)?;
                 }
-                if let Form::Thumpable { materials, .. } = &row.form {
-                    if !materials.is_empty() {
+                match &row.form {
+                    Form::Thumpable { materials, .. } if !materials.is_empty() => {
                         self.scrap_build_materials(actor, row.id, materials, door_key, false)?
-                    } else {
-                        // Saves created before material tracking retain their original fallback.
-                        self.scrap_wooden_fixture(actor, row.id, multiplier, door_key, false)?
                     }
-                } else {
-                    self.scrap_wooden_fixture(actor, row.id, multiplier, door_key, false)?
+                    // Free builds and legacy saves have no recorded inputs.
+                    _ => self.scrap_wooden_fixture(actor, row.id, multiplier, door_key, nails)?,
                 }
             } else {
                 self.dismantle_drops(&row)?
@@ -5323,7 +5514,7 @@ impl Game {
                     });
                 }
             }
-            Edit::Dismantle | Edit::ScrapWoodenCrate | Edit::ScrapWoodenStructure | Edit::ScrapWoodenDoor | Edit::ScrapFloor | Edit::PickupGlass | Edit::Sledgehammer | Edit::Unbarricade { .. } => unreachable!(),
+            Edit::Repair | Edit::Dismantle | Edit::ScrapWoodenCrate | Edit::ScrapWoodenStructure | Edit::ScrapWoodenDoor | Edit::ScrapFloor | Edit::PickupGlass | Edit::Sledgehammer | Edit::Unbarricade { .. } => unreachable!(),
         }
         self.commit_topology(at, rows, &edits, Vec::new())?;
         self.publish_item_edits(actor, edits);
@@ -5369,6 +5560,16 @@ impl Game {
         Ok(())
     }
 
+    // getChanceByDef overrides the skill modifier only. Per-material
+    // multipliers and roll counts still apply; actual Woodwork is unchanged.
+    fn wood_scrap_chance(&self, actor: i16, base: f32) -> f32 {
+        if self.player_movables_cheat(actor) {
+            100.0
+        } else {
+            (base + f32::from(self.build_skill(actor)) * 10.0).min(100.0)
+        }
+    }
+
     fn scrap_build_materials(
         &mut self, actor: i16, durable: i32, materials: &BuildMaterials,
         door_key: Option<i32>, floor: bool,
@@ -5377,7 +5578,7 @@ impl Game {
         // in place of tile defaults, without the scrap size multiplier.
         let mut rng = nec_game::loot::Rng::new(self.zombie_seed ^ (durable as u64).rotate_left(32));
         let base = if door_key.is_some() { 20.0 } else { 17.0 };
-        let chance = (base + f32::from(self.build_skill(actor)) * 10.0).min(100.0) * 0.8;
+        let chance = self.wood_scrap_chance(actor, base) * 0.8;
         let mut drops = Vec::new();
         for (name, &count) in materials {
             let amount = if floor && name == "Base.Nails" { count.min(1) } else { count };
@@ -5404,7 +5605,6 @@ impl Game {
 
     fn scrap_wooden_fixture(&mut self, actor: i16, durable: i32, size: u8, door_key: Option<i32>, nails: bool) -> Result<Vec<ItemRecord>, &'static str> {
         let mut rng = nec_game::loot::Rng::new(self.zombie_seed ^ (durable as u64).rotate_left(32));
-        let skill = f32::from(self.build_skill(actor)) * 10.0;
         let roll = |rng: &mut nec_game::loot::Rng, attempts, chance| {
             (0..attempts)
                 .filter(|_| nec_game::condition::random_unit(rng) * 101.0 < chance)
@@ -5412,22 +5612,22 @@ impl Game {
         };
         // Stock clears the secondary materials when the object has build materials.
         let salvage = if door_key.is_some() {
-            let chance = (20.0 + skill).min(100.0) * 0.8;
+            let chance = self.wood_scrap_chance(actor, 20.0) * 0.8;
             [
                 Some(("Base.Doorknob", roll(&mut rng, 1, chance))),
                 Some(("Base.Hinge", roll(&mut rng, 2, chance))),
             ]
         } else {
-            let planks = roll(&mut rng, 1 + u32::from(size == 3), (17.0 + skill).min(100.0) * 0.9);
+            let planks = roll(&mut rng, 1 + u32::from(size == 3), self.wood_scrap_chance(actor, 17.0) * 0.9);
             let wood = if planks > 0 {
                 ("Base.Plank", planks)
             } else {
                 ("Base.UnusableWood", 1 + rng.below(2))
             };
-            // The clicked wheel tile supplies both material definitions
-            // for each member once the original build returns are gone.
+            // Secondary tile materials are rolled only without build returns.
             let secondary = nails.then(|| {
-                ("Base.Nails", roll(&mut rng, 2, (15.0 + skill).min(100.0) * 0.8))
+                let count = match size { 1 => 1, 3 => 4, _ => 2 };
+                ("Base.Nails", roll(&mut rng, count, self.wood_scrap_chance(actor, 15.0) * 0.8))
             });
             [Some(wood), secondary]
         };
@@ -5788,6 +5988,7 @@ mod tests {
         put_utf(&mut profession, "base:carpenter");
         descriptor.splice(field - 2..field + 10, profession);
         let profile = nec_proto::health::SavedProfile {
+            self_cheats: Default::default(),
             admin_overrides: [false; 3],
             position: (1.5, 0.5, 0.0),
             hands: (-1, -1),
@@ -6526,7 +6727,7 @@ mod tests {
                     due: 0,
                     material_sources: vec![bag.clone()],
                     entity_recipe: false,
-                    land_trap: None,
+                    special: None,
                 };
                 game.check_build(&job).unwrap_or_else(|error| panic!("{name} {face}: {error}"));
                 game.finish_build(&job).unwrap_or_else(|error| panic!("{name} {face}: {error}"));
@@ -6636,7 +6837,7 @@ mod tests {
         let job = BuildJob {
             actor: 1, id: 1, at: (10759, 9426, 0), recipe: "Drying_Rack".into(), north: false,
             sprite: game.map.as_ref().unwrap().tiles().sprite_id("vegetation_drying_01_17").unwrap(),
-            open_sprite: None, due: 0, material_sources: vec![bag.clone()], entity_recipe: false, land_trap: None,
+            open_sprite: None, due: 0, material_sources: vec![bag.clone()], entity_recipe: false, special: None,
         };
         let selected = game.check_build(&job).unwrap();
         assert_eq!(selected.tools.iter().map(|t| t.wear_multiplier).collect::<Vec<_>>(), [Some(6), Some(3)]);
@@ -6988,7 +7189,7 @@ mod tests {
             recipe: "WoodFloorLvl1".into(),
             sprite: data.world.tiles().sprite_id("carpentry_02_58").unwrap(),
             north: false, open_sprite: None, due: 0,
-            material_sources: vec![bag.clone()], entity_recipe: false, land_trap: None,
+            material_sources: vec![bag.clone()], entity_recipe: false, special: None,
         };
         game.outbox.clear();
         game.finish_build(&job).unwrap();
@@ -7347,6 +7548,125 @@ mod tests {
         assert!(stone && nails && fallback);
     }
 
+    fn moveable_test_frame() -> (Game, EditJob, impl Fn()) {
+        let media = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets");
+        let data = nec_game::GameData::load(&media, "Muldraugh, KY").unwrap();
+        let (store, fail) = nec_game::fixtures::store_with_failure_injection(Box::new(nec_persist::MemoryStore::new()));
+        let mut game = Game::new(data.inventory(store, 81));
+        game.load_topology(Some(&media)).unwrap();
+        game.set_world(data.world.clone());
+        game.console_command("adduser builder necrod-fixture");
+        let login = nec_proto::Login {
+            username: "builder".into(),
+            password: crate::game::services::FIXTURE_VERIFIER.into(),
+            client_version: "42.23.0".into(),
+            auth_type: 1,
+        };
+        game.login_account(1, "127.0.0.1".parse().unwrap(), &login).unwrap();
+        game.prepare_character(1, "builder", 0, &[], &[], &[]).unwrap();
+        game.player_ready(1, (10765.5, 9426.5, 0.));
+        game.mark_services_joined(1);
+        let at = (10761, 9426, 0);
+        let index = game.site(at).unwrap().sprites.len() as i16;
+        let row = Object {
+            id: 16, name: "WoodenWallFrame".into(),
+            sprite: data.world.tiles().sprite_id("carpentry_02_100").unwrap(),
+            health: 50, max_health: 50,
+            form: Form::Thumpable {
+                materials: Default::default(), north: false, frame: false, door: false,
+                open: false, open_sprite: None, lock_key: -1, lock_code: 0,
+                padlocked: false, entity_build: None, finish: None, container: false,
+            },
+        };
+        game.commit_topology(at, vec![row], &[], Vec::new()).unwrap();
+        let job = EditJob { at, index, durable: 16, edit: Edit::ScrapWoodenStructure, duration: 20 };
+        (game, job, fail)
+    }
+
+    #[test]
+    fn moveable_cheat_repair_commits_damage_parts_and_hands_together() {
+        let (mut game, frame, fail) = moveable_test_frame();
+        let at = frame.at;
+        let root = ContainerId::PlayerInventory { player: 1 };
+        let request = TimedRequest {
+            kind: "ISMoveablesAction".into(), name: String::new(),
+            object: Some(timed_action::ObjectRef { x: at.0, y: at.1, z: 0, index: frame.index }),
+            equip: None, wear_item: None, lock: None, health: None,
+            arguments: b"\x00\x00\x00\x01\x01\x00\x04mode\x01\x00\x06repair".to_vec(),
+        };
+        assert!(game.is_build_edit(&request));
+        assert!(game.prepare_build_edit(1, &request).is_err());
+        game.console_command("setrole builder admin");
+        let enable = |g: &mut Game| {
+            g.on_role_packet(1, PacketType::Cheats, &[0, 0, 0, 0, 0, 1, 12]);
+        };
+        enable(&mut game);
+        assert!(game.damage_topology(at, i32::from(frame.index), 10));
+        let job = game.prepare_build_edit(1, &request).unwrap();
+        assert_eq!((job.edit.clone(), job.duration), (Edit::Repair, 20));
+        let give = |g: &mut Game, name: &str, id| {
+            let registry = g.inventory.catalog().lookup(name).unwrap();
+            let item = g.inventory.build_item(registry, id).unwrap();
+            g.inventory.insert_item(&root, item).unwrap();
+        };
+        give(&mut game, "Base.Plank", 92);
+        give(&mut game, "Base.Nails", 93);
+        give(&mut game, "Base.Nails", 94);
+        give(&mut game, "Base.Screws", 95);
+        give(&mut game, "Base.Screws", 96);
+        game.hands.insert(1, (92, -1));
+        let original = game.inventory.items_in(&root).unwrap();
+        game.console_command("setrole builder user");
+        assert!(game.finish_build_edit(1, job.clone()).is_err());
+        game.console_command("setrole builder admin");
+        enable(&mut game);
+        game.outbox.clear();
+        fail();
+        assert!(game.finish_build_edit(1, job.clone()).is_err());
+        assert_eq!(game.object_rows(at)[0].health, 40);
+        assert_eq!(game.inventory.items_in(&root).unwrap(), original);
+        assert_eq!(game.hands[&1], (92, -1));
+        assert!(game.outbox.is_empty());
+        game.finish_build_edit(1, job.clone()).unwrap();
+        assert_eq!(game.object_rows(at)[0].health, 50);
+        assert_eq!(game.hands[&1], (-1, -1));
+        assert_eq!(game.inventory.items_in(&root).unwrap().len(), original.len() - 3);
+        assert!(game.inventory.items_in(&root).unwrap().iter().all(|i| !(92..=94).contains(&i.id())));
+        assert!(game.outbox.iter().any(|m| m.kind == PacketType::SyncIsoObject));
+        // Severe damage requires more screws than are available. No partial debit.
+        assert!(game.damage_topology(at, i32::from(frame.index), 40));
+        game.finish_build_edit(1, job).unwrap();
+        assert_eq!(game.object_rows(at)[0].health, 50);
+        assert_eq!(game.inventory.items_in(&root).unwrap().len(), original.len() - 3);
+    }
+
+    #[test]
+    fn moveable_cheat_scrap_revalidates_reach_tools_and_target_at_completion() {
+        let (mut game, job, _) = moveable_test_frame();
+        let enable = |g: &mut Game| {
+            g.on_role_packet(1, PacketType::Cheats, &[0, 0, 0, 0, 0, 1, 12]);
+        };
+        enable(&mut game);
+        assert!(game.check_build_edit(1, &job).is_err());
+        game.console_command("setrole builder admin");
+        assert!(game.check_build_edit(1, &job).is_err());
+        assert_eq!(game.wood_scrap_chance(1, 17.), 17.);
+        enable(&mut game);
+        game.check_build_edit(1, &job).unwrap();
+        assert_eq!(game.wood_scrap_chance(1, 17.), 100.);
+        assert_eq!(game.build_skill(1), 0);
+        assert!(game.check_build_edit(1, &EditJob { edit: Edit::Dismantle, ..job.clone() }).is_err());
+        assert!(game.finish_build_edit(1, EditJob { durable: 17, ..job.clone() }).is_err());
+        game.console_command("setrole builder user");
+        assert!(game.finish_build_edit(1, job.clone()).is_err());
+        game.positions.insert(1, (10760.5, 9426.5, 0.));
+        assert_eq!(game.check_build_edit(1, &job), Err("missing wooden disassembly tools"));
+        game.console_command("setrole builder admin");
+        enable(&mut game);
+        game.finish_build_edit(1, job.clone()).unwrap();
+        assert!(game.finish_build_edit(1, job).is_err());
+    }
+
     #[test]
     fn wall_frame_native_scrap_uses_wood_salvage_and_legacy_dismantle_rolls_materials() {
         let media = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets");
@@ -7416,6 +7736,7 @@ mod tests {
         // The native menu uses CanScrap + Material, including non-moveable
         // walls and frames. Exercise both faces of all installed wood stages.
         let original = game.dynamic_object(at, i32::from(index)).unwrap().1.clone();
+        assert_eq!(data.world.tiles().scrap_materials(original.sprite), ["Wood", "Nails"]);
         let mut variants = vec![original.name.clone()];
         for prefix in ["WoodDoorFrameLvl", "WoodenWindowFrameLvl", "WoodenWallLvl"] {
             variants.extend((1..=3).map(|level| format!("{prefix}{level}")));
@@ -7464,9 +7785,9 @@ mod tests {
         let drops = game.inventory.items_in(&floor).unwrap();
         assert!(!drops.is_empty());
         let unusable = game.inventory.catalog().lookup("Base.UnusableWood").unwrap();
-        assert!(drops
-            .iter()
-            .all(|item| item.registry_id() == plank || item.registry_id() == unusable));
+        assert!(drops.iter().all(|item| [plank, unusable, nail].contains(&item.registry_id())));
+        assert!(drops.iter().any(|item| item.registry_id() == plank || item.registry_id() == unusable));
+        assert!(drops.iter().filter(|item| item.registry_id() == nail).count() <= 2);
     }
 
     #[test]
@@ -7541,6 +7862,112 @@ mod tests {
     }
 
     #[test]
+    fn remote_build_cheat_is_bounded_and_rechecked_before_placement() {
+        let media = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets");
+        let data = nec_game::GameData::load(&media, "Muldraugh, KY").unwrap();
+        let mut game = Game::new(data.inventory(Box::new(nec_persist::MemoryStore::new()), 81));
+        game.set_world(data.world.clone());
+        game.load_topology(Some(&media)).unwrap();
+        game.console_command("adduser builder necrod-fixture");
+        let login = nec_proto::Login {
+            username: "builder".into(),
+            password: crate::game::services::FIXTURE_VERIFIER.into(),
+            client_version: "42.23.0".into(),
+            auth_type: 1,
+        };
+        game.login_account(4, "127.0.0.1".parse().unwrap(), &login).unwrap();
+        game.prepare_character(4, "builder", 0, &[], &[], &[]).unwrap();
+        let start = (10631.5, 9466.5, 0.);
+        game.player_ready(4, start);
+        game.mark_services_joined(4);
+        let at = (10637, 9465, 0);
+        // adminRemoteCrate, frame 105. The player stays at the original square.
+        let hex = concat!(
+            "03010000462634004613e40000000000010000000000030100045479706501001049534275696c6449736f456e746974",
+            "790100044e616d6501000f576f6f645f43726174655f4c766c31010009417267756d656e747304000000040100096368",
+            "617261637465720800040001000a6f626a656374496e666f12000f576f6f645f43726174655f4c766c310100076e5370",
+            "7269746502401000000000000001000a636f6e7461696e6572731a0000000309070000090800002600439b0900",
+        );
+        let request: Vec<_> = (0..hex.len()).step_by(2)
+            .map(|index| u8::from_str_radix(&hex[index..index + 2], 16).unwrap())
+            .collect();
+        let enable = |g: &mut Game| {
+            g.on_role_packet(4, PacketType::Cheats, &[0, 0, 0, 0, 0, 1, 6]);
+        };
+        let request_crate = |g: &mut Game, accepted: bool| {
+            g.outbox.clear();
+            g.on_build_action(4, &request);
+            assert_eq!(g.has_build_action(4), accepted);
+            let state = if accepted { 2 } else { 0 };
+            assert!(g.outbox.iter().any(|p| {
+                p.kind == PacketType::BuildAction && p.payload[..2] == [3, state]
+            }));
+        };
+        enable(&mut game);
+        assert!(!game.player_build_cheat(4));
+        request_crate(&mut game, false);
+        game.console_command("setaccesslevel builder admin");
+        request_crate(&mut game, false);
+        enable(&mut game);
+        assert!(game.player_build_cheat(4));
+        for position in [(10631.5, 9466.5, 1.), (10131.5, 9466.5, 0.)] {
+            game.positions.insert(4, position);
+            request_crate(&mut game, false);
+        }
+        game.positions.insert(4, start);
+        for demote in [false, true] {
+            request_crate(&mut game, true);
+            if demote {
+                game.console_command("setaccesslevel builder user");
+            } else {
+                game.on_role_packet(4, PacketType::Cheats, &[0; 6]);
+            }
+            assert!(!game.player_build_cheat(4));
+            game.outbox.clear();
+            game.tick_topology(game.now_ms() + 5000);
+            assert!(game.object_rows(at).is_empty());
+            assert!(game.outbox.iter().any(|p| {
+                p.kind == PacketType::BuildAction && p.payload[..2] == [3, 3]
+            }));
+            assert!(!game.outbox.iter().any(|p| {
+                p.kind == PacketType::SyncPlayerFields && p.payload.get(2) == Some(&64)
+            }));
+            game.console_command("setaccesslevel builder admin");
+            enable(&mut game);
+        }
+        request_crate(&mut game, true);
+        game.tick_topology(game.now_ms() + 5000);
+        assert_eq!(game.object_rows(at).len(), 1);
+        assert_eq!(game.object_rows(at)[0].name, "Wood_Crate_Lvl1");
+        assert_eq!(game.positions[&4], start);
+    }
+
+    #[test]
+    fn stock_build_cheat_does_not_inflate_structural_health() {
+        let media = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets");
+        let recipes = build_content::load(&media);
+        let data = nec_game::GameData::load(&media, "Muldraugh, KY").unwrap();
+        let mut game = Game::new(data.inventory(Box::new(nec_persist::MemoryStore::new()), 81));
+        game.prepare_character(1, "novice", 0, &[], &[], &[]).unwrap();
+        assert_eq!(game.build_skill(1), 0);
+        for (name, base, per_level) in [
+            ("WoodenWallFrame", 50, 20),
+            ("WoodenWindowFrameLvl1", 450, 20),
+            ("WoodenWallLvl1", 450, 20),
+            ("WoodDoorFrameLvl1", 0, 300),
+            ("WoodLampPillar", 0, 300),
+        ] {
+            let recipe = &recipes[name];
+            game.topology.legacy_woodwork.clear();
+            assert_eq!(game.entity_build_health(1, recipe), base, "{name}");
+            game.topology.legacy_woodwork.insert("novice".into(), 10_000);
+            let level = i32::from(game.build_skill(1));
+            assert!(level > 0);
+            assert_eq!(game.entity_build_health(1, recipe), base + level * per_level, "{name}");
+        }
+    }
+
+    #[test]
     fn captured_stock_entity_build_resolves_the_west_face_and_commits_materials() {
         let media = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets");
         let data = nec_game::GameData::load(&media, "Muldraugh, KY").unwrap();
@@ -7595,7 +8022,7 @@ mod tests {
         assert_eq!(histories(&game), 0);
         game.outbox.clear();
         game.on_build_action(1, &bytes);
-        let mut competing = game.topology.pending.values().next().unwrap().clone();
+        let mut competing = game.topology.pending.values().next().unwrap().job.clone();
         let duration = game.outbox.iter()
             .find(|packet| packet.kind == PacketType::BuildAction && packet.payload[..2] == [3, 2])
             .map(|packet| i64::from_be_bytes(packet.payload[4..12].try_into().unwrap()))
@@ -7635,7 +8062,9 @@ mod tests {
             b"\0\x01\x40\0\0\0\x01\0\x11WoodDoorFrameLvl1\0\0\0\x01");
         competing.id = 4;
         let due = competing.due;
-        game.topology.pending.insert((1, competing.id), competing);
+        game.topology.pending.insert(
+            (1, competing.id), PendingBuild { job: competing, cheat_at_accept: false },
+        );
         game.tick_topology(due);
         assert_eq!(game.object_rows(at).len(), 1);
         assert!(game.outbox.iter().any(|packet| {
@@ -8035,7 +8464,7 @@ mod composter_tests {
                 actor: 1, id: 4, at, recipe: name.into(),
                 sprite: data.world.tiles().sprite_id(sprite).unwrap(),
                 north: false, open_sprite: None, due: 0,
-                material_sources: vec![bag.clone()], entity_recipe: false, land_trap: None,
+                material_sources: vec![bag.clone()], entity_recipe: false, special: None,
             };
             assert_eq!(game.finish_build(&job), Err("carpentry skill is too low"));
             game.topology.legacy_woodwork.insert("builder".into(), 10000);

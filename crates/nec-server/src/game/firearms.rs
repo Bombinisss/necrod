@@ -431,18 +431,25 @@ impl Game {
             let updated = record
                 .with_weapon(tail)
                 .ok_or(Reject::Unsupported("invalid weapon tail"))?;
-            return self
-                .commit_firearm_step(
-                    actor,
-                    &job.item,
-                    updated,
-                    Some(tail.clone()),
-                    spent,
-                    edits,
-                    matches!(job.operation, Operation::Mount(_)),
-                    None,
-                )
-                .map(|()| None);
+            let hands = self.hands.get(&actor).copied();
+            self.commit_firearm_step(
+                actor,
+                &job.item,
+                updated,
+                Some(tail.clone()),
+                spent,
+                edits,
+                matches!(job.operation, Operation::Mount(_)),
+                None,
+            )?;
+            // Mounted parts change the held model. Ordinary round updates
+            // are private to the wielder (LuaManager.syncHandWeaponFields).
+            if hands.is_some_and(|pair| pair.0 == job.item.id)
+                && hands == self.hands.get(&actor).copied()
+            {
+                self.send_equip(actor, Target::OthersOfPlayer(actor));
+            }
+            return Ok(None);
         }
 
         let max_ammo = capacity(&info.script, &record)?;
@@ -782,7 +789,12 @@ impl Game {
         let rounds = info.script.weapon.ammo_per_shot.unwrap_or(1).max(1);
         let max = capacity(&info.script, &record)?;
         let mut count = record.current_ammo_count().expect("validated count");
-        if tail.is_jammed || (chamber && !tail.round_chambered) || (!chamber && count < rounds) {
+        // ISReloadWeaponAction.canShoot allows an empty weapon with this
+        // power. onShoot skips consumption only on a debug server. A normal
+        // dedicated server still consumes available ammo and tracks spent rounds.
+        if !self.player_unlimited_ammo(actor)
+            && (tail.is_jammed || (chamber && !tail.round_chambered) || (!chamber && count < rounds))
+        {
             return Err(Reject::Unsupported("the weapon cannot fire"));
         }
         let mut rng = self.bite_rng.clone();
@@ -896,7 +908,7 @@ impl Game {
         found
     }
 
-    fn new_ammo(&mut self, actor: i16, registry: i16, count: i32) -> Result<ItemEdit, Reject> {
+    pub(super) fn new_ammo(&mut self, actor: i16, registry: i16, count: i32) -> Result<ItemEdit, Reject> {
         let id = self.inventory.allocate_container_id();
         let item = self
             .inventory
@@ -985,8 +997,6 @@ impl Game {
         self.items_left_attachments(actor, &removed);
         if hands != previous_hands {
             self.publish_edited_hands(actor, hands);
-        } else if tail.is_some() && hands.0 == item.id {
-            self.send_equip(actor, Target::OthersOfPlayer(actor));
         }
         self.sync_carry_change(actor);
         Ok(())

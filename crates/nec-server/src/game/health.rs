@@ -377,11 +377,8 @@ impl Game {
         skill: &str,
         base: f32,
     ) {
-        let profession = self
-            .descriptors
-            .get(&player)
-            .and_then(|desc| nec_proto::survivor_desc_profession(desc));
-        self.experience.award(condition, profession.as_deref(), skill, base);
+        let descriptor = self.descriptors.get(&player).map_or(&[][..], Vec::as_slice);
+        self.experience.award_for_descriptor(condition, descriptor, skill, base);
     }
 
     pub(super) fn on_climb_state(
@@ -764,6 +761,12 @@ impl Game {
             )
             .inspect_err(|error| eprintln!("could not restore profile inventory: {error:?}"))
             .ok()?;
+        // prepare_character initializes creation boosts. A returning player
+        // already has the authoritative map, including a valid empty map.
+        // The separate legacy construction record predates that information.
+        if self.legacy_woodwork(online_id).is_none() {
+            self.descriptors.insert(online_id, saved.descriptor.clone());
+        }
         let profession = nec_proto::survivor_desc_profession(&saved.descriptor);
         // Old profiles cannot distinguish starting traits from traits gained later.
         match self.profile_craft_knowledge(online_id, profession.as_deref(), &[], &saved.condition, true) {
@@ -809,6 +812,10 @@ impl Game {
         nec_game::thermal::initialize(&mut character.condition);
         character.on_fire = saved.on_fire;
         character.extra_info_flags = self.restore_admin_overrides(online_id, saved.admin_overrides);
+        character.self_cheats = self.restore_self_cheats(online_id, saved.self_cheats);
+        if self.player_unlimited_endurance(online_id) {
+            character.condition.stats[ENDURANCE] = 1.0;
+        }
         self.bodies.insert(
             online_id,
             BodyHealth {
@@ -841,6 +848,7 @@ impl Game {
         visual: Option<&[u8]>,
     ) -> Option<StoreWrite> {
         let profile = SavedProfile {
+            self_cheats: self.saved_self_cheats(player),
             admin_overrides: self.saved_admin_overrides(player),
             position: *self.positions.get(&player)?,
             hands,
@@ -933,6 +941,7 @@ impl Game {
             return false;
         }
         if !already_ready {
+            self.editor_alarm_consumed((position.0.floor() as i32, position.1.floor() as i32, position.2.floor() as i32));
             self.clear_registered_spawn_building(player, position);
             self.light_updates.insert(player);
         }
@@ -968,18 +977,54 @@ impl Game {
         true
     }
 
-    pub(super) fn restore_god_mode_health(&mut self, player: i16) {
-        if self.dead.contains(&player) {
-            return;
+    // The caller has staged the new flags in this gameplay turn. Save the
+    // body and both sets of flags in the same profile before any relay.
+    pub(super) fn commit_power_profile(
+        &mut self,
+        player: i16,
+        heal: bool,
+        refill_endurance: bool,
+    ) -> bool {
+        if self.dead.contains(&player) || !self.health_sync.contains_key(&player) {
+            return true;
         }
-        let Some(body) = self.bodies.get_mut(&player) else {
-            return;
+        let Some(mut next) = self.bodies.get(&player).cloned() else {
+            return false;
         };
-        body.condition.restore_full_health();
-        self.corpse_sickness_rates.remove(&player);
-        self.send_health(player);
-        self.send_damage(player);
-        self.send_condition(player);
+        // A previously sampled carrying injury precedes this power change.
+        // Retry it in the same write so it cannot reappear after healing.
+        for injury in self.pending_load_injuries.get(&player).into_iter().flatten() {
+            injury.apply(&mut next);
+        }
+        let stop_fire = heal && next.on_fire;
+        if heal {
+            next.condition.restore_full_health();
+            next.on_fire = false;
+        }
+        if refill_endurance {
+            next.condition.stats[nec_proto::health::ENDURANCE] = 1.0;
+        }
+        let Some(writes) = self.ready_profile_writes_for(player, false, &next) else {
+            return false;
+        };
+        if let Err(error) = self.inventory.store_mut().commit(&writes) {
+            eprintln!("could not save powers for player {player}: {error}");
+            return false;
+        }
+        self.pending_load_injuries.remove(&player);
+        self.bodies.insert(player, next);
+        if stop_fire {
+            self.publish_player_fire(player, true);
+        }
+        if heal {
+            self.corpse_sickness_rates.remove(&player);
+            self.send_health(player);
+            self.send_damage(player);
+        }
+        if heal || refill_endurance {
+            self.send_condition(player);
+        }
+        true
     }
 
     fn send_health(&mut self, player: i16) {
@@ -1094,6 +1139,17 @@ impl Game {
         armor.publish(self, player);
     }
 
+    /// BodyDamage.Update skips UpdateStrength while God Mode is effective.
+    /// IsoGameCharacter starts at 8 on each join, then holds the last capacity
+    /// calculated outside God Mode. Unlimited Carry only masks the load.
+    pub(super) fn live_carry_capacity(&self, player: i16, body: &BodyHealth) -> i32 {
+        if self.player_god_mode(player) {
+            self.reported_carry.get(&player).map_or(8, |&(capacity, _)| capacity)
+        } else {
+            condition::carry_capacity(body)
+        }
+    }
+
     fn player_carry(&self, player: i16) -> Option<(i32, u8)> {
         self.player_carry_sample(player)
             .map(|(capacity, load, _)| (capacity, load))
@@ -1107,7 +1163,7 @@ impl Game {
         {
             return None;
         }
-        let capacity = condition::carry_capacity(body);
+        let capacity = self.live_carry_capacity(player, body);
         if self.player_unlimited_carry(player) {
             return Some((capacity, 0, 0.0));
         }
@@ -1652,6 +1708,12 @@ impl Game {
             if self.dead.contains(&player) || self.pending_player_deaths.contains_key(&player) {
                 continue;
             }
+            if body_updates > 0 && self.bodies.get(&player).is_some_and(|body| {
+                body.condition.stats[nec_proto::health::THIRST] > 0.1
+            }) {
+                // A failed transaction leaves both the need and the water intact for retry.
+                let _ = self.auto_drink(player, self.player_motion_flags(player));
+            }
             let Some((capacity, load, weight)) = self.player_carry_sample(player) else {
                 if self.bodies.contains_key(&player) {
                     deaths.push(player);
@@ -1822,7 +1884,7 @@ impl Game {
             if body.overall() <= 0.0 {
                 deaths.push(player);
             } else {
-                let updated = if condition::carry_capacity(body) != capacity {
+                let updated = if self.live_carry_capacity(player, body) != capacity {
                     self.player_carry(player).unwrap_or((capacity, load))
                 } else {
                     (capacity, load)
@@ -1960,6 +2022,7 @@ impl Game {
             load,
             sneaking: flags & PlayerPosition::SNEAKING != 0,
             god_mode: self.player_god_mode(player),
+            unlimited_endurance: self.player_unlimited_endurance(player),
             body_updates: 0,
             in_vehicle,
             clothing_discomfort,

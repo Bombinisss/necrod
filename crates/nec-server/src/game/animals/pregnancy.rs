@@ -6,7 +6,7 @@ pub(super) struct Pregnancy {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(super) father_genome: Vec<Vec<u8>>,
     pub elapsed_days: i32,
-    boundary: i64,
+    pub(super) boundary: i64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -179,6 +179,8 @@ mod tests {
         let started = game.world_age;
         let born = started - 2_400.0;
         let mut mother = Record {
+            invincible: false,
+            forced_hutch: None,
             next_pregnancy: None,
             id: 1,
             spawn: String::new(),
@@ -218,12 +220,17 @@ mod tests {
             eggs: 0,
             egg_day: None,
             fertility: None,
+            inactive_fertility: None,
+            inactive_pregnancy: None,
             yield_at: 900.0,
             pregnant_until: None,
             pregnancy: Some(Pregnancy::start(started, born)),
             mother: None,
             tied: None,
+            tether_paid: false,
+            keeper_acceptance: Default::default(),
             story_stake: false,
+            editor_skeleton: false,
             carcass: None,
             trapped: None,
         };
@@ -538,6 +545,19 @@ impl Game {
         if mother.health < 0.5 {
             return Some(Vec::new());
         }
+        let late_days = i64::from(pregnancy.elapsed_days - threshold);
+        let due_day = pregnancy.boundary.saturating_sub(late_days);
+        let count = species.litter_size.draw(mother.id, due_day);
+        self.stage_animal_litter(mother, species, age, due_day, count)
+    }
+
+    // The editor adds exactly one offspring even outside a pregnancy.
+    pub(super) fn stage_animal_litter(
+        &self, mother: &Record, species: &Species, age: f64, due_day: i64, count: i16,
+    ) -> Option<Vec<(i16, Record)>> {
+        let father = mother.fertility.as_ref().map(|f| f.father_genome.as_slice())
+            .or_else(|| mother.pregnancy.as_ref().map(|p| p.father_genome.as_slice()))
+            .unwrap_or_default();
         let young = species
             .young
             .as_ref()
@@ -555,9 +575,6 @@ impl Game {
         .find(|&at| {
             self.supports_ground_newborn(at) && self.animal_topology_obstacle(origin, at).is_none()
         })?;
-        let late_days = i64::from(pregnancy.elapsed_days - threshold);
-        let due_day = pregnancy.boundary.saturating_sub(late_days);
-        let count = species.litter_size.draw(mother.id, due_day);
         let last = self.animals.next.checked_add(count)?;
         Some(
             (self.animals.next + 1..=last)
@@ -567,7 +584,7 @@ impl Game {
                         let seed = self.zombie_seed ^ (mother.id as u64).rotate_left(32)
                             ^ (due_day as u64).rotate_left(16) ^ id as u64;
                         let rows = super::eggs::incubation::inherited_genome(
-                            &mother.genome, &pregnancy.father_genome, seed, mother.roster(species),
+                            &mother.genome, father, seed, mother.roster(species),
                         )?;
                         child.genome = rows.iter().map(nec_proto::animal::AnimalGene::encode).collect();
                     }
@@ -576,6 +593,7 @@ impl Game {
                     child.clamp_size(&self.animals.species[young], genes);
                     child.breed = mother.breed.clone();
                     child.mother = Some(mother.id);
+                    child.invincible = mother.invincible;
                     Some((id, child))
                 })
                 .collect::<Option<Vec<_>>>()?,

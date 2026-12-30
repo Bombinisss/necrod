@@ -106,7 +106,7 @@ pub(super) struct Reading {
     index: u8,
     bonus: BookBonus,
     total: i32,
-    start: i32,
+    start: Option<i32>,
     last: i32,
 }
 
@@ -139,9 +139,23 @@ impl Reading {
                 max,
             },
             total,
-            start,
+            start: Some(start),
             last: start,
         })
+    }
+}
+
+impl ReadJob {
+    pub(in crate::game) fn start(&mut self, duration: i64, instant: bool) -> u64 {
+        self.duration = duration;
+        // ISReadABook.getDuration returns before assigning startPage when
+        // instant. Only complete() may award the pages and bonus in that case.
+        if instant {
+            if let Some(reading) = &mut self.reading {
+                reading.start = None;
+            }
+        }
+        duration.max(0) as u64
     }
 }
 
@@ -156,7 +170,11 @@ impl Game {
             let duration = job.duration.max(1) as u64;
             let elapsed = duration.saturating_sub(action.due_ms.saturating_sub(now));
             let advanced = (elapsed as f64 / duration as f64 * f64::from(r.total)).floor() as i32;
-            let pages = r.start.saturating_add(advanced).min(r.total);
+            let pages = match r.start {
+                Some(start) => start.saturating_add(advanced).min(r.total),
+                None if now < action.due_ms => continue,
+                None => r.total,
+            };
             // A fully read copy still gets its first ReadAPage callback.
             if advanced == 0 || (pages == r.last && pages < r.total) {
                 continue;

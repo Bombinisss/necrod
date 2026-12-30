@@ -697,6 +697,58 @@ impl Game {
         self.hutch_dirt(at, &self.hutch_state(at))[1]
     }
 
+    pub(super) fn editor_hutch_dirt(&mut self, actor: i16, command: &Command) -> Option<()> {
+        let index = match command.verb.as_str() {
+            "dirt" => 0,
+            "nestBoxDirt" => 1,
+            _ => return None,
+        };
+        let at = (command.integer("x")?, command.integer("y")?, command.integer("z")?);
+        let &Value::Number(value) = Value::get(&command.args, "dirt")? else { return None };
+        if command.args.len() != 4 || !(0.0..=100.0).contains(&value)
+            || !self.player_animal_cheat(actor) || self.pending_player_deaths.contains_key(&actor)
+            || !self.editor_hutch_access(actor, at)
+        {
+            return None;
+        }
+        let mut state = self.hutch_state(at);
+        let mut dirt = self.hutch_dirt(at, &state);
+        dirt[index] = value as f32;
+        if state.dirt != Some(dirt) {
+            state.dirt = Some(dirt);
+            self.inventory.apply_item_edits(&[], vec![state.write(at).ok()?]).ok()?;
+            self.animal_fixtures.hutches.insert(at, state);
+        }
+        // ClientCommands.lua broadcasts the command. ServerCommands.lua
+        // resolves it only for clients with that hutch loaded.
+        self.push(Target::Near, PacketType::ClientCommand, command.encode_server());
+        Some(())
+    }
+
+    pub(super) fn advance_nest_cleaning(
+        &mut self,
+        actor: i16,
+        at: At,
+        host: HutchHost,
+        remaining: u64,
+    ) -> Result<Option<u64>, Reject> {
+        if self.dead.contains(&actor) || self.pending_player_deaths.contains_key(&actor)
+            || self.hutch_identity(at) != Some(host) || !self.near_site(actor, at, 3.0)
+            || !self.house_interaction_allowed(actor, at.0, at.1)
+        {
+            return Err(Reject::Unsupported("hutch no longer available"));
+        }
+        let mut state = self.hutch_state(at);
+        let mut dirt = self.hutch_dirt(at, &state);
+        if dirt[1] > 0. {
+            dirt[1] = if remaining == 0 { 0. } else { (dirt[1] - 1.).max(0.) };
+            state.dirt = Some(dirt);
+            self.inventory.apply_item_edits(&[], vec![state.write(at).map_err(Reject::Unsupported)?])?;
+            self.publish_hutch_state(at, state);
+        }
+        Ok((remaining > 0).then_some(remaining.min(super::animals::NEST_STEP_MS)))
+    }
+
     pub(super) fn hutch_floor_dirt(&self, at: At) -> f32 {
         self.hutch_dirt(at, &self.hutch_state(at))[0]
     }

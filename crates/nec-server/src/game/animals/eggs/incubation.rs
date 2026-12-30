@@ -12,7 +12,7 @@ use std::collections::HashSet;
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(in crate::game::animals) struct Fertility {
     pub elapsed_hours: i32,
-    hour: i64,
+    pub(in crate::game::animals) hour: i64,
     pub(in crate::game::animals) father_genome: Vec<Vec<u8>>,
 }
 
@@ -93,6 +93,7 @@ impl Record {
         {
             return;
         }
+        self.inactive_fertility = None;
         self.fertility = Some(Fertility {
             elapsed_hours: 1,
             hour: hour(age),
@@ -110,10 +111,7 @@ impl Record {
             fertility.elapsed_hours = fertility.elapsed_hours.saturating_add(elapsed);
             fertility.hour = now;
         }
-        if species
-            .eggs
-            .as_ref()
-            .is_none_or(|layer| fertility.elapsed_hours > layer.fertility_hours)
+        if fertility.elapsed_hours > species.eggs.as_ref().map_or(0, |layer| layer.fertility_hours)
         {
             self.fertility = None;
         }

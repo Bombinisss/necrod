@@ -120,7 +120,10 @@ impl ZombieWorld {
     }
 
     pub fn has_ordinary_zombies(&self) -> bool {
-        self.zombies.values().any(|record| !record.state.reanimated_player)
+        // The reanimation store restores both players and awakened zombie
+        // corpses before the ordinary population. Only the former have the
+        // player ownership/removal exemption. Both carry a server-owned link.
+        self.zombies.values().any(|record| record.packet.reanimated_body.is_none())
     }
 
     pub fn contains(&self, id: i16) -> bool {

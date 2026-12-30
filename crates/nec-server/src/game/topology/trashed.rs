@@ -301,7 +301,7 @@ impl Game {
                                 index,
                                 (opened, false, false, key),
                                 Some(door.health),
-                                object_state::door_sheet(self.inventory.store(), at, index),
+                                object_state::door_flags(self.inventory.store(), at, index),
                             ));
                             continue;
                         }

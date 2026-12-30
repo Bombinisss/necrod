@@ -223,6 +223,11 @@ impl Game {
                 }
             },
         );
+        // Stock DoLand calls BodyDamage.Update before checking for death.
+        // Restore the staged body before committing drops or queuing a corpse.
+        if self.player_god_mode(player) && outcome.health_reduction > 0.0 {
+            body.condition.restore_full_health();
+        }
         let dead = body.overall() <= 0.0;
         let hands = self.hands.get(&player).copied().unwrap_or((-1, -1));
         let drop_z = i8::try_from(at.2).ok().filter(|_| dead || outcome.try_drop_helmet).and_then(|z| {

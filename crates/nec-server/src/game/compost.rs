@@ -189,6 +189,10 @@ impl Game {
         {
             return None;
         }
+        self.bin_at(at)
+    }
+
+    fn bin_at(&self, at: At) -> Option<Bin> {
         let site = self.site(at)?;
         site.sprites
             .iter()
@@ -207,7 +211,33 @@ impl Game {
             })
     }
 
+    pub(super) fn set_editor_compost(
+        &mut self, at: At, index: i16, sprite: &str, amount: f64,
+    ) -> Option<()> {
+        let mut bin = self.bin_at(at)?;
+        if index != bin.index || sprite != bin.sprite() || !(0.0..=100.0).contains(&amount) {
+            return None;
+        }
+        bin.amount = amount as f32;
+        self.inventory.store_mut().commit(&[bin.write()]).ok()?;
+        self.announce_m8_square(at, PacketType::SyncCompost, bin.sync(sprite));
+        if sprite != bin.sprite() {
+            self.send_compost_sprite(&bin);
+        }
+        Some(())
+    }
+
     pub(crate) fn on_sync_compost(&mut self, actor: i16, payload: &[u8]) {
+        // Native gameplay transfers are committed server-side by finish_compost.
+        // An unsolicited 207 must not bypass the menu's edit permission.
+        if self.has_capability(actor, "UseDebugContextMenu")
+            && !self.pending_player_deaths.contains_key(&actor)
+        {
+            self.apply_compost_sync(actor, payload);
+        }
+    }
+
+    fn apply_compost_sync(&mut self, actor: i16, payload: &[u8]) {
         let mut r = Reader::new(payload);
         let (Ok(x), Ok(y), Ok(z), Ok(sprite), Ok(value), Ok(())) =
             (r.i32(), r.i32(), r.i32(), r.utf(), r.f32(), r.finish())
@@ -468,15 +498,24 @@ mod tests {
         assert_eq!(bin.index, 1);
         bin.amount = 12.5;
         let msg = bin.sync("carpentry_02_116");
+        let baseline = game.nearby_bin(1, at).unwrap().amount;
+        assert!(game.set_editor_compost(at, 2, "carpentry_02_116", 80.).is_none());
+        assert!(game.set_editor_compost(at, 1, "carpentry_02_117", 80.).is_none());
+        assert!(game.set_editor_compost(at, 1, "carpentry_02_116", f64::NAN).is_none());
+        fail();
+        assert!(game.set_editor_compost(at, 1, "carpentry_02_116", 80.).is_none());
+        assert_eq!(game.nearby_bin(1, at).unwrap().amount, baseline);
         game.on_sync_compost(1, &msg);
+        assert_ne!(game.nearby_bin(1, at).unwrap().amount, 12.5);
+        game.apply_compost_sync(1, &msg);
         assert_eq!(game.nearby_bin(1, at).unwrap().amount, 12.5);
         bin.amount = f32::NAN;
-        game.on_sync_compost(1, &bin.sync("carpentry_02_116"));
+        game.apply_compost_sync(1, &bin.sync("carpentry_02_116"));
         bin.amount = 0.0;
-        game.on_sync_compost(1, &bin.sync("camping_01_19"));
+        game.apply_compost_sync(1, &bin.sync("camping_01_19"));
         let mut trailing = bin.sync("carpentry_02_116");
         trailing.push(0);
-        game.on_sync_compost(1, &trailing);
+        game.apply_compost_sync(1, &trailing);
         assert_eq!(game.nearby_bin(1, at).unwrap().amount, 12.5);
         let bag = ContainerId::PlayerInventory { player: 1 };
         let reg = game
@@ -534,7 +573,7 @@ mod tests {
             .iter()
             .any(|e| e.kind == PacketType::UpdateItemSprite));
         bin.amount = 96.0;
-        game.on_sync_compost(1, &bin.sync("carpentry_02_116"));
+        game.apply_compost_sync(1, &bin.sync("carpentry_02_116"));
         let pour = Job {
             at,
             index: 1,
@@ -554,7 +593,7 @@ mod tests {
         );
         assert!(game.finish_compost(1, pour.clone()).is_err());
         bin.amount = 0.0;
-        game.on_sync_compost(1, &bin.sync("carpentry_02_117"));
+        game.apply_compost_sync(1, &bin.sync("carpentry_02_117"));
         game.finish_compost(1, pour).unwrap();
         let replacement = game.hands[&1].0;
         assert_ne!(replacement, held);
@@ -583,7 +622,7 @@ mod tests {
         let mut game = open();
         let mut bin = game.nearby_bin(1, at).unwrap();
         bin.amount = 17.5;
-        game.on_sync_compost(1, &bin.sync("carpentry_02_116"));
+        game.set_editor_compost(at, bin.index, "carpentry_02_116", bin.amount.into()).unwrap();
         drop(game);
         let game = open();
         let tiles = game.map.as_ref().unwrap().tiles();

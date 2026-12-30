@@ -108,7 +108,7 @@ impl Pasture {
 
 pub(super) struct Bite {
     zone: Zone,
-    floor: crate::game::topology::grass::GrazedSquare,
+    pub(super) floor: crate::game::topology::grass::GrazedSquare,
 }
 
 impl Game {
@@ -125,11 +125,11 @@ impl Game {
     }
 
     pub(super) fn can_graze(&self, a: &Record, species: &Species) -> bool {
-        let at = a.at();
-        if !species.eat_grass
-            || a.hunger < species.hunger_trigger
-            || self.animals.pasture.grazed(at)
-        {
+        species.eat_grass && a.hunger >= species.hunger_trigger && self.uncut_grass(a.at())
+    }
+
+    pub(super) fn uncut_grass(&self, at: At) -> bool {
+        if self.animals.pasture.grazed(at) {
             return false;
         }
         let Some(sq) = self.site(at) else {

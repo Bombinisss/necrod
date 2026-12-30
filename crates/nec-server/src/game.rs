@@ -60,6 +60,7 @@ mod chargers;
 mod health;
 mod item_stats;
 mod item_placement;
+mod heavy_item;
 mod landing;
 mod projectiles;
 mod effect_delivery;
@@ -176,6 +177,7 @@ enum Effect {
     /// `ISUnequipAction.complete()` (6c8).
     Unequip {
         item: i32,
+        placement_follows: bool,
     },
     Equip {
         item: i32,
@@ -187,11 +189,17 @@ enum Effect {
         item: i32,
     },
     Makeup(medical::makeup::Job),
+    Grooming(medical::grooming::Job),
     ClothingExtra(medical::clothing_extra::Job),
     AttachHotbar(attachments::AttachHotbar),
     Health(medical::Job),
     Fitness(health::fitness::Job),
+    Rest { animated: bool, deadline: u64 },
+    WakeOther(i16),
     Laundry(medical::laundry::Job),
+    Consolidate(medical::consolidate::Job),
+    Extinguish(medical::extinguish::Job),
+    StopAlarm(sounds::StopAlarm),
     TakeWater(medical::take_water::Job),
     TakeFuel(vehicles::PumpFill),
     ReadMap(ContainerId, i32),
@@ -216,6 +224,14 @@ enum Effect {
     Forage(foraging::Pickup),
     LandTrap(topology::land_traps::Job),
     RemoveVine(topology::grass::Vines),
+    ClearAshes(topology::ashes::Job),
+    Gather(topology::gather::Job),
+    Soil(topology::soil::Job),
+    Grave(topology::graves::Action),
+    Dump(medical::dump::Job),
+    CarriedRepair(vehicles::CarriedRepair),
+    Tailor(health::armor::tailoring::Job),
+    FieldTool(animals::field_tools::Job),
     RemoveGrass(topology::grass::Job),
     ChopTree(topology::trees::Job),
     Plug(topology::cold::Plug),
@@ -225,6 +241,7 @@ enum Effect {
     Device(televisions::Job),
     Generator(generators::Job),
     PlaceItem(item_placement::Job),
+    EquipHeavy(heavy_item::Job),
     Charger(chargers::Job),
     Lamp(lamps::Job),
     BuildEdit(topology::EditJob),
@@ -271,8 +288,24 @@ fn worn_indices(
     items: &[nec_proto::item::ItemRecord],
     worn: &[nec_proto::equip::WornGarment],
 ) -> Vec<(String, i16)> {
+    garment_indices(items, worn.iter())
+}
+
+fn saved_worn_indices(
+    items: &[nec_proto::item::ItemRecord],
+    worn: &[nec_proto::equip::WornGarment],
+) -> Vec<(String, i16)> {
+    // IsoPlayer.save uses object identity. A replacement with the same ID
+    // has no link to the old worn instance until it is explicitly worn.
+    garment_indices(items, worn.iter().filter(|garment| !garment.detached))
+}
+
+fn garment_indices<'a>(
+    items: &[nec_proto::item::ItemRecord],
+    worn: impl Iterator<Item = &'a nec_proto::equip::WornGarment>,
+) -> Vec<(String, i16)> {
     let saved = nec_proto::item::saved_order(items);
-    worn.iter()
+    worn
         .filter_map(|garment| {
             let index = saved.iter().position(|item| item.id() == garment.item_id)?;
             Some((garment.location.clone(), i16::try_from(index).ok()?))
@@ -299,6 +332,7 @@ fn worn_garment(
         });
     nec_proto::equip::WornGarment {
         item_id: item.id(),
+        detached: false,
         item_type: item_type.to_owned(),
         location: location.to_owned(),
         // ItemVisual and SyncClothingPacket.ItemDescription use -1
@@ -519,7 +553,6 @@ pub struct Game {
     time_speed: f64,
     next_world_save_ms: u64,
     thermal_players: std::collections::HashMap<i16, health::thermal::Track>,
-    skin: std::collections::HashMap<i16, (bool, bool)>,
     garments: std::collections::HashMap<i16, Vec<nec_game::body_damage::Garment>>,
     visuals: std::collections::HashMap<i16, Vec<u8>>,
     bite_rng: nec_game::loot::Rng,
@@ -729,7 +762,6 @@ impl Game {
             time_speed: 1.0,
             next_world_save_ms: 2_000,
             thermal_players: std::collections::HashMap::new(),
-            skin: std::collections::HashMap::new(),
             garments: std::collections::HashMap::new(),
             visuals: std::collections::HashMap::new(),
             bite_rng: nec_game::loot::Rng::new(entropy),
@@ -958,14 +990,6 @@ impl Game {
         self.bodies.insert(online_id, body);
         let garments = self.inventory.garments(online_id, &start.worn);
         self.garments.insert(online_id, garments);
-        // `CharacterTrait.THICK_SKINNED` / `THIN_SKINNED` by the request's resource names.
-        self.skin.insert(
-            online_id,
-            (
-                traits.iter().any(|t| t == "base:thickskinned"),
-                traits.iter().any(|t| t == "base:thinskinned"),
-            ),
-        );
         let descriptor = nec_proto::player::survivor_desc_with_skill_boosts(descriptor, &levels)
             .unwrap_or_else(|| descriptor.to_vec());
         self.descriptors.insert(online_id, descriptor);
@@ -1149,7 +1173,7 @@ impl Game {
         }
         let fired = accepted_entries.iter().any(|entry| !entry.standing_shove && !entry.stomp);
         if !accepted_entries.is_empty() {
-            if fired && !self.player_unlimited_ammo(online_id) && self.charge_firearm_shot(online_id, swing.weapon).is_err() {
+            if fired && self.charge_firearm_shot(online_id, swing.weapon).is_err() {
                 return;
             }
             self.sample_attack_heat(online_id);
@@ -1536,8 +1560,15 @@ impl Game {
                         && item.is_some()
                 }),
             HitTarget::Vehicle(id) => {
-                self.can_hit_vehicle(online_id, id)
-                    && item.is_some()
+                let Some(script) = item else { return false };
+                let range = if script.ranged && script.aimed_firearm
+                    && !entry.standing_shove && !entry.stomp
+                {
+                    record.and_then(|r| r.weapon()).map(|w| w.max_range).or(script.max_range)
+                } else {
+                    None
+                };
+                self.can_hit_vehicle(online_id, id, range)
             }
             HitTarget::Animal(id) => {
                 self.can_hit_animal(online_id, id)
@@ -2101,7 +2132,7 @@ impl Game {
         mut worn: Vec<nec_proto::equip::WornGarment>,
     ) -> Result<(), Reject> {
         worn.retain(|garment| items.iter().any(|item| item.id() == garment.item_id));
-        let indices = worn_indices(items, &worn);
+        let indices = saved_worn_indices(items, &worn);
         self.inventory.save_worn(online_id, &indices)?;
         self.publish_worn(online_id, items, worn);
         Ok(())
@@ -2341,7 +2372,7 @@ impl Game {
                 return;
             }
         };
-        if self.zombie_death_pending(hit.zombie) {
+        if hit.kind != 2 || !hit.hit_direction.is_finite() || self.zombie_death_pending(hit.zombie) {
             return;
         }
         if self.zombies.owner_of(hit.zombie) != Some(online_id) {
@@ -2362,6 +2393,7 @@ impl Game {
             return;
         };
         let Some(zombie) = self.zombies.packet(hit.zombie) else { return };
+        let contact = (zombie.x, zombie.y);
         let distance = (x - zombie.x).hypot(y - zombie.y);
         if self.reject_distant_contact(online_id, "ZombieHitPlayerPacket", distance) {
             return;
@@ -2370,9 +2402,6 @@ impl Game {
             online_id, "Target", "ZombieHitPlayerPacket: invalid target",
         ) {
             return;
-        }
-        if hit.bite_flags & BITE_DEFENDED != 0 {
-            return; // 6c2: `biteDefended` means the bite did not land
         }
         // A negative index asks the server to choose (`partIndex < 0`, 6c2); `MAX` (17) and
         // anything above is no part at all.
@@ -2387,12 +2416,18 @@ impl Game {
             );
             return;
         };
+        if hit.bite_flags & BITE_DEFENDED != 0 {
+            // HitCharacter.processServer relays before Bite.process skips damage.
+            self.relay_zombie_contact(online_id, target, contact, payload);
+            return;
+        }
         self.player_fall_on_front.insert(
             target,
             nec_proto::lifecycle::combat_fall_on_front(hit.target_character_flags),
         );
         let surrounding = self.zombies.attackers_of(target, x, y);
-        let (thick_skinned, thin_skinned) = self.skin.get(&target).copied().unwrap_or_default();
+        // Check Stats can change either trait after login.
+        let condition = &self.bodies[&target].condition;
         let zombie_position = self
             .zombies
             .packet(hit.zombie)
@@ -2411,8 +2446,8 @@ impl Game {
             // The equipped weapon is not tracked (`Equip` is not decoded): unarmed.
             weapon_level: -1,
             zombies_attacking: surrounding,
-            thick_skinned,
-            thin_skinned,
+            thick_skinned: nec_game::condition::has_trait(condition, "thickskinned"),
+            thin_skinned: nec_game::condition::has_trait(condition, "thinskinned"),
             // Stock BodyDamage excludes God Mode from the fatal group reaction.
             drag_down_at: (self.sandbox.zombies_drag_down && !self.player_god_mode(target))
                 .then(|| zombies_needed_to_drag_down(self.sandbox.strength)),
@@ -2503,6 +2538,7 @@ impl Game {
         }
         self.bodies.insert(target, body);
         self.bite_rng = rng;
+        self.relay_zombie_contact(online_id, target, contact, payload);
         let mut blood = Vec::new();
         if result.outcome == Outcome::Bite {
             if let Some(&(x, y, z)) = self.positions.get(&target) {
@@ -2556,6 +2592,27 @@ impl Game {
             if let Some((at, angle)) = zombie_position {
                 self.zombie_died(hit.zombie, at, -1, angle);
             }
+        }
+    }
+
+    // The animation belongs to the validated report. Damage, clothing and
+    // death are still rolled by the server, independently of this relay.
+    fn relay_zombie_contact(&mut self, owner: i16, target: i16, (x, y): (f32, f32), payload: &[u8]) {
+        let mut recipients = std::collections::BTreeSet::new();
+        for (&slot, &(px, py, _)) in &self.positions {
+            let id = self.connection_owner(slot);
+            if id == owner || self.delayed_exits.contains_key(&slot)
+                || !self.health_sync.contains_key(&slot) || !self.can_see_player(id, target)
+            {
+                continue;
+            }
+            let radius = f32::from(self.player_relevant_range(slot)) * 8.0;
+            if (px - x).abs() <= radius && (py - y).abs() <= radius {
+                recipients.insert(id);
+            }
+        }
+        for id in recipients {
+            self.push(Target::Player(id), PacketType::ZombieHitPlayer, payload.to_vec());
         }
     }
 
@@ -2649,7 +2706,7 @@ impl Game {
         let descriptor = self.descriptors.get(&target).map_or(&[][..], Vec::as_slice);
         let female = nec_proto::survivor_desc_is_female(descriptor).unwrap_or(false);
         prepare_human_corpse_inventory(&mut inventory, female);
-        let worn = worn_indices(&inventory.items, worn);
+        let worn = saved_worn_indices(&inventory.items, worn);
         let order = nec_proto::item::saved_order(&inventory.items);
         let attached: Vec<_> = self
             .attachment_links(&inventory.items)
@@ -2853,6 +2910,7 @@ impl Game {
         self.light_updates.remove(&online_id);
         self.delayed_exits.remove(&online_id);
         self.release_corpse_on_exit(online_id);
+        self.corpse_expiry.clear_releases(online_id);
         if !self.settle_player_fire(online_id) {
             self.settle_player_fire(online_id);
         }
@@ -2910,7 +2968,6 @@ impl Game {
         self.reported_movement.remove(&online_id);
         self.pending_load_injuries.remove(&online_id);
         self.forget_medical_life(online_id);
-        self.skin.remove(&online_id);
         self.garments.remove(&online_id);
         self.visuals.remove(&online_id);
         self.descriptors.remove(&online_id);
@@ -3020,12 +3077,18 @@ impl Game {
         let Some(&slot) = self.slots.get(&actor) else {
             return;
         };
-        let stock_crash =
-            command.slot == u8::MAX && command.module == "vehicle" && command.verb == "crash";
-        if (slot != i16::from(command.slot) && !stock_crash)
+        // GameServer.receiveClientCommand resolves -1 via getAnyPlayerFromConnection.
+        // This session has one actor. Never take an identity from the argument table
+        // or relax the explicit-slot requirement of negotiated extensions.
+        let implicit_actor = command.slot == u8::MAX && !command.module.starts_with("Necrod");
+        if (slot != i16::from(command.slot) && !implicit_actor)
             || self.dead.contains(&actor)
             || !self.positions.contains_key(&actor)
         {
+            return;
+        }
+        if command.module == "NecrodWorldEdit" {
+            self.negotiate_world_edit(actor, &command);
             return;
         }
         if command.module == "NecrodMovement" {
@@ -3033,6 +3096,26 @@ impl Game {
             return;
         }
         self.log_client_command(actor, &command);
+        if command.module == "hutch" {
+            self.editor_hutch_dirt(actor, &command);
+            return;
+        }
+        if command.module == "event" && command.verb == "thunder" {
+            self.editor_thunder(actor, &command);
+            return;
+        }
+        if command.module == "debugScenario" && command.verb == "addEnclosure" {
+            self.debug_enclosure(actor);
+            return;
+        }
+        if command.module == "debugAction" && matches!(command.verb.as_str(),"getDoorKey" | "getBuildingKey") {
+            self.editor_key(actor, &command);
+            return;
+        }
+        if matches!(command.module.as_str(), "bbq" | "fireplace") && command.verb == "setFuel" {
+            self.editor_fuel(actor, &command);
+            return;
+        }
         if command.module == "stove" && command.verb == "setOvenParamsAndToggle" {
             self.on_stove_panel(actor, &command);
             return;
@@ -3045,6 +3128,14 @@ impl Game {
             self.on_effect_command(actor, &command);
         }
         if command.module == "object" {
+            if matches!(command.verb.as_str(), "clearContainerExplore" | "updateOverlaySprite") {
+                self.on_container_refill(actor, &command);
+                return;
+            }
+            if matches!(command.verb.as_str(), "removeWorldItem" | "removeWorldItemsInArea") {
+                self.remove_world_items(actor, &command);
+                return;
+            }
             if command.verb == "emptyTrash" {
                 self.empty_trash(actor, &command);
                 return;
@@ -3057,6 +3148,12 @@ impl Game {
         }
         if command.module == "vehicle" {
             self.on_vehicle_command(actor, &command, crate::server_nanos() / 1_000_000);
+        }
+        if command.module == "player" && matches!(command.verb.as_str(),
+            "onHealthCheat" | "onHealthCheatCurrentPlayer")
+        {
+            self.on_health_cheat(actor, &command);
+            return;
         }
         if command.module == "player" && command.verb == "setWeight" {
             self.on_set_weight(actor, &command);
@@ -3332,7 +3429,7 @@ impl Game {
             {
                 return;
             }
-            if self.reconcile_generator_sync(online_id, square, sync.index)
+            if self.reconcile_generator_sync(online_id, square, &sync)
                 || self.reconcile_charger_sync(online_id, square, sync.index)
             {
                 return;
@@ -3388,6 +3485,34 @@ impl Game {
                     return;
                 }
                 let changes_lock = locked != door.locked || by_key != door.locked_by_key;
+                // Tools > Door Lock sends 197 even for a forced lock. Accept
+                // only the two lock flags and keep all other fields authoritative.
+                if changes_lock && tile.kind == nec_world::DoorKind::Plain
+                    && door.open == open && door.locked_by_key == (door.locked && key != -1)
+                    && !door.has_parts && !door.was_trying_toggle_locked && !door.was_trying_toggle_barricaded
+                    && online_id.is_some_and(|id| !self.dead.contains(&id)
+                        && self.has_capability(id, "UseDebugContextMenu") && self.near_site(id, square, 24.))
+                {
+                    let store = self.inventory.store();
+                    door.health = object_state::door_health_of(store, square, object).unwrap_or(tile.health);
+                    door.last_player = online_id.unwrap_or(-1);
+                    let write = object_state::door_with_sheet(square, object,
+                        (open, door.locked, door.locked_by_key, key), Some(door.health),
+                        object_state::door_flags(store, square, object));
+                    if self.inventory.store_mut().commit(&[write]).is_ok() {
+                        sync.body = door.encode();
+                        self.push(Target::Others(peer), PacketType::SyncIsoObject, sync.encode());
+                    }
+                    return;
+                }
+                if object_state::custom_locked(self.inventory.store(), square, object)
+                    && (changes_lock || (!open && door.open))
+                    && !(door.open && !open && !door.locked && !door.locked_by_key && key != -1
+                        && online_id.is_some_and(|id| self.near_site(id, square, 2.5)
+                            && self.inventory.has_building_key(id, key)))
+                {
+                    return;
+                }
                 let opens_locked = !open && (locked || by_key) && door.open;
                 if key != -1
                     && (changes_lock || opens_locked)
@@ -3832,9 +3957,6 @@ impl Game {
             self.service_chat_notice(online_id, &reply);
             return;
         }
-        if self.item_command(Some(online_id), &line).is_some() {
-            return;
-        }
         let reply = self.run_command(
             nec_game::commands::Caller::Player(&username),
             Some(online_id),
@@ -3861,6 +3983,7 @@ impl Game {
             .or_else(|| self.add_vehicle_command(caller, line))
             .or_else(|| self.staff_mode_command(caller, line))
             .or_else(|| self.xp_command(caller, line))
+            .or_else(|| self.item_command(caller, line))
             .or_else(|| self.remove_item_command(caller, line))
             .or_else(|| self.player_teleport_command(caller, line))
             .or_else(|| self.horde_command(caller, line))
@@ -3878,9 +4001,6 @@ impl Game {
         }
         if let Some(reply) = self.service_command(None, line) {
             return reply;
-        }
-        if let Some(result) = self.item_command(None, line) {
-            return result;
         }
         if let Some(result) = self.account_command(line) {
             return result.unwrap_or_else(|error| error).to_owned();
@@ -3970,8 +4090,13 @@ impl Game {
         if !self.teleport_service_player(who, (x, y, z)) {
             return "Unable to teleport player.".into();
         }
-        format!("{prefix}teleported to {},{},{} please wait two seconds to show the map around you.",
-            x.floor() as i32, y.floor() as i32, z.floor() as i32)
+        let actor = match caller {
+            Caller::Player(name) => name,
+            Caller::Console => "admin",
+        };
+        let coordinates = format!("{},{},{}", x.floor() as i32, y.floor() as i32, z.floor() as i32);
+        self.append_server_log("admin.log", &format!("{actor} teleported to {coordinates}"));
+        format!("{prefix}teleported to {coordinates} please wait two seconds to show the map around you.")
     }
 
     fn teleport_service_player(&mut self, who: i16, (x, y, z): (f32, f32, f32)) -> bool {
@@ -4264,6 +4389,7 @@ impl Game {
         if stance_changed {
             eprintln!("m5: player {from} sneaking: {sneaking}");
         }
+        let reliable_input = kind == PacketType::PlayerUpdateReliable;
         let kind = if stance_changed || sleep_changed {
             PacketType::PlayerUpdateReliable
         } else {
@@ -4273,8 +4399,24 @@ impl Game {
         // remote roster and the UDP stream are shared by all local slots.
         // motion_views is sorted by ID, with each owner's slots adjacent.
         let sender = self.connection_owner(from);
+        let views = self.motion_views(from, position.x, position.y);
+        // PlayerPacket.processServer also keeps higher roles and the default
+        // admin up to date at a distance. Send just the reliable snapshot,
+        // without granting proximity, replaying actions or disclosing ghosts.
+        if reliable_input {
+            let distant: Vec<_> = self.reliable_motion_observers(sender)
+                .filter(|id| self.health_sync.contains_key(id) && !self.dead.contains(id)
+                    && !self.delayed_exits.contains_key(id) && self.can_see_player(*id, from))
+                .filter(|id| !views.iter().any(|&(observer, _, relay)| {
+                    relay && self.connection_owner(observer) == *id
+                }))
+                .collect();
+            for id in distant {
+                self.push(Target::Player(id), kind, message.clone());
+            }
+        }
         let mut delivered = None;
-        for (observer, discover, relay) in self.motion_views(from, position.x, position.y) {
+        for (observer, discover, relay) in views {
             let recipient = self.connection_owner(observer);
             if recipient == sender { continue; }
             if discover {
@@ -4293,14 +4435,18 @@ impl Game {
         }
     }
 
-    fn wake_player(&mut self, player: i16, target: Target) {
+    fn clear_player_sleep(&mut self, player: i16) -> bool {
         use nec_proto::zombie::PlayerPosition;
         if let Some(motion) = self.latest_player_motion.get_mut(&player) {
             let _ = PlayerPosition::clear_motion_asleep(motion);
         }
-        if self.bodies.get_mut(&player).is_some_and(|body| {
+        self.bodies.get_mut(&player).is_some_and(|body| {
             std::mem::take(&mut body.condition.asleep)
-        }) {
+        })
+    }
+
+    fn wake_player(&mut self, player: i16, target: Target) {
+        if self.clear_player_sleep(player) {
             self.push(
                 target,
                 PacketType::WakeUpPlayer,
@@ -4436,10 +4582,12 @@ impl Game {
             let now = self.now_ms();
             let mut history = self.fall_history.get(&from).cloned().unwrap_or_default();
             if state.entering {
-                if !history.begin(now, (sx, sy, sz)) { return; }
+                // FastMove pins the client above the last stationary PlayerUpdate.
+                let pinned = sz > z + 0.5 && self.player_fast_move(from);
+                if !history.begin(now, (sx, sy, sz), pinned) { return; }
                 history.set_enter_packet(payload);
             } else if let Some(impact) = fall.landing_impact {
-                if !history.land(now, (sx, sy, sz), impact)
+                if !history.land(now, (sx, sy, sz), impact, self.player_fast_move(from))
                     || !self.apply_landing(from, [sx, sy, sz], impact, fall.climbing, Some(payload)) { return; }
                 if self.dead.contains(&from) || self.pending_player_deaths.contains_key(&from) { return; }
             } else {
@@ -4970,14 +5118,14 @@ impl Game {
                     return;
                 }
                 let request = packet.request.expect("a Request has its arguments");
-                if !action_classes::contains(&request.kind) {
+                let Some(duration_rule) = action_classes::lookup(&request.kind) else {
                     self.push(
                         Target::Peer(peer),
                         PacketType::NetTimedAction,
                         NetTimedAction::reject(packet.id, online_id).encode(),
                     );
                     return;
-                }
+                };
                 let owns_player = self.wire_player_is(online_id, packet.player);
                 let early_fitness = if owns_player && request.kind == "ISFitnessAction" {
                     self.pending_fitness_enter.remove(&online_id)
@@ -4989,6 +5137,10 @@ impl Game {
                 }
                 let verdict = if !owns_player {
                     Err("it names another player")
+                } else if request.kind == "ISRestAction" {
+                    self.prepare_rest(online_id, &request)
+                } else if request.kind == "ISWakeOtherPlayer" {
+                    self.prepare_wake_other(online_id, &request)
                 } else if matches!(request.kind.as_str(), "ISAddSheetRope" | "ISRemoveSheetRope") {
                     self.prepare_window_rope(online_id, &request).map(Effect::WindowRope)
                 } else if Self::is_slot_action(&request) {
@@ -5004,8 +5156,11 @@ impl Game {
                     })
                 } else if request.kind == "ISLightActions" {
                     self.prepare_lamp_action(online_id, &request).map(Effect::Lamp)
-                } else if request.kind == "ISDropWorldItemAction" {
-                    self.prepare_item_placement(online_id, &request.arguments).map(Effect::PlaceItem)
+                } else if request.kind == "ISEquipHeavyItem" {
+                    self.prepare_heavy_item(online_id, &request.arguments).map(Effect::EquipHeavy)
+                } else if matches!(request.kind.as_str(), "ISDropWorldItemAction" | "ISDropVehicleItemAction") {
+                    self.prepare_item_placement(online_id, &request.arguments, request.kind == "ISDropVehicleItemAction")
+                        .map(Effect::PlaceItem)
                 } else if self.is_build_edit(&request) {
                     self.prepare_build_edit(online_id, &request)
                         .map(Effect::BuildEdit)
@@ -5028,7 +5183,15 @@ impl Game {
                     self.prepare_pump_fill(online_id, &request).map(Effect::TakeFuel)
                 } else if request.kind == "ISTakeWaterAction" {
                     self.prepare_take_water(online_id, &request).map(Effect::TakeWater)
-                } else if request.kind == "ISFluidTransferAction" {
+                } else if request.kind == "ISConsolidateDrainable" {
+                    self.prepare_consolidation(online_id, &request).map(Effect::Consolidate)
+                } else if matches!(request.kind.as_str(), "ISLitCandleExtinguish" | "ISHurricaneLanternExtinguish") {
+                    self.prepare_extinguish(online_id, &request).map(Effect::Extinguish)
+                } else if matches!(request.kind.as_str(), "ISCutHair" | "ISTrimBeard" | "ISDyeHair") {
+                    self.prepare_grooming(online_id, &request).map(Effect::Grooming)
+                } else if request.kind == "ISStopAlarmClockAction" {
+                    self.prepare_stop_alarm(online_id, &request).map(Effect::StopAlarm)
+                } else if matches!(request.kind.as_str(), "ISFluidTransferAction" | "ISAddFluidFromItemAction") {
                     self.prepare_fluid_transfer(online_id, &request).map(Effect::FluidTransfer)
                 } else if request.kind == "ISFluidEmptyAction" {
                     self.prepare_fluid_empty(online_id, &request).map(Effect::FluidEmpty)
@@ -5066,6 +5229,22 @@ impl Game {
                     self.prepare_compost(online_id, &request).map(Effect::Compost)
                 } else if request.kind == "ISForageAction" {
                     self.prepare_forage_pickup(online_id, &request).map(Effect::Forage)
+                } else if request.kind == "ISClearAshes" {
+                    self.prepare_ash_removal(online_id, &request).map(Effect::ClearAshes)
+                } else if matches!(request.kind.as_str(), "ISTakeBricks" | "ISPickUpGroundCoverItem") {
+                    self.prepare_gather(online_id, &request).map(Effect::Gather)
+                } else if matches!(request.kind.as_str(), "ISShovelGround" | "CreateChumFromGroundSandAction") {
+                    self.prepare_soil(online_id, &request).map(Effect::Soil)
+                } else if matches!(request.kind.as_str(), "ISBuryCorpse" | "ISFillGrave") {
+                    self.prepare_grave(online_id, &request).map(Effect::Grave)
+                } else if request.kind == "ISDumpContentsAction" {
+                    self.prepare_dump(online_id, &request).map(Effect::Dump)
+                } else if request.kind == "ISFixAction" {
+                    self.prepare_carried_repair(online_id, &request).map(Effect::CarriedRepair)
+                } else if matches!(request.kind.as_str(), "ISRepairClothing" | "ISRemovePatch") {
+                    self.prepare_tailoring(online_id, &request).map(Effect::Tailor)
+                } else if matches!(request.kind.as_str(), "ISPickupDung" | "ISScything") {
+                    self.prepare_field_action(online_id, &request).map(Effect::FieldTool)
                 } else if request.kind == "ISRemoveBush" {
                     self.prepare_bush_removal(online_id, &request)
                 } else if request.kind == "ISPlugUnplugAction" {
@@ -5159,6 +5338,7 @@ impl Game {
                     match request.equip {
                         Some(equip) if request.kind == "ISUnequipAction" => Ok(Effect::Unequip {
                             item: equip.item.unwrap_or(-1),
+                            placement_follows: heavy_item::placement_follows(&request.arguments),
                         }),
                         Some(equip) => Ok(Effect::Equip {
                             item: equip.item.unwrap_or(-1),
@@ -5170,6 +5350,9 @@ impl Game {
                 };
                 match verdict {
                     Ok(mut effect) => {
+                        let instant = self.instant_actions_enabled(online_id)
+                            || (request.kind == "ISMoveablesAction"
+                                && self.player_movables_cheat(online_id));
                         if let Effect::AttachHotbar(current) = &effect {
                             if self.timed.iter().any(|action| {
                                 (action.online_id, action.id) == (online_id, packet.id)
@@ -5178,7 +5361,9 @@ impl Game {
                                 self.push(
                                     Target::Peer(peer),
                                     PacketType::NetTimedAction,
-                                    NetTimedAction::accept(packet.id, online_id, -1).encode(),
+                                    NetTimedAction::accept(
+                                        packet.id, online_id, duration_rule.duration_ms(-1, instant),
+                                    ).encode(),
                                 );
                                 return;
                             }
@@ -5188,8 +5373,12 @@ impl Game {
                         // An equip lasts `maxTimeInit * 20` ms (6c6).
                         let duration = match &effect {
                             Effect::Health(job) => job.duration(),
+                            Effect::WakeOther(_) => 30 * nec_proto::timed_action::DURATION_UNIT_MS,
                             Effect::Fitness(_) => health::fitness::DURATION,
                             Effect::Laundry(job) => job.duration,
+                            Effect::Consolidate(_) => medical::consolidate::DURATION,
+                            Effect::Extinguish(_) => nec_proto::timed_action::DURATION_UNIT_MS,
+                            Effect::StopAlarm(_) => 20 * nec_proto::timed_action::DURATION_UNIT_MS,
                             Effect::TakeWater(job) => job.duration,
                             Effect::TakeFuel(job) => job.duration,
                             Effect::ReadMap(..) => 30 * nec_proto::timed_action::DURATION_UNIT_MS,
@@ -5198,6 +5387,7 @@ impl Game {
                             Effect::FluidEmpty(job) => job.duration,
                             Effect::ClothingExtra(job) => job.duration,
                             Effect::Makeup(_) => nec_proto::timed_action::DURATION_UNIT_MS,
+                            Effect::Grooming(job) => job.duration,
                             Effect::DressingCraft(_) => medical::dressing_craft::DURATION,
                             Effect::Craft(job) => job.duration,
                             Effect::AddIngredient(job) => job.duration,
@@ -5212,6 +5402,14 @@ impl Game {
                             Effect::Compost(job) => job.duration(),
                             Effect::Forage(_) => foraging::PICKUP_DURATION,
                             Effect::RemoveVine(_) => 100 * nec_proto::timed_action::DURATION_UNIT_MS,
+                            Effect::ClearAshes(_) => 60 * nec_proto::timed_action::DURATION_UNIT_MS,
+                            Effect::Gather(job) => job.duration,
+                            Effect::Soil(job) => job.duration,
+                            Effect::Grave(job) => job.duration(),
+                            Effect::Dump(_) => 100 * nec_proto::timed_action::DURATION_UNIT_MS,
+                            Effect::CarriedRepair(_) => 60 * nec_proto::timed_action::DURATION_UNIT_MS,
+                            Effect::Tailor(job) => job.duration,
+                            Effect::FieldTool(_) => 250 * nec_proto::timed_action::DURATION_UNIT_MS,
                             Effect::Plug(_) => 100 * nec_proto::timed_action::DURATION_UNIT_MS,
                             Effect::ChopTree(_) => -1,
                             Effect::RemoveGrass(job) => job.duration(self.bodies.get(&online_id).map_or(5, |body| {
@@ -5226,6 +5424,7 @@ impl Game {
                             Effect::Device(_) => 30 * nec_proto::timed_action::DURATION_UNIT_MS,
                             Effect::Generator(job) => job.duration,
                             Effect::PlaceItem(job) => job.duration,
+                            Effect::EquipHeavy(_) => 100 * nec_proto::timed_action::DURATION_UNIT_MS,
                             Effect::Charger(job) => job.duration,
                             Effect::Lamp(job) => job.duration,
                             Effect::BuildEdit(job) => job.duration,
@@ -5241,6 +5440,9 @@ impl Game {
                                 .and_then(|equip| equip.duration_ms)
                                 .unwrap_or_else(|| duration_ms(&request.kind)),
                         };
+                        // Only the corresponding stock action can opt into
+                        // instant completion. Its ordinary validation ran above.
+                        let duration = duration_rule.duration_ms(duration, instant);
                         // Reading applies adjustMaxTime in action units inside
                         // literature_duration, before conversion to milliseconds.
                         let mut timing_scale = if matches!(effect, Effect::Fitness(_) | Effect::ChopTree(_))
@@ -5266,27 +5468,41 @@ impl Game {
                             Effect::ChopTree(_) => topology::trees::INTERVAL,
                             Effect::Animal(job) => {
                                 job.set_gather_end(self.now_ms().saturating_add(adjusted.max(0) as u64));
-                                job.first_delay().map_or(adjusted.max(0) as u64, scale_delay)
+                                if job.cleaning_nest().is_some() {
+                                    // ISHutchCleanNest schedules its events in real milliseconds.
+                                    adjusted.clamp(0, animals::NEST_STEP_MS as i64) as u64
+                                } else {
+                                    job.first_delay().map_or(adjusted.max(0) as u64, scale_delay)
+                                }
                             }
                             Effect::Firearm(job) => scale_delay(job.first_delay()),
-                            Effect::Fire(job) => job.interval().map_or(adjusted.max(0) as u64, scale_delay),
-                            Effect::Fitness(job) => job.exercise().period_ms,
-                            Effect::Laundry(job) if job.is_towel() => {
-                                medical::laundry::TOWEL_STEP_MS
+                            Effect::Fire(job) => {
+                                // Keep the unscaled action clock for animation progress.
+                                // Thermal scaling applies once to each scheduled delay.
+                                job.duration = duration;
+                                let end = adjusted.max(0) as u64;
+                                job.interval().map_or(end, |period| scale_delay(period).min(end))
                             }
-                            Effect::AttachHotbar(_) => attachments::ATTACH_CONNECT_MS,
+                            Effect::Fitness(job) => job.exercise().period_ms,
+                            Effect::Rest { deadline, .. } => {
+                                *deadline = self.now_ms().saturating_add(adjusted.max(0) as u64);
+                                adjusted.clamp(0, 100) as u64
+                            }
+                            Effect::Laundry(job) if job.is_towel() => {
+                                job.start_towel(adjusted)
+                            }
+                            Effect::Consolidate(job) => job.start(self.now_ms(), adjusted),
+                            Effect::Fishing(job) => job.start(self.now_ms(), adjusted),
+                            Effect::AttachHotbar(_) if adjusted < 0 => attachments::ATTACH_CONNECT_MS,
                             Effect::Vehicle(job) => {
                                 job.duration = adjusted;
-                                if job.vehicle_wash() { 700 } else { adjusted.max(0) as u64 }
+                                if job.vehicle_wash() && adjusted < 0 { 700 } else { adjusted.max(0) as u64 }
                             }
                             Effect::Health(job) => {
                                 job.set_duration(adjusted);
                                 adjusted.max(0) as u64
                             }
-                            Effect::ReadCraftBook(job) => {
-                                job.duration = adjusted;
-                                adjusted.max(0) as u64
-                            }
+                            Effect::ReadCraftBook(job) => job.start(adjusted, instant),
                             Effect::TakeFuel(job) => {
                                 job.duration = adjusted;
                                 adjusted.clamp(0, 100) as u64
@@ -5295,10 +5511,7 @@ impl Game {
                                 job.duration = adjusted;
                                 adjusted.max(0) as u64
                             }
-                            Effect::FluidTransfer(job) => {
-                                job.duration = adjusted;
-                                adjusted.max(0) as u64
-                            }
+                            Effect::FluidTransfer(job) => job.start(self.now_ms(), adjusted),
                             Effect::FluidEmpty(job) => {
                                 job.duration = adjusted;
                                 adjusted.max(0) as u64
@@ -5411,6 +5624,29 @@ impl Game {
         }
     }
 
+    fn prepare_rest(
+        &self,
+        actor: i16,
+        request: &nec_proto::timed_action::TimedRequest,
+    ) -> Result<Effect, &'static str> {
+        use nec_proto::timed_action::{Argument, arguments};
+        let args = arguments(&request.arguments).map_err(|_| "invalid rest arguments")?;
+        if self.dead.contains(&actor)
+            || !matches!(Argument::named(&args, "character"), Some(Argument::Player(id, 0)) if self.wire_player_is(actor, *id))
+        {
+            return Err("invalid rest actor");
+        }
+        let Some(Argument::Object(bed)) = Argument::named(&args, "bed") else {
+            return Err("missing rest furniture");
+        };
+        if bed.index < 0 || !self.near_site(actor, (bed.x, bed.y, bed.z.into()), 2.0) {
+            return Err("rest furniture out of reach");
+        }
+        let animated = Argument::named(&args, "useAnimations")
+            .and_then(Argument::boolean).ok_or("missing rest mode")?;
+        Ok(Effect::Rest { animated, deadline: 0 })
+    }
+
     /// Whether a requested action can run, and what the server does when it ends.
     fn judge_action(
         &mut self,
@@ -5436,7 +5672,8 @@ impl Game {
                 };
                 let square = (at.x, at.y, at.z.into());
                 let (open, locked, by_key, _) = self.door_state(square, at.index, &door);
-                if ((!open && (locked || by_key)) || self.aperture_is_barricaded(square, door.north))
+                let custom = object_state::custom_locked(self.inventory.store(), square, at.index);
+                if ((!open && (locked || by_key || custom)) || self.aperture_is_barricaded(square, door.north))
                     && !self.door_within_reach(online_id, reference)
                 {
                     return Err("the door is out of reach");
@@ -5537,7 +5774,8 @@ impl Game {
             return None;
         };
         let (open, locked, by_key, _) = self.door_state(square, at.index, &tile);
-        (tile.kind == nec_world::DoorKind::Plain && !locked && !by_key).then_some((tile, open))
+        (tile.kind == nec_world::DoorKind::Plain && !locked && !by_key
+            && !object_state::custom_locked(self.inventory.store(), square, at.index)).then_some((tile, open))
     }
 
     /// The toggle of `ISOpenCloseDoor.complete()`: flip the door, record it, tell every
@@ -5569,7 +5807,8 @@ impl Game {
         if self.aperture_is_barricaded(square, door.north) {
             return Err(Reject::Unsupported("the door is barricaded"));
         }
-        if door.kind != nec_world::DoorKind::Garage && (locked || by_key) && !open {
+        let custom = object_state::custom_locked(self.inventory.store(), square, at.index);
+        if door.kind != nec_world::DoorKind::Garage && (locked || by_key || custom) && !open {
             if !self.can_open_authored_lock(online_id, at, door, key_id) {
                 return Err(Reject::Unsupported("player cannot open the locked door"));
             }
@@ -5811,13 +6050,35 @@ impl Game {
                 continue;
             }
             let mut action = self.timed.remove(index);
-            if let Effect::Laundry(job) = &action.effect {
-                let result = if job.is_towel() {
-                    self.advance_laundry_towel(action.online_id, job)
-                } else {
-                    self.finish_laundry_action(action.online_id, job)
-                        .map(|()| None)
-                };
+            let unscaled_step = match &mut action.effect {
+                // ISRestAction.serverStart checks every 100 ms. The local animation
+                // marker does not cross the wire. The server sees the chair exit
+                // via packet 87. Rest itself never grants a seated posture.
+                Effect::Rest { animated, deadline } => {
+                    let active = if *animated {
+                        matches!(self.player_seating.get(&action.online_id), Some(PlayerSeating::Furniture(_)))
+                    } else {
+                        self.bodies.get(&action.online_id).is_some_and(|body| {
+                            body.condition.stats[nec_proto::health::ENDURANCE] < 1.0
+                        })
+                    };
+                    let left = deadline.saturating_sub(now);
+                    Some(Ok((active && left > 0).then_some(left.min(100))))
+                }
+                Effect::Animal(job) => job.cleaning_nest().map(|(at, host, deadline)| {
+                    self.advance_nest_cleaning(action.online_id, at, host, deadline.saturating_sub(now))
+                }),
+                Effect::FluidTransfer(job) => self.advance_item_pour(action.online_id, job, now),
+                Effect::Fishing(job) => self.advance_fishing_pickup(action.online_id, job, now),
+                Effect::Consolidate(job) => Some(self.advance_consolidation(action.online_id, job, now)),
+                Effect::Extinguish(job) => Some(self.finish_extinguish(action.online_id, job).map(|()| None)),
+                Effect::StopAlarm(job) => Some(self.finish_stop_alarm(action.online_id, job).map(|()| None)),
+                Effect::Grooming(job) => Some(self.finish_grooming(action.online_id, job).map(|()| None)),
+                Effect::Laundry(job) if job.is_towel() => Some(self.advance_laundry_towel(action.online_id, job)),
+                Effect::Laundry(job) => Some(self.finish_laundry_action(action.online_id, job).map(|()| None)),
+                _ => None,
+            };
+            if let Some(result) = unscaled_step {
                 let reply = match result {
                     Ok(Some(interval)) => {
                         action.due_ms = now.saturating_add(interval);
@@ -5825,14 +6086,18 @@ impl Game {
                         continue;
                     }
                     Err(Reject::Storage(error)) => {
-                        eprintln!("laundry action {} will retry: {error}", action.id);
+                        eprintln!("timed action {} will retry: {error}", action.id);
                         action.due_ms = now.saturating_add(100);
                         self.timed.push(action);
                         continue;
                     }
+                    // The lantern callback returns an item, not Lua true. Stock
+                    // sends the replacement and then a state-zero reply.
+                    Ok(None) if matches!(&action.effect, Effect::Extinguish(job) if job.lantern) =>
+                        NetTimedAction::reject(action.id, action.online_id),
                     Ok(None) => NetTimedAction::done(action.id, action.online_id),
                     Err(error) => {
-                        eprintln!("laundry action {} failed: {error:?}", action.id);
+                        eprintln!("timed action {} failed: {error:?}", action.id);
                         NetTimedAction::reject(action.id, action.online_id)
                     }
                 };
@@ -5877,6 +6142,16 @@ impl Game {
                 self.timed.push(action);
                 continue;
             }
+            // ISHutchGrabEgg includes five extra action units after the last
+            // event. Keep the queue occupied without running another pickup.
+            if let (Some(Ok(None)), Effect::Animal(job)) = (&ongoing, &action.effect) {
+                if let Some(end) = job.egg_deadline().filter(|&end| end > now) {
+                    action.effect = Effect::None;
+                    action.due_ms = end;
+                    self.timed.push(action);
+                    continue;
+                }
+            }
             if let Some(started) = self.aim_rack_start(action.online_id, &action.effect) {
                 self.settle_firearm_rack(action.online_id, started, now);
             }
@@ -5895,7 +6170,9 @@ impl Game {
                         primary,
                         two_hands,
                     } => self.complete_equip(action.online_id, item, primary, two_hands),
-                    Effect::Unequip { item } => self.complete_unequip(action.online_id, item),
+                    Effect::Unequip { item, placement_follows } => {
+                        self.finish_unequip_action(action.online_id, item, placement_follows)
+                    }
                     Effect::ReadMap(container, item) => {
                         self.complete_map_read(action.online_id, &container, item)
                     }
@@ -5908,7 +6185,19 @@ impl Game {
                         self.complete_hotbar_attach(action.online_id, action.id, job)
                     }
                     Effect::Health(job) => self.finish_health_action(action.online_id, job),
-                    Effect::Laundry(_) => unreachable!("handled above"),
+                    Effect::WakeOther(target) => {
+                        self.finish_wake_other(action.online_id, target);
+                        // ISWakeOtherPlayer.complete sends the object change but returns
+                        // nil. Stock follows it with a state-zero reply, even on success.
+                        self.push(
+                            Target::Player(action.online_id),
+                            PacketType::NetTimedAction,
+                            NetTimedAction::reject(action.id, action.online_id).encode(),
+                        );
+                        continue;
+                    }
+                    Effect::Laundry(_) | Effect::Consolidate(_) | Effect::Rest { .. }
+                    | Effect::Grooming(_) | Effect::StopAlarm(_) | Effect::Extinguish(_) => unreachable!("handled above"),
                     Effect::TakeFuel(_) => unreachable!("handled by pump progress"),
                     Effect::TakeWater(job) => self
                         .advance_take_water(action.online_id, &job, 1.0)
@@ -5941,6 +6230,14 @@ impl Game {
                     Effect::Compost(job) => self.finish_compost(action.online_id, job).map_err(Reject::Unsupported),
                     Effect::Forage(job) => self.finish_forage_pickup(action.online_id, job),
                     Effect::RemoveVine(job) => self.finish_vine_removal(action.online_id, job),
+                    Effect::ClearAshes(job) => self.finish_ash_removal(action.online_id, job),
+                    Effect::Gather(job) => self.finish_gather(action.online_id, job),
+                    Effect::Soil(job) => self.finish_soil(action.online_id, job),
+                    Effect::Grave(job) => self.finish_grave(action.online_id, job),
+                    Effect::Dump(job) => self.finish_dump(action.online_id, job),
+                    Effect::CarriedRepair(job) => self.finish_carried_repair(action.online_id, job),
+                    Effect::Tailor(job) => self.finish_tailoring(action.online_id, job),
+                    Effect::FieldTool(job) => self.finish_field_action(action.online_id, job),
                     Effect::Plug(job) => self.finish_plug(action.online_id, job),
                     Effect::RemoveGrass(job) => self.finish_grass_removal(action.online_id, job),
                     Effect::LandTrap(job) => self.finish_land_trap_action(action.online_id, job)
@@ -5961,6 +6258,7 @@ impl Game {
                         .finish_generator_action(action.online_id, job)
                         .map_err(Reject::Unsupported),
                     Effect::PlaceItem(job) => self.finish_item_placement(action.online_id, job),
+                    Effect::EquipHeavy(job) => self.finish_heavy_item(action.online_id, job),
                     Effect::Lamp(job) => self.finish_lamp_action(action.online_id, job).map_err(Reject::Unsupported),
                     Effect::Charger(job) => self
                         .finish_charger_action(action.online_id, job)
@@ -7266,8 +7564,8 @@ mod tests {
         game.teleport_service_player(1, (10.0, 10.0, 2.0));
         let now = game.now_ms();
         let history = game.fall_history.get_mut(&1).unwrap();
-        assert!(history.begin(now, (10.0, 10.0, 1.648)));
-        assert!(history.land(now + 1000, (10.0, 10.0, 0.0), 4.47));
+        assert!(history.begin(now, (10.0, 10.0, 1.648), false));
+        assert!(history.land(now + 1000, (10.0, 10.0, 0.0), 4.47, false));
     }
 
     #[test]
@@ -8564,6 +8862,108 @@ mod tests {
     }
 
     #[test]
+    fn wake_other_rechecks_sleep_and_relevance_before_the_stock_state_zero_reply() {
+        let mut game = game();
+        game.setup_m7_options("SleepAllowed=true", None, None).unwrap();
+        game.player_ready(1, (60.5, 0.5, 0.));
+        game.slots.insert(1, 0);
+        for (id, name, x) in [(300, "sleeper", 61.5), (9, "witness", 62.5), (10, "far", 900.)] {
+            game.prepare_character(id, name, 0, &[], &[], &[]).unwrap();
+            game.player_ready(id, (x, 0.5, 0.));
+            game.remote_players.insert((id, 300));
+        }
+        // Stock wakePlain, rewritten for owner slot zero and remote ID 300.
+        let request = unhex(concat!(
+            "370100000011495357616b654f74686572506c61796572000000000002",
+            "0100096368617261637465720800010001000b6f74686572506c6179657208012cff"
+        ));
+        let begin = |game: &mut Game| {
+            game.outbox.clear();
+            game.on_net_timed_action(peer(), 1, &request);
+            assert_eq!(game.outbox[0].payload, NetTimedAction::accept(55, 1, 600).encode());
+            game.outbox.clear();
+            game.timed[0].due_ms
+        };
+        let reject = NetTimedAction::reject(55, 1).encode();
+        game.outbox.clear();
+        game.on_net_timed_action(peer(), 1, &request);
+        assert_eq!(game.outbox[0].payload, reject);
+        assert!(game.timed.is_empty());
+        game.bodies.get_mut(&300).unwrap().condition.asleep = true;
+        let end = begin(&mut game);
+        game.finish_after_animals(end - 1);
+        assert!(game.bodies[&300].condition.asleep);
+        game.positions.insert(1, (90., 0.5, 0.));
+        game.finish_after_animals(end);
+        assert!(game.bodies[&300].condition.asleep);
+        assert!(of_kind(&game.outbox, PacketType::ObjectChange).is_empty());
+        game.positions.insert(1, (60.5, 0.5, 0.));
+        let end = begin(&mut game);
+        game.finish_after_animals(end);
+        assert!(!game.bodies[&300].condition.asleep);
+        let changes = of_kind(&game.outbox, PacketType::ObjectChange);
+        assert_eq!(changes.len(), 3);
+        for id in [1, 9, 300] {
+            assert!(changes.iter().any(|p| p.target == Target::Player(id)
+                && p.payload == [1, 1, 44, 31]));
+        }
+        assert_eq!(game.outbox.last().unwrap().payload, reject);
+        game.bodies.get_mut(&300).unwrap().condition.asleep = true;
+        let end = begin(&mut game);
+        game.forget_medical_life(300);
+        game.finish_after_animals(end);
+        assert!(game.timed.is_empty());
+        assert!(game.bodies[&300].condition.asleep);
+        assert!(of_kind(&game.outbox, PacketType::ObjectChange).is_empty());
+    }
+
+    #[test]
+    fn chair_rest_keeps_the_stock_timer_until_exit_cancel_or_timeout() {
+        let mut game = game();
+        let pos = [10747.67, 9414.715, 0.];
+        game.player_ready(1, (pos[0], pos[1], pos[2]));
+        game.slots.insert(1, 0);
+        // 42.23.0 stock chairPlain frame 319, character mapped to local slot 0.
+        let request = unhex(concat!(
+            "20010000000c495352657374416374696f6e00000000000301000963686172616374657208000000",
+            "01000362656407010002000029fb000024c60001000d757365416e696d6174696f6e730501"
+        ));
+        let begin = |g: &mut Game| {
+            g.outbox.clear();
+            g.on_net_timed_action(peer(), 1, &request);
+            assert_eq!(g.outbox[0].payload, NetTimedAction::accept(32, 1, 200_000).encode());
+            g.timed[0].due_ms
+        };
+        let done = |g: &Game| of_kind(&g.outbox, PacketType::NetTimedAction)
+            .iter().filter(|p| p.payload == NetTimedAction::done(32, 1).encode()).count();
+        let first = begin(&mut game);
+        game.finish_after_animals(first);
+        assert_eq!(done(&game), 1);
+        assert!(!game.player_seating.contains_key(&1));
+        let seat = seating_state(1, pos, Some(Seating::Furniture), true);
+        game.on_player_state(1, &seat);
+        let first = begin(&mut game);
+        game.finish_after_animals(first + 8_000);
+        assert_eq!(done(&game), 0);
+        game.on_player_state(1, &seating_state(1, pos, Some(Seating::Furniture), false));
+        game.finish_after_animals(first + 8_100);
+        assert_eq!(done(&game), 1);
+        assert!(game.timed.is_empty());
+        game.on_player_state(1, &seat);
+        let first = begin(&mut game);
+        game.stop_timed_actions(1, Some(32));
+        game.finish_after_animals(first + 200_000);
+        assert_eq!(done(&game), 0);
+        let first = begin(&mut game);
+        game.finish_after_animals(first + 200_000);
+        assert_eq!(done(&game), 1);
+        assert_eq!(game.player_seating[&1].kind(), Seating::Furniture);
+        game.positions.insert(1, (10760., 9414., 0.));
+        game.on_net_timed_action(peer(), 1, &request);
+        assert_eq!(game.outbox.last().unwrap().payload, NetTimedAction::reject(32, 1).encode());
+    }
+
+    #[test]
     fn chair_replay_is_delivered_once_between_profile_and_movement_on_enter_discovery() {
         let mut game = two_players();
         game.player_ready(1, (60.5, 0.5, 0.0));
@@ -9638,6 +10038,32 @@ mod tests {
         game.on_zombie_hit_player(1, &bite(7, 2, "success"));
         assert!(!game.has_login(1));
         assert_eq!(game.bodies[&2].overall(), 100.0);
+    }
+
+    #[test]
+    fn zombie_contact_relay_is_local_excludes_owner_and_preserves_defended_body() {
+        let mut game = biting_game();
+        game.health_sync.insert(1, [0; 3]);
+        game.health_sync.insert(2, [0; 3]);
+        game.positions.insert(3, (850., 1., 0.));
+        game.health_sync.insert(3, [0; 3]);
+        game.positions.insert(4, (1., 1., 0.)); // Still loading
+        let defended = bite(7, 1, "miss");
+        let landed = bite(7, 1, "success");
+        game.outbox.clear();
+        game.on_zombie_hit_player(2, &landed);
+        game.on_zombie_hit_player(1, &landed[..landed.len() - 1]);
+        game.on_zombie_hit_player(1, &bite(99, 1, "success"));
+        assert!(of_kind(&game.outbox, PacketType::ZombieHitPlayer).is_empty());
+        let before = game.bodies[&1].clone();
+        game.on_zombie_hit_player(1, &defended);
+        assert_eq!(game.bodies[&1], before);
+        game.on_zombie_hit_player(1, &landed);
+        let relays = of_kind(&game.outbox, PacketType::ZombieHitPlayer);
+        assert_eq!(relays.len(), 2);
+        assert!(relays.iter().all(|m| m.target == Target::Player(2)));
+        assert_eq!(relays[0].payload, defended);
+        assert_eq!(relays[1].payload, landed);
     }
 
     #[test]

@@ -94,12 +94,21 @@ pub fn placed_scarecrow_body(condition: u8, maximum: u8) -> Vec<u8> {
 }
 
 fn scarecrow_body() -> Vec<u8> {
-    let mut body = vec![0, 1, 0, 0, 0]; // north, initialized, male, living, no skeleton
-    put_utf(&mut body, "MannequinScarecrow02");
-    put_utf(&mut body, "pose01");
+    let mut container = crate::item::ItemContainerData::new("mannequin", 50);
+    container.explored = true;
+    mannequin_body(0, false, "MannequinScarecrow02", "pose01", "Male_Scarecrow", &container, &[])
+}
+
+/// IsoMannequin.save references worn garments by compressed save order.
+/// Resolve persistent IDs afresh so removed clothing never changes slots.
+pub fn mannequin_body(direction: u8, female: bool, script: &str, pose: &str, texture: &str,
+    container: &crate::item::ItemContainerData, worn: &[(String, i32)]) -> Vec<u8> {
+    let mut body = vec![direction, 1, u8::from(female), 0, 0];
+    put_utf(&mut body, script);
+    put_utf(&mut body, pose);
     // HumanVisual: white skin tint, explicit texture, empty hair and beard.
     body.extend([0x78, 255, 255, 255, 255, 255, 255]);
-    put_utf(&mut body, "Male_Scarecrow");
+    put_utf(&mut body, texture);
     put_utf(&mut body, "");
     put_utf(&mut body, "");
     for _ in 0..3 {
@@ -109,10 +118,17 @@ fn scarecrow_body() -> Vec<u8> {
     body.extend([0, 0, 0, 0]); // body overlays, empty non-attached hair, flags2
     body.push(1);
     put_i32(&mut body, -1); // unassigned container ID
-    let mut container = crate::item::ItemContainerData::new("mannequin", 50);
-    container.explored = true;
     container.write(&mut body);
-    body.push(0); // worn item count
+    let order = crate::item::saved_order(&container.items);
+    let count = body.len();
+    body.push(0);
+    for (location, id) in worn.iter().take(127) {
+        if let Some(i) = order.iter().position(|item| item.id() == *id).and_then(|i| i16::try_from(i).ok()) {
+            put_utf(&mut body, location);
+            body.extend(i.to_be_bytes());
+            body[count] += 1;
+        }
+    }
 
     body
 }
@@ -395,8 +411,12 @@ impl ObjectBody {
             // Named and pre-tinted custom bodies already encode their own prefix.
             let tint = tint.filter(|_| self.bit_header() & 0x0d == 0);
             let sign = sign.filter(|_| self.bit_header() & 64 == 0);
+            let custom_lock = match self {
+                Self::Door(door) => door.custom_lock,
+                _ => None,
+            };
             let header = self.bit_header() | (u8::from(tint.is_some()) << 3)
-                | if marks.is_empty() && sign.is_none() { 0 } else { 64 };
+                | if marks.is_empty() && sign.is_none() && custom_lock.is_none() { 0 } else { 64 };
             // Existing attached sprites, such as an erosion tree's canopy, have
             // their own full save body. Static sprite attachments use default data.
             let count = if header & 1 == 0 {
@@ -423,8 +443,9 @@ impl ObjectBody {
             if let Some(rgb) = tint {
                 out.extend(rgb.map(|v| (v.clamp(0.0, 1.0) * 255.0 - 128.0) as i8 as u8));
             }
-            if !marks.is_empty() || sign.is_some() {
-                let flags = u16::from(!marks.is_empty()) | if sign.is_some() { 0x700 } else { 0 };
+            if !marks.is_empty() || sign.is_some() || custom_lock.is_some() {
+                let flags = u16::from(!marks.is_empty()) | (u16::from(custom_lock.is_some()) << 2)
+                    | if sign.is_some() { 0x700 } else { 0 };
                 out.extend(flags.to_be_bytes());
             }
             if !marks.is_empty() {
@@ -433,6 +454,10 @@ impl ObjectBody {
                     out.extend(age.to_be_bytes());
                     put_i32(out, id);
                 }
+            }
+            if let Some(value) = custom_lock {
+                use crate::table::{write_save, Value};
+                write_save(&vec![(Value::Text("CustomLock".into()), Value::Bool(value))], out);
             }
             if let Some((id, rgb)) = sign {
                 put_utf(out, &format!("constructedobjects_signs_01_{id}"));
@@ -1038,6 +1063,8 @@ pub struct DoorBody {
     pub locked_by_key: bool,
     /// Bit 1 has a curtain, bit 2 open, bit 4 inside.
     pub curtain: u8,
+    /// IsoObject mod data, serialized before the class-specific door body.
+    pub custom_lock: Option<bool>,
     /// Chunk ordering only. IsoDoor.save does not serialize this field.
     pub preceding_items: Option<usize>,
 }
@@ -1057,6 +1084,7 @@ impl DoorBody {
             key_id: -1,
             locked_by_key: false,
             curtain: 0,
+            custom_lock: None,
             preceding_items: None,
         }
     }

@@ -532,6 +532,7 @@ pub struct TileTable {
     diamond_floors: HashSet<i32>,
     floor_overlays: HashSet<i32>,
     grime: HashSet<i32>,
+    graffiti: HashSet<i32>,
     painting: HashMap<i32, (String, &'static str)>,
     wall_overlays: HashMap<i32, WallOverlay>,
     overlay_parents: HashMap<i32, [bool; 3]>,
@@ -546,6 +547,7 @@ pub struct TileTable {
     invincible_windows: HashSet<i32>,
     window_frame_wall_edges: HashMap<i32, [bool; 2]>,
     groundcover: HashSet<i32>,
+    loose_ground_items: HashMap<i32, String>,
     farm_weeds: HashSet<i32>,
     story_roads: HashSet<i32>,
     basement_walls: HashSet<i32>,
@@ -580,7 +582,7 @@ pub struct TileTable {
     door_sounds: HashMap<i32, String>,
     door_leaf_attachments: HashMap<i32, DoorEdge>,
     door_materials: HashMap<i32, Vec<String>>,
-    wood_scrap: HashSet<i32>,
+    scrap_materials: HashMap<i32, Vec<String>>,
     garage_parts: HashMap<i32, u8>,
     double_door_parts: HashMap<i32, DoubleDoorPart>,
     open_gate_parts: HashMap<i32, DoubleDoorPart>,
@@ -703,10 +705,16 @@ impl TileTable {
             for (index, properties) in sheet.tiles.iter().enumerate() {
                 let index = index as i32;
                 let id = sprite_id_of(file_number, tileset, index);
-                if property(properties, "CanScrap").is_some()
-                    && property(properties, "Material") == Some("Wood")
-                {
-                    self.wood_scrap.insert(id);
+                if property(properties, "CanScrap").is_some() {
+                    let materials: Vec<_> = ["Material", "Material2", "Material3"]
+                        .into_iter()
+                        .filter_map(|key| property(properties, key))
+                        .filter(|value| !value.is_empty() && *value != "Undefined")
+                        .map(str::to_owned)
+                        .collect();
+                    if !materials.is_empty() {
+                        self.scrap_materials.insert(id, materials);
+                    }
                 }
                 if property(properties, "lightswitch").is_some()
                     && property(properties, "lightR").is_none()
@@ -794,6 +802,13 @@ impl TileTable {
                 if sheet.name.contains("overlay_grime") {
                     self.grime.insert(id);
                 }
+                // IsoGridSquare.haveGraffiti checks substrings of the full sprite name.
+                if sheet.name.contains("overlay_graffiti")
+                    || sheet.name.contains("overlay_messages")
+                    || (sheet.name == "constructedobjects_signs_01" && index.to_string().starts_with('4'))
+                {
+                    self.graffiti.insert(id);
+                }
                 if property(properties, "FloorOverlay").is_some() {
                     self.floor_overlays.insert(id);
                 }
@@ -831,6 +846,15 @@ impl TileTable {
                     self.solid.insert(id);
                 }
                 let has = |key| property(properties, key).is_some();
+                // ISWorldObjectContextMenuLogic excludes moveables. The pickup
+                // recipe uses CustomName, not the sprite's internal name.
+                if let Some(name) = property(properties, "CustomName").filter(|name| {
+                    !has("IsMoveAble") && matches!(*name, "4Stones" | "LargeStoneTwigs" | "LargeStone"
+                        | "FlatStone" | "StoneTwigs" | "Stone" | "Stone2" | "Log" | "Twigs"
+                        | "TreeBranch2" | "Limestone")
+                }) {
+                    self.loose_ground_items.insert(id, name.to_owned());
+                }
                 // CellLoader creates interactive objects before considering
                 // WallOverlay. Some fireplaces, lights and windows have both.
                 if has("WallOverlay") && !has("lightswitch") && !has("windowN") && !has("windowW")
@@ -1334,7 +1358,13 @@ impl TileTable {
     }
 
     pub fn uses_wood_scrap(&self, sprite: i32) -> bool {
-        self.wood_scrap.contains(&sprite)
+        self.scrap_materials(sprite).first().is_some_and(|name| name == "Wood")
+    }
+
+    /// Furniture and player-built structures can share material definitions
+    /// even when the sprite cannot be picked up.
+    pub fn scrap_materials(&self, sprite: i32) -> &[String] {
+        self.scrap_materials.get(&sprite).map_or(&[], Vec::as_slice)
     }
 
     pub fn door_materials(&self, sprite: i32) -> &[String] {
@@ -1556,6 +1586,10 @@ impl TileTable {
         self.grime.contains(&sprite)
     }
 
+    pub fn is_graffiti(&self, sprite: i32) -> bool {
+        self.graffiti.contains(&sprite)
+    }
+
     /// Resolve a tile name to its installed sprite ID.
     pub fn sprite_id(&self, name: &str) -> Option<i32> {
         if name == FAKE_JUMBO_TREE.0 {
@@ -1590,6 +1624,10 @@ impl TileTable {
     /// Plants and foliage that stock erosion may replace during initial validation.
     pub fn is_authored_groundcover(&self, sprite: i32) -> bool {
         self.groundcover.contains(&sprite)
+    }
+
+    pub fn loose_ground_item(&self, sprite: i32) -> Option<&str> {
+        self.loose_ground_items.get(&sprite).map(String::as_str)
     }
 
     pub fn can_cut(&self, sprite: i32) -> bool {

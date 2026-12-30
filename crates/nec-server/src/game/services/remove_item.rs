@@ -66,9 +66,9 @@ impl Game {
             Ok(n) => n,
             Err(()) => return Some(FAILED.into()),
         };
-        Some(format!(
-            "{executor} removed {removed} items {kind} from inventory"
-        ))
+        let message = format!("{executor} removed {removed} items {kind} from inventory");
+        self.append_server_log("admin.log", &message);
+        Some(message)
     }
 
     fn remove_inventory_type(&mut self, player: i16, kind: &str, count: i32) -> Result<i32, ()> {

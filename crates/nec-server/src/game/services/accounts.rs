@@ -75,6 +75,16 @@ impl Role {
         player.role_read_only = self.read_only;
     }
 
+    fn basic_login(&self) -> bool {
+        self.has("LoginOnServer") && self.capabilities.iter().all(|cap| matches!(
+            cap.as_str(), "LoginOnServer" | "PriorityLogin" | "CantBeKickedIfTooLaggy"
+        ))
+    }
+
+    pub(super) fn may_release_to(&self, role: &Role) -> bool {
+        role.basic_login() || self.may_delegate(role)
+    }
+
     pub(super) fn may_delegate(&self, role: &Role) -> bool {
         self.position >= role.position && role.capabilities.iter().all(|cap| self.has(cap))
     }
@@ -175,6 +185,12 @@ pub(super) struct Accounts {
     pub logs: BTreeMap<String, Vec<UserLog>>,
 }
 
+pub(super) enum RoleEdit {
+    Roster,
+    Setup(String),
+    Reassign,
+}
+
 impl Default for Accounts {
     fn default() -> Self {
         Self {
@@ -268,6 +284,10 @@ impl Accounts {
         self.roles.iter().map(|role| role.name.as_str()).collect::<Vec<_>>().join(", ")
     }
 
+    pub(super) fn default_admin(&self) -> &Role {
+        self.role(&self.defaults[8]).expect("validated default admin role")
+    }
+
     pub(super) fn default_user(&self) -> &Role {
         self.role(&self.defaults[2])
             .expect("validated default user role")
@@ -276,12 +296,40 @@ impl Accounts {
     pub(super) fn role_for(&self, name: &str) -> &Role {
         let key = canonical(name);
         if self.banned_users.contains_key(&key) {
-            return self.role(&self.defaults[0]).expect("validated banned role");
+            // Existing bans keep the role selected when the ban was issued.
+            // Older saves can still hold the previous, login-enabled role.
+            return self.users.get(&key)
+                .and_then(|account| self.role(&account.role))
+                .filter(|role| !role.has("LoginOnServer"))
+                .unwrap_or_else(|| self.role(&self.defaults[0]).expect("validated banned role"));
         }
         self.users
             .get(&key)
             .and_then(|account| self.role(&account.role))
             .unwrap_or_else(|| self.default_user())
+    }
+
+    pub(super) fn ban_account(&mut self, key: String, ban: Ban) {
+        if let Some(user) = self.users.get_mut(&key) {
+            user.role.clone_from(&self.defaults[0]);
+        }
+        self.banned_users.insert(key, ban);
+    }
+
+    /// ServerWorldDatabase.banUser assigns the current user default on
+    /// release. Never restore the former staff role, or change an unrelated
+    /// active account on a repeated unban or address-only release.
+    pub(super) fn unban_account(&mut self, key: &str) -> bool {
+        let denied = self.users.get(key)
+            .and_then(|user| self.role(&user.role))
+            .is_some_and(|role| !role.has("LoginOnServer"));
+        if self.banned_users.remove(key).is_none() && !denied {
+            return false;
+        }
+        if let Some(user) = self.users.get_mut(key) {
+            user.role.clone_from(&self.defaults[2]);
+        }
+        true
     }
 
     pub(super) fn migrate(&mut self, store: &dyn Store) -> io::Result<()> {
@@ -379,15 +427,7 @@ impl Accounts {
                 .windows(2)
                 .any(|pair| pair[0].position >= pair[1].position)
             || self.defaults.iter().any(|name| self.role(name).is_none())
-            || !self.role(&self.defaults[1]).is_some_and(|r| {
-                r.has("LoginOnServer")
-                    && r.capabilities.iter().all(|c| {
-                        matches!(
-                            c.as_str(),
-                            "LoginOnServer" | "PriorityLogin" | "CantBeKickedIfTooLaggy"
-                        )
-                    })
-            })
+            || !self.role(&self.defaults[1]).is_some_and(Role::basic_login)
             || self
                 .role(&self.defaults[0])
                 .is_some_and(|r| r.has("LoginOnServer"))
@@ -439,6 +479,22 @@ impl Accounts {
             return Err("Trusted provisioning required");
         }
         self.add_account(username, token)
+    }
+
+    /// ServerWorldDatabase.updateUserCounters sums the visible log amounts.
+    /// Cached account fields predate editable history and may include removed rows.
+    pub(super) fn user_counters(&self, key: &str) -> [i32; 3] {
+        let mut totals = [0i32; 3];
+        for row in self.logs.get(key).into_iter().flatten() {
+            let slot = match row.kind.as_str() {
+                "WarningPoint" => 0,
+                "SuspiciousActivity" => 1,
+                "Kicked" => 2,
+                _ => continue,
+            };
+            totals[slot] = totals[slot].saturating_add(row.amount);
+        }
+        totals
     }
 
     pub fn log(&mut self, target: &str, kind: &str, text: &str, actor: &str, amount: i32) {
@@ -526,7 +582,7 @@ impl Accounts {
         out
     }
 
-    pub(super) fn edit_role(&mut self, actor: &Role, bytes: &[u8]) -> Option<()> {
+    pub(super) fn edit_role(&mut self, actor: &Role, bytes: &[u8]) -> Option<RoleEdit> {
         let mut read = Reader::new(bytes);
         let op = read.u8().ok()?;
         let (default_id, direction) = match op {
@@ -552,7 +608,7 @@ impl Accounts {
             let role = Role {
                 name,
                 description: String::new(),
-                colour: [0.9, 0.9, 0.9, 1.0],
+                colour: [1.0; 4],
                 position,
                 capabilities: vec!["LoginOnServer".to_owned()],
                 read_only: false,
@@ -562,7 +618,7 @@ impl Accounts {
             }
             self.roles.push(role);
             self.roles.sort_by_key(|r| r.position);
-            return Some(());
+            return Some(RoleEdit::Roster);
         }
         let index = index?;
         let old = self.roles[index].clone();
@@ -611,47 +667,46 @@ impl Accounts {
                 if !actor.may_delegate(self.role(&self.defaults[i])?) {
                     return None;
                 }
-                self.defaults[i] = old.name;
+                self.defaults[i].clone_from(&old.name);
             }
             4 => {
                 if !matches!(direction, -1 | 1) {
                     return None;
                 }
-                let other = index.checked_add_signed(isize::from(direction))?;
-                let other_role = self.roles.get(other)?;
-                if !actor.may_delegate(other_role) {
-                    return None;
-                }
-                let position = if other_role.read_only {
-                    match other
-                        .checked_add_signed(isize::from(direction))
-                        .and_then(|i| self.roles.get(i))
-                    {
-                        Some(adjacent) => {
-                            let low = adjacent.position.min(other_role.position);
-                            let high = adjacent.position.max(other_role.position);
-                            if low.abs_diff(high) < 2 {
-                                return None;
-                            }
-                            low.midpoint(high)
-                        }
-                        None => other_role.position.checked_add(i32::from(direction))?,
-                    }
+                // Roles.moveRole falls through to the next slot even for
+                // Down on the first role. Never cross the editor's rank.
+                let other = if direction == -1 && index > 0 {
+                    index - 1
                 } else {
-                    let position = other_role.position;
-                    self.roles[other].position = old.position;
-                    position
+                    index + 1
                 };
-                if position > actor.position {
+                let adjacent = self.roles.get(other)?;
+                if !actor.may_delegate(adjacent)
+                    || (other > index && adjacent.position >= actor.position)
+                {
                     return None;
                 }
-                self.roles[index].position = position;
                 self.roles.swap(index, other);
             }
             _ => return None,
         }
         read.finish().ok()?;
-        Some(())
+        if matches!(op, 2 | 4) {
+            // Roles.save calls updatePositions on SetupRole and MoveRole.
+            // Fixed roles anchor each consecutive run of editable ranks.
+            let mut next = 255;
+            for role in &mut self.roles {
+                if !role.read_only {
+                    role.position = next;
+                }
+                next = role.position.checked_add(1)?;
+            }
+        }
+        Some(match op {
+            2 => RoleEdit::Setup(old.name),
+            4 => RoleEdit::Roster,
+            _ => RoleEdit::Reassign,
+        })
     }
 }
 

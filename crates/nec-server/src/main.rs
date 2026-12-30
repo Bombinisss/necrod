@@ -1829,6 +1829,9 @@ fn handle_connected(
         }
         // 42.23 AddCorpseToMap has only a client handler (handlingType 2).
         PacketType::AddCorpseToMap => {}
+        PacketType::RemoveCorpseFromMap => {
+            game.on_remove_corpse(session.online_id, packet.payload);
+        }
         PacketType::RadioServerData if packet.payload.is_empty() => {
             send_app(socket, session, PacketType::RadioServerData, &game.radio.directory(game.post_radio_silence()))?;
         }
@@ -2018,6 +2021,8 @@ fn handle_connected(
             game.on_global_objects(session.online_id, packet.payload)
         }
         PacketType::SyncThumpable
+        | PacketType::UpdateItemSprite
+        | PacketType::AddObjectToMap
         | PacketType::SledgehammerDestroy
         | PacketType::ZombieHitThumpable
             if session.joined =>
@@ -2234,6 +2239,8 @@ fn handle_connected(
         }
         PacketType::PVPEvents
         | PacketType::ChangePlayerStats
+        | PacketType::PlayerXp
+        | PacketType::SyncPlayerStats
         | PacketType::RequestNetworkUsers
         | PacketType::NetworkUserAction
         | PacketType::BanUnbanUserAction
@@ -2466,6 +2473,9 @@ fn send_join(
         &player.encode(),
     )?;
     send_app(socket, session, PacketType::PlayerRole, &game.player_role_body(session.online_id))?;
+    if let Some(roles) = game.editor_role_snapshot(session.online_id) {
+        send_app(socket, session, PacketType::Roles, &roles)?;
+    }
     let position = session.spawn_position();
     send_session_server_map(
         socket,

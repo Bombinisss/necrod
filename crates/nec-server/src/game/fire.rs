@@ -694,6 +694,38 @@ impl Game {
             .map(|map| map.tiles().sprite_id("Fire_01_0").unwrap_or(-1))
     }
 
+    // DebugContextMenu uses ClientCommand for fixtures and GlobalObjects for camps.
+    // Check the sender again here, independent of how the menu was opened.
+    pub(super) fn editor_fuel(&mut self, actor: i16, command: &Command) -> Option<()> {
+        let at = (command.integer("x")?, command.integer("y")?, command.integer("z")?);
+        let &Value::Number(fuel) = Value::get(&command.args, "fuelAmt")? else {
+            return None;
+        };
+        if command.args.len() != 4
+            || !(0.0..=100.0).contains(&fuel)
+            || !self.has_capability(actor, "UseDebugContextMenu")
+            || self.dead.contains(&actor)
+            || self.pending_player_deaths.contains_key(&actor)
+            || !self.near_site(actor, at, 24.0)
+            || !self.house_interaction_allowed(actor, at.0, at.1)
+        {
+            return None;
+        }
+        match command.module.as_str() {
+            CAMP_SYSTEM => {
+                let mut camp = self.fires.campfires.get(&at)?.clone();
+                camp.fuel = fuel;
+                camp.lit &= fuel > 0.0;
+                camp.update = self.world_age;
+                self.commit_camp(at, Some(camp), &[]).ok()
+            }
+            "bbq" | "fireplace" => {
+                self.set_editor_fixture_fuel(at, command.module == "fireplace", fuel as i32)
+            }
+            _ => None,
+        }
+    }
+
     pub(super) fn placing_campfire(&self, actor: i16) -> bool {
         self.fires.placing.keys().any(|&(player, _)| player == actor)
     }
@@ -730,7 +762,7 @@ impl Game {
             let duration = self.build_duration_ms(actor);
             self.fires
                 .placing
-                .insert((actor, id), (at, self.now_ms().saturating_add(duration as u64)));
+                .insert((actor, id), (at, self.build_deadline(duration)));
             self.push(
                 Target::Player(actor),
                 PacketType::BuildAction,
@@ -1345,6 +1377,11 @@ impl Game {
             _ => return Err("fire is unavailable for kindling"),
         };
         self.validate_kindling(actor, kit)?;
+        // Both stock complete() callbacks are empty. If the action ends before
+        // the first animation event, there is no roll or endurance cost.
+        if job.duration < KINDLING_INTERVAL_MS as i64 {
+            return Ok(None);
+        }
         let body = self.bodies.get_mut(&actor).ok_or("missing condition")?;
         let endurance = &mut body.condition.stats[ENDURANCE];
         if *endurance <= 0.0 {
@@ -1496,25 +1533,8 @@ impl Game {
         }
         camp.update = self.world_age;
         self.commit_camp(at, (!remove).then_some(camp), &edits)?;
-        self.publish_fire_consumption(actor, edits);
+        self.publish_consumed_items(actor, edits);
         Ok(())
-    }
-
-    // Stock UseAndSync updates the existing item. Replacing a partially used
-    // lighter changes which duplicate getFirstTypeRecurse selects next.
-    fn publish_fire_consumption(&mut self, actor: i16, edits: impl IntoIterator<Item = ItemEdit>) {
-        for edit in edits {
-            if let Some(item) = edit.insert.as_ref().filter(|i| Some(i.id()) == edit.remove) {
-                if let Some(info) = self.inventory.catalog().info(item.registry_id()) {
-                    let stats = super::medical::consumption::item_stats(
-                        &edit.container, item, &info.script,
-                    );
-                    self.push(Target::Player(actor), PacketType::ItemStats, stats);
-                    continue;
-                }
-            }
-            self.publish_item_edits(actor, vec![edit]);
-        }
     }
 
     fn extinguish_sites(
@@ -1879,7 +1899,33 @@ impl Game {
 
     pub fn on_stop_fire(&mut self, actor: i16, bytes: &[u8]) {
         let mut r = Reader::new(bytes);
-        if r.u8().ok() != Some(1) {
+        let Ok(kind) = r.u8() else { return };
+        if kind == 0 {
+            // FireBrushUI stops the local effect before sending GridSquare.
+            // Never let this shortcut replace an ordinary timed action.
+            let (Ok(x), Ok(y), Ok(z)) = (r.f32(), r.f32(), r.f32()) else { return };
+            let Some(at) = position_square([x, y, z]) else { return };
+            if r.finish().is_err()
+                || !self.has_capability(actor, "UseBrushToolManager")
+                || self.dead.contains(&actor)
+                || !self.near_site(actor, at, 8.0)
+                || !self.house_interaction_allowed(actor, at.0, at.1)
+                || !self.fires.flames.contains_key(&at)
+            {
+                return;
+            }
+            if self.commit_removed_flames(&[at], &[], Vec::new(), false).is_ok() {
+                let mut packet = vec![0];
+                square(&mut packet, at);
+                for id in self.m8_recipients(at, 88.0) {
+                    if id != actor {
+                        self.push(Target::Player(id), PacketType::StopFire, packet.clone());
+                    }
+                }
+            }
+            return;
+        }
+        if kind != 1 {
             return;
         }
         let (Ok(slot), Ok(())) = (r.i16(), r.finish()) else {
@@ -2447,6 +2493,59 @@ mod tests {
         game.positions.insert(1,(at.0 as f32+0.5,at.1 as f32+0.5,at.2 as f32));
         game.commit_removed_flames(&[at],&[],Vec::new(),true).unwrap();
         assert_eq!(game.outbox.iter().filter(|out|out.kind==PacketType::StopFire).count(),1);
+    }
+
+    #[test]
+    fn fire_brush_square_stop_is_authorized_atomic_and_observer_only() {
+        let assets = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets");
+        let data = nec_game::GameData::load(&assets, "Muldraugh, KY").unwrap();
+        let (store, fail) = nec_game::fixtures::store_with_failure_injection(
+            Box::new(nec_persist::MemoryStore::new()),
+        );
+        let mut game = Game::new(data.inventory(store, 17));
+        game.set_world(data.world.clone());
+        game.load_topology(Some(&assets)).unwrap();
+        game.load_fires("FireSpread=false").unwrap();
+        game.setup_m7_options("FireSpread=false", None, None).unwrap();
+        let login = nec_proto::Login {
+            username: "brushuser".into(),
+            password: crate::game::services::FIXTURE_VERIFIER.into(),
+            client_version: "42.23.0".into(),
+            auth_type: 1,
+        };
+        game.login_account(1, std::net::Ipv4Addr::LOCALHOST.into(), &login).unwrap();
+        game.mark_services_joined(1);
+        let at = (10644, 9462, 0);
+        // GridSquare in edit27 fbrush frame 349.
+        let packet = [0, 0x46, 0x26, 0x50, 0, 0x46, 0x13, 0xd8, 0, 0, 0, 0, 0];
+        let near = (10641.0, 9463.0, 0.0);
+        game.positions.insert(1, near);
+        game.positions.insert(2, near);
+        game.positions.insert(3, (10760.0, 9463.0, 0.0));
+        assert!(game.ignite(at, true, 100, true));
+        game.on_stop_fire(1, &packet);
+        assert!(game.fires.flames.contains_key(&at));
+        game.console_command("setrole brushuser admin");
+        game.outbox.clear();
+        game.on_stop_fire(1, &packet[..12]);
+        game.on_stop_fire(1, &[packet.as_slice(), &[1]].concat());
+        game.positions.insert(1, (10660.0, 9463.0, 0.0));
+        game.on_stop_fire(1, &packet);
+        game.positions.insert(1, near);
+        fail();
+        game.on_stop_fire(1, &packet);
+        assert!(game.fires.flames.contains_key(&at));
+        assert!(game.inventory.store().get(&storage(FIRE, at)).is_some());
+        assert!(!game.outbox.iter().any(|e| e.kind == PacketType::StopFire));
+        game.on_stop_fire(1, &packet);
+        game.on_stop_fire(1, &packet);
+        assert!(!game.fires.flames.contains_key(&at));
+        assert!(game.inventory.store().get(&storage(FIRE, at)).is_none());
+        let mut stops = game.outbox.iter().filter(|e| e.kind == PacketType::StopFire);
+        let event = stops.next().unwrap();
+        assert!(matches!(event.target, Target::Player(2)));
+        assert_eq!(event.payload, packet);
+        assert!(stops.next().is_none());
     }
 
     #[test]

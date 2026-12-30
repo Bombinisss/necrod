@@ -198,7 +198,7 @@ mod tests {
         game.world_age = 100.;
         let mut bin = game.nearby_bin(1, AT).unwrap();
         bin.amount = 9.95;
-        game.on_sync_compost(1, &bin.sync("carpentry_02_116"));
+        game.apply_compost_sync(1, &bin.sync("carpentry_02_116"));
         put(&mut game, "Base.Dung_Turkey", 0., 531);
         put(&mut game, "Base.Worm", 1., 532);
         put(&mut game, "Base.Worm", 2., 533);

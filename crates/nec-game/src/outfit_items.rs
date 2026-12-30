@@ -105,6 +105,7 @@ struct HairRestriction {
 struct HairStyles {
     registered: Vec<String>,
     random: Vec<String>,
+    attached: Vec<String>,
 }
 
 impl HairStyles {
@@ -113,6 +114,9 @@ impl HairStyles {
         for entry in blocks(xml, tag) {
             if let Some(name) = first(entry, "name") {
                 styles.registered.push(name.to_owned());
+                if first(entry, "attachedHair") == Some("true") {
+                    styles.attached.push(name.to_owned());
+                }
                 if first(entry, "noChoose") != Some("true") {
                     styles.random.push(name.to_owned());
                 }
@@ -142,9 +146,23 @@ impl HairStyles {
 pub(crate) struct HairModels {
     female: HairStyles,
     male: HairStyles,
+    beard: HairStyles,
 }
 
 impl HairModels {
+    pub(crate) fn attached(&self, female: bool, beard: bool, name: &str) -> Option<bool> {
+        let styles = match (female, beard) {
+            (true, true) => return None,
+            (_, true) => &self.beard,
+            (true, _) => &self.female,
+            _ => &self.male,
+        };
+        if !(beard && name.is_empty()) && !styles.registered.iter().any(|style| style == name) {
+            return None;
+        }
+        Some(styles.attached.iter().any(|style| style == name))
+    }
+
     pub(crate) fn saved_replacement(&self, female: bool, model: Option<&str>) -> Option<&str> {
         let styles = if female { &self.female } else { &self.male };
         if model.is_some_and(|name| styles.contains(name)) {
@@ -603,8 +621,9 @@ impl OutfitItems {
         items.hair_models = HairModels {
             female: HairStyles::parse(&hair, "female"),
             male: HairStyles::parse(&hair, "male"),
+            beard: HairStyles::parse(&beards, "style"),
         };
-        items.beards = HairStyles::parse(&beards, "style").random;
+        items.beards = items.hair_models.beard.random.clone();
         if !items.beards.is_empty() {
             items.beards.insert(0, String::new());
         }
@@ -985,6 +1004,19 @@ impl OutfitItems {
         Some((appearance, rng))
     }
 
+    /// IsoMannequin calls HumanVisual.dressInNamedOutfit directly. It
+    /// doesn't run the separate underwear selection for zombie spawns.
+    pub fn mannequin_garments(
+        &self,
+        outfit: &str,
+        female: bool,
+        seed: u64,
+        catalog: &ItemCatalog,
+    ) -> Option<Vec<OutfitGarment>> {
+        self.dress_visual(outfit, female, seed, false, catalog, false)
+            .map(|(appearance, _)| appearance.garments)
+    }
+
     fn dress(
         &self,
         outfit: &str,
@@ -993,9 +1025,25 @@ impl OutfitItems {
         no_hat: bool,
         catalog: &ItemCatalog,
     ) -> Option<(OutfitAppearance, OutfitRng)> {
+        self.dress_visual(outfit, female, seed, no_hat, catalog, true)
+    }
+
+    fn dress_visual(
+        &self,
+        outfit: &str,
+        female: bool,
+        seed: u64,
+        no_hat: bool,
+        catalog: &ItemCatalog,
+        zombie: bool,
+    ) -> Option<(OutfitAppearance, OutfitRng)> {
         let definition = self.outfit(outfit, female)?;
         let mut rng = OutfitRng::new(seed);
-        let mut garments = self.roll_underwear(female, catalog, &mut rng);
+        let mut garments = if zombie {
+            self.roll_underwear(female, catalog, &mut rng)
+        } else {
+            Vec::new()
+        };
         let references = definition
             .items
             .iter()

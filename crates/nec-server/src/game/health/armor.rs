@@ -1,9 +1,10 @@
 use std::collections::BTreeSet;
 
 mod reports;
+pub(in crate::game) mod tailoring;
 
 use nec_game::{
-    body_damage::{coverage, Part},
+    body_damage::{coverage, covers_back, Part},
     inventory::{ItemCatalog, ItemEdit, ItemInfo, Reject},
     loot::Rng,
     scripts::ItemScript,
@@ -529,8 +530,36 @@ impl Armor {
         }
     }
 
-    pub(in crate::game) fn add_hole(&mut self, catalog: &ItemCatalog, part: Part, rng: &mut Rng) {
+    /// BloodClothingType.addBasicPatch only changes the visual. It neither
+    /// repairs condition nor awards a tailored patch or its defense.
+    pub(in crate::game) fn basic_patch(&mut self, catalog: &ItemCatalog, part: Part) -> Option<()> {
         let index = part as usize;
+        let Some((slot, mut visual)) = self.worn.iter().rev().find_map(|garment| {
+            let slot = self.item_index(garment.item_id)?;
+            let item = &self.inventory.items[slot];
+            let info = catalog.info(item.registry_id())?;
+            let visual = wear_visual(item, info)?;
+            (covers(&info.script, part) && visual.arrays[3].get(index).copied().unwrap_or(0) == 0)
+                .then_some((slot, visual))
+        }) else { return Some(()) };
+        if let Some(hole) = visual.arrays[2].get_mut(index) {
+            *hole = 0;
+        }
+        visual.arrays[3].resize(visual.arrays[3].len().max(18), 0);
+        visual.arrays[3][index] = u8::MAX;
+        let item = &mut self.inventory.items[slot];
+        item.set_visual(&visual)?;
+        self.changed.insert(item.id());
+        Some(())
+    }
+
+    pub(in crate::game) fn add_hole(&mut self, catalog: &ItemCatalog, part: Part, rng: &mut Rng) {
+        self.hole_at(catalog, Some(part), rng);
+    }
+
+    // BloodBodyPartType.Back follows the 17 damage parts, with no health slot.
+    pub(in crate::game) fn hole_at(&mut self, catalog: &ItemCatalog, part: Option<Part>, rng: &mut Rng) {
+        let index = part.map_or(17, |part| part as usize);
         let chosen = self
             .worn
             .iter()
@@ -542,7 +571,10 @@ impl Armor {
                 let info = catalog.info(item.registry_id())?;
                 let visual = wear_visual(item, info)?;
                 (item.condition().unwrap_or(info.script.condition_max) != 0
-                    && covers(&info.script, part)
+                    && match part {
+                        Some(p) => covers(&info.script, p),
+                        None => info.script.blood_location.iter().any(|kind| covers_back(kind)),
+                    }
                     && visual.arrays[2].get(index).copied().unwrap_or(0) == 0)
                     .then_some((layer, item_index, info, visual))
             });
@@ -579,27 +611,7 @@ impl Armor {
                         tail.patches = None;
                     }
                 }
-                let covered_count: usize = script
-                    .blood_location
-                    .iter()
-                    .map(|kind| {
-                        coverage(kind).len()
-                            + usize::from(matches!(
-                                kind.as_str(),
-                                "Bag"
-                                    | "JumperNoSleeves"
-                                    | "ShirtNoSleeves"
-                                    | "Shirt"
-                                    | "ShirtLongSleeves"
-                                    | "Jumper"
-                                    | "Jacket"
-                                    | "LongJacket"
-                            ))
-                    })
-                    .sum();
-                condition = condition.saturating_sub(
-                    (usize::from(script.condition_max) / covered_count.max(1)).max(1) as u8,
-                );
+                condition = condition.saturating_sub(loss_per_hole(script));
                 if item.set_clothing_tail(tail).is_none() {
                     return;
                 }
@@ -655,7 +667,7 @@ impl Armor {
         target: i16,
         records: Vec<StoreWrite>,
     ) -> Result<(), Reject> {
-        let worn = worn_indices(&self.inventory.items, &self.worn);
+        let worn = crate::game::saved_worn_indices(&self.inventory.items, &self.worn);
         game.inventory
             .set_player_wear(target, self.inventory.clone(), &worn, records)?;
         self.apply_committed(game, target);
@@ -663,6 +675,10 @@ impl Armor {
     }
 
     pub(in crate::game) fn publish(&self, game: &mut Game, target: i16) {
+        self.publish_visuals(game, target, true);
+    }
+
+    pub(in crate::game) fn publish_visuals(&self, game: &mut Game, target: i16, send_skin: bool) {
         let catalog = game.inventory.catalog();
         let container = ContainerId::PlayerInventory { player: target };
         let stats: Vec<_> = self
@@ -701,7 +717,9 @@ impl Armor {
             let recipient = Target::Player(player.id);
             game.push(recipient, PacketType::SyncClothing, clothing_packet.clone());
             game.push(recipient, PacketType::SyncVisuals, visual_packet.clone());
-            game.push(recipient, PacketType::HumanVisual, skin_packet.clone());
+            if send_skin {
+                game.push(recipient, PacketType::HumanVisual, skin_packet.clone());
+            }
         }
     }
 }
@@ -752,6 +770,39 @@ pub(in crate::game) fn wear_visual(item: &ItemRecord, info: &ItemInfo) -> Option
             ..ItemVisual::default()
         })
     })
+}
+
+/// Clothing.load finishes with synchWithVisual. The editor sends raw
+/// totals, but stock rebuilds them from every covered part, including Back.
+pub(in crate::game) fn sync_edited_stains(item: &mut ItemRecord, info: &ItemInfo) -> Option<()> {
+    let script = &info.script;
+    if script.blood_location.is_empty() || !matches!(script.kind.as_str(), "clothing" | "alarmclockclothing") {
+        return Some(());
+    }
+    let Some(visual) = wear_visual(item, info) else { return Some(()) };
+    let mut tail = clothing(item, script)?;
+    let mut count = 0;
+    let mut totals = [0.0; 2];
+    for kind in &script.blood_location {
+        let parts = coverage(kind).into_iter().map(|part| part as usize);
+        for index in parts.chain(covers_back(kind).then_some(17)) {
+            count += 1;
+            for (marks, total) in visual.arrays.iter().zip(&mut totals) {
+                *total += f32::from(marks.get(index).copied().unwrap_or(0)) / 255.0 * 100.0;
+            }
+        }
+    }
+    let level = |sum| (sum > 0.0).then(|| sum / count as f32);
+    tail.blood_level = level(totals[0]);
+    tail.dirtyness = level(totals[1]);
+    item.set_clothing_tail(&tail)
+}
+
+fn loss_per_hole(script: &ItemScript) -> u8 {
+    let count: usize = script.blood_location.iter()
+        .map(|kind| coverage(kind).len() + usize::from(covers_back(kind)))
+        .sum();
+    (usize::from(script.condition_max) / count.max(1)).max(1) as u8
 }
 
 fn covers(script: &ItemScript, part: Part) -> bool {
@@ -871,6 +922,39 @@ mod tests {
     }
 
     #[test]
+    fn edited_clothing_uses_visual_totals_including_back_and_empty_parts() {
+        let catalog = ItemCatalog::from_scripts(&ScriptCatalog {
+            items: vec![ScriptName { module: "Base".into(), name: "Shirt".into() }],
+            item_scripts: vec![ItemScript {
+                kind: "clothing".into(),
+                clothing_item: Some("Shirt".into()),
+                blood_location: vec!["ShirtNoSleeves".into()],
+                ..ItemScript::default()
+            }],
+            ..ScriptCatalog::default()
+        });
+        let info = catalog.info(0).unwrap();
+        let mut item = ItemRecord::fresh_clothing(0, 1, &ClothingTail {
+            blood_level: Some(1.0), dirtyness: Some(1.0), wetness: Some(7.0),
+            ..ClothingTail::default()
+        });
+        sync_edited_stains(&mut item, info).unwrap();
+        let clean = item.clothing().unwrap();
+        assert_eq!((clean.blood_level, clean.dirtyness, clean.wetness), (None, None, Some(7.0)));
+        let mut visual = wear_visual(&item, info).unwrap();
+        visual.arrays[0] = vec![0; 18];
+        visual.arrays[0][17] = 255;
+        visual.arrays[0][Part::HandL as usize] = 255;
+        visual.arrays[1] = vec![0; 18];
+        visual.arrays[1][Part::TorsoUpper as usize] = 51;
+        item.set_visual(&visual).unwrap();
+        sync_edited_stains(&mut item, info).unwrap();
+        let tail = item.clothing().unwrap();
+        assert_eq!(tail.blood_level, Some(100.0 / 3.0));
+        assert_eq!(tail.dirtyness, Some(20.0 / 3.0));
+    }
+
+    #[test]
     fn penetration_tears_a_patch_and_pierces_the_next_intact_layer_on_a_second_hit() {
         let catalog = ItemCatalog::from_scripts(&ScriptCatalog {
             items: vec![ScriptName {
@@ -950,6 +1034,17 @@ mod tests {
             nec_proto::lifecycle::human_visual_length(&armor.skin),
             Some(armor.skin.len())
         );
+        armor.basic_patch(&catalog, part).unwrap();
+        let patched = armor.item(2).unwrap();
+        assert_eq!(patched.condition(), Some(12));
+        assert_eq!(patched.clothing().unwrap().patches.unwrap(), [(Part::TorsoLower as i8, patch)]);
+        assert_eq!(patched.visual().unwrap().arrays[2][part as usize], 0);
+        assert_eq!(patched.visual().unwrap().arrays[3][part as usize], 255);
+        assert_eq!(armor.item(1).unwrap().visual().unwrap().arrays[2][part as usize], 255);
+        armor.hole_at(&catalog, None, &mut rng);
+        let visual = armor.item(2).unwrap().visual().unwrap();
+        assert_eq!(visual.arrays[2][17], 255);
+        assert_eq!(visual.arrays[3][part as usize], 255);
     }
 
     #[test]

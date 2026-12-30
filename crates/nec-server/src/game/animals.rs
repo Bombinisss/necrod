@@ -6,6 +6,7 @@ mod eggs;
 mod idle;
 mod encounters;
 mod pens;
+pub(super) mod field_tools;
 mod ranch;
 mod roadside;
 mod rivalry;
@@ -19,6 +20,10 @@ mod feeding;
 mod grazing;
 mod stress;
 mod leading;
+mod editor;
+mod breeding_editor;
+mod yield_editor;
+mod hutch_editor;
 mod nursing;
 mod poultry_genetics;
 mod pregnancy;
@@ -27,7 +32,6 @@ mod vermin;
 mod trailer;
 
 use super::animal_fixtures::HutchHost;
-use super::farming::argument_square;
 use super::topology::{At, Form, Object};
 use super::{Game, Target};
 use eggs::{EggLayer, Fertility};
@@ -48,8 +52,10 @@ use std::io;
 use std::path::Path;
 
 enum DeathFeedback {
+    Editor,
     Story,
     Carried(i32),
+    Roost(At),
     Animal(At, Vec<u8>),
     Vehicle(Vec<u8>),
     Trailer { durable: i32, grab: bool },
@@ -64,6 +70,8 @@ const STATE: &str = "m8:animal-cursor";
 
 #[derive(Clone, Debug)]
 struct Breed {
+    milk_type: Option<String>,
+    feathers: Option<(String, u16)>,
     corpse: animal::CorpseTextures,
     roster: Option<poultry_genetics::Roster>,
     texture: String,
@@ -115,6 +123,9 @@ pub(super) struct Species {
     knockdown: bool,
     laceration: bool,
     sit_randomly: bool,
+    idle_animations: u8,
+    sitting_animations: u8,
+    happy_animations: u8,
     wander_mul: f32,
     pub(super) hunger_trigger: f32,
     hunger_boost: f32,
@@ -123,6 +134,7 @@ pub(super) struct Species {
     eat_grass: bool,
     trough_food: Vec<String>,
     breed_milk: Option<String>,
+    can_be_skeleton: bool,
     eat_from_mother: bool,
     can_lead: bool,
     need_mom: bool,
@@ -156,6 +168,14 @@ enum Place {
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub(super) struct Record {
+    // IsoAnimal.invincible belongs to the active instance. Neither its
+    // saved body nor AnimalPacket carries the debug toggle.
+    #[serde(skip)]
+    invincible: bool,
+    // BaseAnimalBehavior.forcedOutsideHutch belongs to the current AI,
+    // unlike the saved resident, roost and egg state.
+    #[serde(skip)]
+    forced_hutch: Option<(At, f64)>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     breed: Option<String>,
     id: i32,
@@ -214,6 +234,12 @@ pub(super) struct Record {
     egg_day: Option<i64>,
     #[serde(default)]
     fertility: Option<Fertility>,
+    // Stock saves the fertility timer even when disabled. Inactive
+    // pregnancy time only survives while the animal remains in memory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    inactive_fertility: Option<Box<Fertility>>,
+    #[serde(skip)]
+    inactive_pregnancy: Option<Box<Pregnancy>>,
     yield_at: f64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pregnant_until: Option<f64>,
@@ -224,10 +250,20 @@ pub(super) struct Record {
     #[serde(default)]
     mother: Option<i32>,
     tied: Option<(i32, i32)>,
+    // Legacy, generated and cheat tethers did not spend a physical rope.
+    #[serde(default)]
+    tether_paid: bool,
+    // Staff-set relationships follow the keeper, never a recycled online id.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    keeper_acceptance: BTreeMap<String, f32>,
     // Stock's generated post is a plain tile, not a special attachment
     // object. It cannot be resolved when the animal loads again.
     #[serde(skip)]
     story_stake: bool,
+    // IsoAnimal.shouldBeSkeleton survives until setAnimalBodyData is called.
+    // It does not kill the animal or change the appearance of a live peer.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    editor_skeleton: bool,
     #[serde(default)]
     carcass: Option<butchery::Carcass>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -237,6 +273,8 @@ pub(super) struct Record {
 impl Record {
     fn newborn(id: i16, kind: String, at: At, age: f64) -> Self {
         Self {
+            invincible: false,
+            forced_hutch: None,
             id: i32::from(id),
             spawn: String::new(),
             kind,
@@ -275,13 +313,18 @@ impl Record {
             eggs: 0,
             egg_day: Some(0),
             fertility: None,
+            inactive_fertility: None,
+            inactive_pregnancy: None,
             yield_at: age + 24.0,
             pregnant_until: None,
             pregnancy: None,
             next_pregnancy: None,
             mother: None,
             tied: None,
+            tether_paid: false,
+            keeper_acceptance: BTreeMap::new(),
             story_stake: false,
+            editor_skeleton: false,
             carcass: None,
             trapped: None,
         }
@@ -292,6 +335,21 @@ impl Record {
             self.position[0].floor() as i32,
             self.position[1].floor() as i32,
             self.position[2].floor() as i32,
+        )
+    }
+
+    fn ground_reward(&self, corpse: i16) -> StoreWrite {
+        let reward = match self.kind.as_str() {
+            "hen" | "chick" | "cockerel" => "Base.ChickenWhole",
+            "ewe" | "ram" | "lamb" => "Base.MuttonChop",
+            "cow" | "bull" | "cowcalf" => "Base.Steak",
+            "sow" | "boar" | "piglet" => "Base.PorkChop",
+            "turkeyhen" | "gobblers" | "turkeypoult" => "Base.TurkeyWhole",
+            _ => "Base.Venison",
+        };
+        StoreWrite::put(
+            Key::Meta(butchery::reward_key(corpse)),
+            reward.as_bytes().to_vec(),
         )
     }
 
@@ -347,6 +405,7 @@ impl Record {
     ) -> Animal<'a> {
         Animal {
             online_id: id,
+            acceptance: None,
             durable_id: self.id,
             kind: &species.kind,
             breed: self.breed(species),
@@ -372,12 +431,16 @@ impl Record {
             milk: self.milk,
             milk_removed: self.lactation.map_or(0, |state| i32::from(state.removed)),
             last_milk_millis: self.lactation.map_or(0, |state| Game::world_calendar_ms(state.last)),
-            max_milk: self.lactation.map_or(species.milk, |state| state.capacity),
+            max_milk: self.lactation.map_or(if self.milk > 0. { species.milk } else { 0. }, |state| state.capacity),
+            show_milk_capacity: false,
             eggs: species.eggs.as_ref().map(|_| self.eggs),
             pregnant_days: self.pregnancy.as_ref().map(|state| state.elapsed_days),
             mother_id: self.mother,
             mother_online_id: None,
             fertilized_hours: self.fertility.as_ref().map(|state| state.elapsed_hours),
+            inactive_fertility_hours: self.inactive_fertility.as_ref().map_or(0, |f| f.elapsed_hours),
+            show_breeding: true,
+            sire_hours: None,
             item_id: match self.place {
                 Place::Item(id) => id,
                 _ => -1,
@@ -900,7 +963,11 @@ fn populate_species(media: &Path) -> HashMap<String, Species> {
                     rotten: get("rottenTexture", &key).unwrap_or_default(),
                     skeleton: get(&format!("invIcon{sex}Skel"), &key).unwrap_or_default(),
                 };
-                Some((name.to_owned(), Breed { corpse, texture, roster, parts: part_definitions.for_species(kind, name) }))
+                let milk_type = get("milkType", &key);
+                let feathers = get("featherItem", &key)
+                    .zip(get("maxFeather", &key).and_then(|n| n.parse().ok()))
+                    .filter(|_| kind != young);
+                Some((name.to_owned(), Breed { corpse, texture, roster, milk_type, feathers, parts: part_definitions.for_species(kind, name) }))
             }).collect();
             let texture = get(
                 if kind == young {
@@ -981,6 +1048,7 @@ fn populate_species(media: &Path) -> HashMap<String, Species> {
                 .map(|item| EggLayer {
                     item,
                     eggs_per_day,
+                    laying_month: get_num("layEggPeriodStart") as i32,
                     hatch_hours: get_num("timeToHatch") as i32,
                     fertility_hours: get_num("fertilizedTimeMax") as i32,
                     child: get(
@@ -1094,6 +1162,9 @@ fn populate_species(media: &Path) -> HashMap<String, Species> {
                     knockdown: maturity::animal_field(&text, kind, &members, "knockdownAttack") == Some("true"),
                     laceration: maturity::animal_field(&text, kind, &members, "canDoLaceration") == Some("true"),
                     sit_randomly: maturity::animal_field(&text, kind, &members, "sitRandomly") == Some("true"),
+                    idle_animations: maturity::animal_number(&text, kind, &members, "idleTypeNbr").unwrap_or_default() as u8,
+                    sitting_animations: maturity::animal_number(&text, kind, &members, "sittingTypeNbr").unwrap_or_default() as u8,
+                    happy_animations: maturity::animal_number(&text, kind, &members, "happyAnim").unwrap_or_default() as u8,
                     wander_mul: maturity::animal_number(&text, kind, &members, "wanderMul").unwrap_or(400.0),
                     hunger_trigger: authored("thirstHungerTrigger").unwrap_or(0.1),
                     eat_distance: authored("distToEat").unwrap_or(2.),
@@ -1101,6 +1172,8 @@ fn populate_species(media: &Path) -> HashMap<String, Species> {
                     trough_food: maturity::animal_field(&text, kind, &members, "eatTypeTrough")
                         .map(|v| v.trim_matches('"').split(',').map(|s| s.trim().to_owned()).collect())
                         .unwrap_or_default(),
+                    can_be_skeleton: ["bodyModelSkel", "textureSkeleton"].iter().all(|field|
+                        get(field, &format!("AnimalDefinitions.animals[\"{kind}\"]")).is_some()),
                     breed_milk: get(
                         "milkType",
                         &format!(r#"AnimalDefinitions.breeds["{group}"].breeds["{selected}"]"#),
@@ -1240,7 +1313,10 @@ impl Game {
         let damage = nec_game::thrown::animal_explosion_health_loss(hit, species.health_loss_multiplier, resistance, time_multiplier, ultra_speed_exempt);
         if !damage.is_finite() || damage < 0.0 { return Err("invalid animal explosion damage"); }
         let writes = vec![StoreWrite::put(marker, vec![1])];
-        if damage >= animal.health {
+        if animal.invincible {
+            // A retry after the toggle changes must not replay this impact.
+            self.inventory.apply_item_edits(&[], writes).map_err(|_| "saving protected animal impact")?;
+        } else if damage >= animal.health {
             self.kill_animal_with_records(id, attacker, None, writes)?;
         } else {
             animal.health -= damage;
@@ -1651,6 +1727,8 @@ impl Game {
             };
             let at = spawn.at;
             let record = Record {
+                invincible: false,
+                forced_hutch: None,
                 id: i32::from(id),
                 spawn: spawn.key.clone(),
                 kind: spawn.kind.clone(),
@@ -1689,13 +1767,18 @@ impl Game {
                 eggs: 0,
                 egg_day: Some(growth_day(self.world_age, self.world_age - 2_400.0)),
                 fertility: None,
+                inactive_fertility: None,
+                inactive_pregnancy: None,
                 yield_at: self.world_age + 24.0,
                 pregnant_until: None,
                 pregnancy: None,
                 next_pregnancy: None,
                 mother: None,
                 tied: None,
+                tether_paid: false,
+                keeper_acceptance: BTreeMap::new(),
                 story_stake: false,
+                editor_skeleton: false,
                 carcass: None,
                 trapped: None,
             };
@@ -1856,6 +1939,13 @@ impl Game {
         if !matches!(record.place, Place::Hutch(_)) || record.health <= 0. {
             record.nesting = None;
         }
+        if record.health <= 0. || !matches!(record.place, Place::Ground | Place::Hutch(_))
+            || self.animals.records.get(&id).is_some_and(|old| {
+                matches!(old.place, Place::Hutch(_)) && old.place != record.place
+            })
+        {
+            record.forced_hutch = None;
+        }
         if self.known_ranch_founder(&record) {
             self.stage_poultry_founder_genome(&mut record);
         }
@@ -1988,6 +2078,15 @@ impl Game {
     }
 
     fn animal_update(&mut self, actor: i16, full: &[i16], delta: &[i16], reliable: bool) {
+        self.animal_update_with_idle(actor, full, delta, reliable, None);
+    }
+
+    fn animal_update_with_idle(&mut self, actor: i16, full: &[i16], delta: &[i16], reliable: bool,
+        animation: Option<(i16, &str)>) {
+        self.restore_keeper_acceptance(actor, full);
+        let staff = self.has_capability(actor, "AnimalCheats");
+        let husbandry = self.bodies.get(&actor)
+            .map_or(0, |b| nec_proto::health::perk_level(b.condition.husbandry_xp, false));
         let selected = |ids: &[i16]| -> Vec<(i16, &Record, &Species, Location)> {
             ids.iter()
                 .filter_map(|&id| {
@@ -2017,6 +2116,8 @@ impl Game {
                 }
             }
             let mut view = record.view(id, species, location, self.world_age, false);
+            view.acceptance = self.receiver_acceptance(actor, id, record, staff);
+            self.animal_detail_flags(&mut view, staff, husbandry);
             view.mother_online_id = self.animal_mother_online_id(record);
             view.eating = self.animals.nursing.get(&id).is_some_and(|visit| visit.eating);
             if let Some(state) = record.lactation {
@@ -2049,6 +2150,8 @@ impl Game {
         for (id, record, species, location) in deltas {
             put_i16(&mut out, id);
             let mut view = record.view(id, species, location, self.world_age, true);
+            view.acceptance = self.receiver_acceptance(actor, id, record, staff);
+            self.animal_detail_flags(&mut view, staff, husbandry);
             view.mother_online_id = self.animal_mother_online_id(record);
             view.eating = self.animals.nursing.get(&id).is_some_and(|visit| visit.eating);
             if let Some(state) = record.lactation {
@@ -2074,7 +2177,8 @@ impl Game {
             if attacking {
                 view.moving = false;
             }
-            view.network_action(false, attacking, &mut out);
+            let action = animation.filter(|(subject, _)| *subject == id).map(|(_, action)| action);
+            view.network_with_idle(false, attacking, action, &mut out);
         }
         if ordered {
             self.push_ordered_animal_update(actor, out);
@@ -2139,37 +2243,53 @@ impl Game {
     }
 
     fn on_animal_genome(&mut self, actor: i16, bytes: &[u8]) {
-        if !self.has_capability(actor, "AnimalCheats") {
+        if !self.has_capability(actor, "AnimalCheats")
+            || self.dead.contains(&actor) || self.pending_player_deaths.contains_key(&actor)
+        {
             return;
         }
         let mut r = Reader::new(bytes);
         let (Ok(14), Ok(0), Ok(id), Ok(count)) = (r.u8(), r.u8(), r.i16(), r.i32()) else {
             return;
         };
-        if !(0..=animal::MAX_ANIMAL_GENES as i32).contains(&count) {
+        if !(1..=animal::MAX_ANIMAL_GENES as i32).contains(&count)
+            || !self.animals.known.get(&actor).is_some_and(|ids| ids.contains(&id))
+        {
             return;
         }
         let Some(mut record) = self.animals.records.get(&id).cloned() else {
             return;
         };
-        if !matches!(record.place, Place::Ground)
+        if count as usize != record.genome.len() || record.health <= 0.
+            || !matches!(record.place, Place::Ground)
             || !self.near_site(actor, record.at(), 8.0)
             || !self.house_interaction_allowed(actor, record.at().0, record.at().1)
         {
             return;
         }
+        // The UI edits existing alleles. The map can serialize them in
+        // another order, but it never replaces the roster or its IDs.
+        let mut original = HashMap::new();
+        for encoded in &record.genome {
+            let Ok(gene) = animal::AnimalGene::read(&mut Reader::new(encoded)) else { return };
+            original.insert(gene.id, gene);
+        }
         let mut genes = Vec::new();
-        let mut ids = HashSet::new();
         for _ in 0..count {
             let start = r.consumed();
             let Ok(gene) = animal::AnimalGene::read(&mut r) else {
                 return;
             };
-            if !ids.insert(gene.id) || gene.name.len() > 96 || gene.name.is_empty() {
+            let Some(old) = original.remove(&gene.id) else { return };
+            if old.name != gene.name || gene.name.len() > 96 || gene.name.is_empty()
+                || gene.alleles.iter().all(|a| a.used)
+                || (old.alleles.iter().any(|a| a.used) && !gene.alleles.iter().any(|a| a.used))
+            {
                 return;
             }
-            for allele in gene.alleles {
-                if allele.name.len() > 96
+            for (allele, prior) in gene.alleles.iter().zip(old.alleles) {
+                if allele.name != prior.name || allele.ratio != prior.ratio
+                    || allele.name.len() > 96
                     || allele.disorder.len() > 96
                     || !allele.value.is_finite()
                     || !allele.ratio.is_finite()
@@ -2187,15 +2307,18 @@ impl Game {
         let at = record.at();
         record.genome = genes;
         if self.commit_animal(id, record, &[], Vec::new()).is_ok() {
-            for actor in self.m8_recipients(at, 75.0) {
-                if self
+            // Like AnimalCommandPacket.processServer, exclude the sender.
+            // Parsing an echo replaces its live gene objects while the
+            // open ISAnimalGenomeUI still holds the previous allele list.
+            for peer in self.m8_recipients(at, 75.0) {
+                if peer != actor && self
                     .animals
                     .known
-                    .get(&actor)
+                    .get(&peer)
                     .is_some_and(|ids| ids.contains(&id))
                 {
                     self.push(
-                        Target::Player(actor),
+                        Target::Player(peer),
                         PacketType::AnimalCommand,
                         bytes.to_vec(),
                     );
@@ -2610,7 +2733,7 @@ impl Game {
             let Some(mut animal) = self.animals.records.get(&id).cloned() else {
                 continue;
             };
-            if !matches!(animal.place, Place::Ground) || animal.health <= 0.0 {
+            if !matches!(animal.place, Place::Ground) || animal.health <= 0.0 || animal.invincible {
                 continue;
             }
             // ReduceHealthWhenBurning uses 90% of fireKillRate for animals.
@@ -2854,7 +2977,7 @@ impl Game {
                             2
                         } else if next.1 > now_at.1 { 4 } else { 0 };
                     }
-                } else if let Some(host) = self.night_hutch(now_at, &species) {
+                } else if let Some(host) = self.return_hutch(&record, &species) {
                     idle = idle::Idle::default();
                     let door = (host.0, host.1 + 1, host.2);
                     if now_at == door {
@@ -3029,7 +3152,7 @@ impl Game {
             // IsoHutch.checkAnimalExitHutch releases through the main door.
             // Both stock hutches use enterSpot (0, 1). Do not use the egg hatch.
             if let Place::Hutch(at) = record.place {
-                if observed && !self.hutch_roosting(&species) && self.hutch_door_open(at)
+                if observed && self.hutch_exit_due(&record, &species) && self.hutch_door_open(at)
                     && !pass.released.contains(&at) && nest_changed.is_none() && record.nesting.is_none()
                 {
                     let exit = (at.0, at.1 + 1, at.2);
@@ -3212,6 +3335,14 @@ impl Game {
 struct ItemRef(ContainerId, i32);
 
 #[derive(Clone, Debug, PartialEq)]
+struct EggTimer {
+    remaining: usize,
+    end_ms: u64,
+}
+
+pub(super) const NEST_STEP_MS: u64 = 10 * timed_action::DURATION_UNIT_MS as u64;
+
+#[derive(Clone, Debug, PartialEq)]
 enum Operation {
     Pet,
     PetApplied,
@@ -3221,7 +3352,7 @@ enum Operation {
     Lure(ItemRef),
     Shear(ItemRef, u64),
     Lead(bool),
-    Tie(At, bool),
+    Tie(timed_action::ObjectRef, bool),
     Pickup,
     PutHutch(At),
     Trailer {
@@ -3231,10 +3362,15 @@ enum Operation {
     },
     Kill,
     KillCarried(i32),
-    Egg(At, usize, HutchHost),
+    // Instant gathering is a finite job. Ordinary gathering polls until empty.
+    Egg(At, usize, HutchHost, Option<EggTimer>),
+    GrabRoost(At, u8, HutchHost),
     Hutch(At, &'static str),
+    CleanNest(At, HutchHost, u64),
     CleanHutchFloor(At, ItemRef, ItemRef, Option<ItemRef>),
     Trough(nec_proto::timed_action::ObjectRef, Option<ItemRef>),
+    DropCarcass(ItemRef, butchery::FollowUp),
+    Bones((i16, u8)),
     Butcher((i16, u8)),
     ButcherHook(butchery::Job),
     PickUpCarcass(i16, u8),
@@ -3254,8 +3390,25 @@ impl Job {
     }
 
     pub(super) fn set_gather_end(&mut self, end: u64) {
-        if let Operation::ButcherHook(ref mut hook) = self.operation {
-            hook.end_ms = end;
+        match &mut self.operation {
+            Operation::ButcherHook(hook) => hook.end_ms = end,
+            Operation::Egg(_, _, _, Some(timer)) => timer.end_ms = end,
+            Operation::CleanNest(_, _, deadline) => *deadline = end,
+            _ => {}
+        }
+    }
+
+    pub(super) fn cleaning_nest(&self) -> Option<(At, HutchHost, u64)> {
+        match self.operation {
+            Operation::CleanNest(at, host, deadline) => Some((at, host, deadline)),
+            _ => None,
+        }
+    }
+
+    pub(super) fn egg_deadline(&self) -> Option<u64> {
+        match &self.operation {
+            Operation::Egg(_, _, _, Some(timer)) => Some(timer.end_ms),
+            _ => None,
         }
     }
 
@@ -3273,6 +3426,7 @@ impl Job {
             Operation::Shear(_, interval) => Some(interval),
             Operation::Water(_) => Some(400),
             Operation::CleanHutchFloor(..) => Some(400),
+            Operation::Egg(_, _, _, Some(_)) => Some(20),
             Operation::Milk(..) | Operation::Egg(..) => Some(800),
             Operation::Trough(_, Some(_)) => Some(200),
             Operation::Lure(_) => Some(2_000),
@@ -3294,6 +3448,7 @@ impl Job {
                 | "ISPickupAnimal"
                 | "ISPutAnimalInHutch"
                 | "ISHutchGrabAnimal"
+                | "ISHutchGrabCorpseAction"
                 | "ISAddAnimalInTrailer"
                 | "ISRemoveAnimalFromTrailer"
                 | "ISKillAnimal"
@@ -3306,6 +3461,8 @@ impl Job {
                 | "ISAddWaterToTrough"
                 | "ISEmptyWaterInTrough"
                 | "ISButcherAnimal"
+                | "ISGetAnimalBones"
+                | "ISDropAnimalCorpseAndThen"
         ) || butchery::Job::handles(kind)
     }
 }
@@ -3410,12 +3567,12 @@ impl Game {
                 30,
             ),
             "ISAttachAnimalToTree" => {
-                let at = named("tree")
-                    .and_then(argument_square)
-                    .ok_or("tree target missing")?;
+                let Some(Argument::Object(tree)) = named("tree") else {
+                    return Err("tree target missing");
+                };
                 (
                     Operation::Tie(
-                        at,
+                        *tree,
                         named("remove").and_then(Argument::boolean).unwrap_or(false),
                     ),
                     30,
@@ -3426,7 +3583,7 @@ impl Game {
                 id = self.get_carried_animal(actor).ok_or("animal is not held")?;
                 (Operation::PutHutch(hutch()?), 40)
             }
-            "ISHutchGrabAnimal" => {
+            "ISHutchGrabAnimal" | "ISHutchGrabCorpseAction" => {
                 let at = hutch()?;
                 let index = named("index")
                     .and_then(Argument::number)
@@ -3443,7 +3600,23 @@ impl Game {
                             .then_some(id)
                     })
                     .ok_or("animal is no longer in this hutch")?;
-                (Operation::Pickup, 150)
+                if request.kind == "ISHutchGrabCorpseAction" {
+                    // The client serializes the character, slot and hutch only.
+                    // Bind the actual resident now, before the timed action runs.
+                    let Some(Argument::Player(player, slot)) = named("character") else {
+                        return Err("missing hutch keeper");
+                    };
+                    if args.len() != 3 || *player != actor
+                        || self.slots.get(&actor).copied() != Some(i16::from(*slot))
+                    {
+                        return Err("invalid hutch keeper");
+                    }
+                    let host = self.hutch_identity(at).ok_or("hutch is unavailable")?;
+                    self.check_roost_carcass(actor, id, at, index as u8, host)?;
+                    (Operation::GrabRoost(at, index as u8, host), 100)
+                } else {
+                    (Operation::Pickup, 150)
+                }
             }
             "ISAddAnimalInTrailer" => (
                 Operation::Trailer {
@@ -3496,8 +3669,12 @@ impl Game {
                 let nest = *nest as usize;
                 let at = hutch()?;
                 let host = self.hutch_identity(at).ok_or("hutch is unavailable")?;
-                self.check_collect_nest_egg(actor, at, nest, host)?;
-                (Operation::Egg(at, nest, host), 40)
+                let state = self.check_collect_nest_egg(actor, at, nest, host)?;
+                // ISHutchGrabEgg:getDuration uses one unit per egg plus five
+                // units of padding. serverStart still schedules separate events.
+                let count = self.instant_actions_enabled(actor).then_some(state.eggs[nest].len());
+                let timer = count.map(|remaining| EggTimer { remaining, end_ms: 0 });
+                (Operation::Egg(at, nest, host, timer), count.map_or(40, |n| n as i64 + 5))
             }
             "ISHutchCleanFloor" => (
                 Operation::CleanHutchFloor(
@@ -3510,7 +3687,14 @@ impl Game {
             ),
             "ISHutchCleanNest" => {
                 let at = hutch()?;
-                (Operation::Hutch(at, "nest"), self.hutch_nest_dirt(at) as i64 * 10 + 5)
+                let dirt = self.hutch_nest_dirt(at);
+                if dirt <= 0. || !self.near_site(actor, at, 3.0)
+                    || !self.house_interaction_allowed(actor, at.0, at.1)
+                {
+                    return Err("nest is clean or out of reach");
+                }
+                let host = self.hutch_identity(at).ok_or("missing nest host")?;
+                (Operation::CleanNest(at, host, 0), (dirt * 10.) as i64 + 5)
             }
             "ISToggleHutchDoor" => (Operation::Hutch(hutch()?, "door"), 20),
             "ISToggleHutchEggHatchDoor" => (Operation::Hutch(hutch()?, "hatch"), 30),
@@ -3540,6 +3724,28 @@ impl Game {
                     .ok_or("animal carcass is unavailable")?;
                 (Operation::PickUpCarcass(*body, *kind), 5)
             }
+            "ISDropAnimalCorpseAndThen" | "ISGetAnimalBones" => {
+                if !matches!(named("character"), Some(Argument::Player(who, 0)) if self.wire_player_is(actor, *who)) {
+                    return Err("wrong carcass actor");
+                }
+                if request.kind == "ISGetAnimalBones" {
+                    let Some(Argument::Corpse(body, kind)) = named("body") else {
+                        return Err("missing animal skeleton");
+                    };
+                    let identity = (*body, *kind);
+                    self.check_animal_bones(actor, identity)?;
+                    (Operation::Bones(identity), 150)
+                } else {
+                    let source = item("item").ok_or("missing carried body")?;
+                    let next = match named("andThen") {
+                        Some(Argument::Text(s)) if s == "butcher" => butchery::FollowUp::Butcher,
+                        Some(Argument::Text(s)) if s == "getBones" => butchery::FollowUp::Bones,
+                        _ => return Err("invalid carcass action"),
+                    };
+                    self.check_carcass_drop(actor, &source, next)?;
+                    (Operation::DropCarcass(source, next), 10)
+                }
+            }
             "ISButcherAnimal" => {
                 let Some(Argument::Corpse(body, kind)) = named("body") else {
                     return Err("animal corpse missing");
@@ -3564,8 +3770,11 @@ impl Game {
                 operation,
                 Operation::Egg(..)
                     | Operation::Hutch(..)
+                    | Operation::CleanNest(..)
                     | Operation::CleanHutchFloor(..)
                     | Operation::Butcher(..)
+                    | Operation::Bones(..)
+                    | Operation::DropCarcass(..)
                     | Operation::ButcherHook(..)
                     | Operation::PickUpCarcass(..)
                     | Operation::Trough(..)
@@ -3594,7 +3803,9 @@ impl Game {
             operation,
             duration: time * 20,
         };
-        if job.interval().is_some() && !matches!(job.operation, Operation::ButcherHook(_) | Operation::Pet) {
+        if job.interval().is_some() && !matches!(job.operation,
+            Operation::ButcherHook(_) | Operation::Pet | Operation::Egg(_, _, _, Some(_)))
+        {
             job.duration = -1;
         }
         Ok(job)
@@ -3649,10 +3860,14 @@ impl Game {
             }
         }
         self.finish_animal_action(actor, job.clone())?;
+        if let Operation::Egg(_, _, _, Some(timer)) = &mut job.operation {
+            timer.remaining -= 1;
+            if timer.remaining == 0 { return Ok(false); }
+        }
         let more = match &job.operation {
             Operation::Shear(tool, _) => !self.animals.flights.contains_key(&job.id)
                 && self.shear_period(actor, job.id, tool).is_ok(),
-            Operation::Egg(at, nest, host) => self
+            Operation::Egg(at, nest, host, _) => self
                 .check_collect_nest_egg(actor, *at, *nest, *host)
                 .is_ok(),
             Operation::Water(source) => {
@@ -3844,6 +4059,26 @@ impl Game {
             })
     }
 
+    fn check_roost_carcass(
+        &self, actor: i16, id: i16, at: At, index: u8, host: HutchHost,
+    ) -> Result<(), &'static str> {
+        let record = self.animals.records.get(&id).ok_or("missing resident")?;
+        if self.dead.contains(&actor)
+            || !self.near_site(actor, at, 3.5)
+            || !self.house_interaction_allowed(actor, at.0, at.1)
+            || self.hutch_identity(at) != Some(host)
+            || !self.hutch_door_open(at)
+            || !self.animals.known.get(&actor).is_some_and(|known| known.contains(&id))
+            || record.place != Place::Hutch(at)
+            || record.nesting.is_some()
+            || record.hutch_slot != Some(index)
+            || record.health != 0.
+        {
+            return Err("roost carcass unavailable");
+        }
+        Ok(())
+    }
+
     pub(super) fn finish_animal_action(
         &mut self,
         actor: i16,
@@ -3854,6 +4089,8 @@ impl Game {
         }
         match job.operation {
             Operation::PetApplied => return Ok(()),
+            Operation::DropCarcass(source, next) => return self.drop_carcass(actor, source, next),
+            Operation::Bones(identity) => return self.take_animal_bones(actor, identity),
             Operation::Butcher(identity) => return self.butcher_animal(actor, identity),
             Operation::ButcherHook(hook) => return self.finish_butchery(actor, hook),
             Operation::PickUpCarcass(body, kind) => {
@@ -3871,7 +4108,7 @@ impl Game {
                 source.map(|ItemRef(container, id)| (container, id)),
             );
         }
-        if let Operation::Egg(at, nest, host) = job.operation {
+        if let Operation::Egg(at, nest, host, _) = job.operation {
             return self.collect_nest_egg(actor, at, nest, host);
         }
         let id = job.id;
@@ -3894,6 +4131,12 @@ impl Game {
             .get(&record.kind)
             .cloned()
             .ok_or("unknown animal species")?;
+        if let Operation::GrabRoost(at, index, host) = job.operation {
+            self.check_roost_carcass(actor, id, at, index, host)?;
+            record.hutch_slot = None;
+            record.forced_hutch = None;
+            return self.commit_animal_body(id, record, actor, Some(DeathFeedback::Roost(at)), vec![]);
+        }
         if let Operation::KillCarried(item_id) = job.operation {
             let source = ContainerId::PlayerInventory { player: actor };
             if record.place != Place::Item(item_id) || record.health <= 0.0
@@ -3960,6 +4203,7 @@ impl Game {
         let mut edits = Vec::new();
         let main = ContainerId::PlayerInventory { player: actor };
         let mut lead = None;
+        let mut tree_update = None;
         let mut grip = None;
         let mut promoted = false;
         let mut trailer_arrival = false;
@@ -3970,7 +4214,7 @@ impl Game {
             Operation::Water(source) => return self.hand_care(actor, id, record, &species, source, true),
             Operation::Milk(bucket, _) => return self.milk_once(actor, id, record, &species, bucket),
             Operation::Shear(tool, _) => return self.shear_once(actor, id, record, &tool),
-            Operation::Lead(remove) if species.can_lead && record.place == Place::Ground => {
+            Operation::Lead(remove) if record.place == Place::Ground => {
                 if remove {
                     if self.animals.leads.get(&id) != Some(&actor) {
                         return Err("actor does not own the lead");
@@ -3980,30 +4224,28 @@ impl Game {
                     if self.animals.leads.contains_key(&id) || record.tied.is_some() {
                         return Err("animal is already attached");
                     }
-                    let rope = self.available_lead(actor).ok_or("animal lead is unavailable")?;
+                    let cheat = self.player_animal_cheat(actor);
+                    if !species.can_lead && !cheat {
+                        return Err("animal cannot be led");
+                    }
+                    let rope = if cheat {
+                        self.lead_ropes(actor).first().copied().unwrap_or(-1)
+                    } else {
+                        self.available_lead(actor).ok_or("animal lead is unavailable")?
+                    };
                     let secondary = self.hands.get(&actor).map_or(-1, |h| h.1);
                     grip = Some((rope, secondary));
                     record.tied = None;
                     lead = Some(true);
                 }
             }
-            Operation::Tie(tree, remove) if !record.is_wild(&species) => {
-                let tree_valid = self.site(tree).is_some_and(|square| {
-                    self.map.as_ref().is_some_and(|map| {
-                        square.sprites.iter().any(|&id| {
-                            matches!(
-                                map.tiles().class_of(id),
-                                Some(nec_world::ObjectClass::Tree(_))
-                            )
-                        })
-                    })
-                });
-                if !tree_valid || !self.near_site(actor, tree, 3.0) || !self.animal_rope(actor) {
-                    return Err("tether requires a nearby tree and rope");
+            Operation::Tie(tree, remove) if record.place == Place::Ground => {
+                if !species.can_lead && !self.player_animal_cheat(actor) {
+                    return Err("animal cannot be tethered");
                 }
-                record.story_stake = false;
-                record.tied = if remove { None } else { Some((tree.0, tree.1)) };
-                lead = Some(false);
+                grip = self.prepare_tree_lead(actor, id, tree, remove, &mut record, &mut edits)?;
+                tree_update = Some((!remove).then_some(tree));
+                lead = Some(remove);
             }
             Operation::Pickup
                 if species.weight < 20.0
@@ -4155,24 +4397,29 @@ impl Game {
             .then(|| self.world_age_write())
             .into_iter()
             .collect();
-        let trailer_grip = grip.filter(|_| previous_trailer.is_some() || trailer_arrival);
-        if let Some(hands) = trailer_grip {
+        let atomic_grip = grip.filter(|_| {
+            previous_trailer.is_some() || trailer_arrival || lead == Some(true) || tree_update.is_some()
+        });
+        if let Some(hands) = atomic_grip {
             writes.push(
                 self.hand_profile_write(actor, hands)
-                    .map_err(|_| "trailer hand state is unavailable")?,
+                    .map_err(|_| "animal handler hand state is unavailable")?,
             );
         }
         self.commit_animal(id, record, &edits, writes)?;
         let trailer_observers = previous_trailer.map(|durable| {
             self.publish_trailer_departure(id, durable, actor, native_trailer_landing)
         });
+        if let Some(tree) = tree_update {
+            self.publish_tree_lead(id, actor, tree);
+        }
         if let Some(tethered) = lead {
             self.change_lead(id, tethered.then_some(actor));
         }
         self.publish_item_edits(actor, edits);
         if let Some(grip) = grip {
             self.set_hotbar_aware_hands(actor, grip);
-            if trailer_grip.is_none() {
+            if atomic_grip.is_none() {
                 self.save_profile(actor);
             }
             if let Some(mut observers) = hutch_grip_observers.or(trailer_observers) {
@@ -4243,21 +4490,6 @@ impl Game {
         Ok(self.inventory.prepare_carried_animal(item))
     }
 
-    fn animal_rope(&mut self, actor: i16) -> bool {
-        self.inventory
-            .items_in(&ContainerId::PlayerInventory { player: actor })
-            .is_ok_and(|items| {
-                items.iter().any(|item| {
-                    self.inventory
-                        .catalog()
-                        .info(item.registry_id())
-                        .is_some_and(|info| {
-                            matches!(info.full_type.as_str(), "Base.Rope" | "Base.Twine")
-                        })
-                })
-            })
-    }
-
     fn animal_reward(&mut self, actor: i16, name: &str) -> Result<ItemEdit, &'static str> {
         let registry = self
             .inventory
@@ -4278,6 +4510,19 @@ impl Game {
 }
 
 impl Game {
+    pub(super) fn animal_debug_sound_at(&self, actor: i16, id: i16, at: At) -> bool {
+        self.has_capability(actor, "AnimalCheats")
+            && !self.pending_player_deaths.contains_key(&actor)
+            && self.animals.known.get(&actor).is_some_and(|known| known.contains(&id))
+            && self.animals.records.get(&id).is_some_and(|r| {
+                let source = r.at();
+                r.health > 0. && r.place == Place::Ground
+                    && source.2 == at.2 && source.0.abs_diff(at.0) <= 1 && source.1.abs_diff(at.1) <= 1
+                    && self.near_site(actor, source, 24.)
+                    && self.house_interaction_allowed(actor, source.0, source.1)
+            })
+    }
+
     pub(super) fn can_hit_animal(&self, actor: i16, id: i16) -> bool {
         self.animals.records.get(&id).is_some_and(|animal| {
             let at = animal.at();
@@ -4339,7 +4584,7 @@ impl Game {
         let Some(mut animal) = self.animals.records.get(&id).cloned() else {
             return false;
         };
-        if !damage.is_finite() || damage <= 0.0 || !matches!(animal.place, Place::Ground) {
+        if animal.invincible || !damage.is_finite() || damage <= 0.0 || !matches!(animal.place, Place::Ground) {
             return false;
         }
         animal.health = (animal.health - damage).max(0.0);
@@ -4435,21 +4680,33 @@ impl Game {
         edits: &mut Vec<ItemEdit>,
     ) -> Option<(At, usize, ItemRecord)> {
         let at = record.at();
-        let registry = self.inventory.catalog().lookup(species.dung.as_ref()?)?;
         // AnimalData.checkPoop uses two inclusive integer rolls.
-        if record.is_wild(species) || !matches!(record.place, Place::Ground)
+        if species.dung.is_none() || record.is_wild(species) || !matches!(record.place, Place::Ground)
             || rolls[0] > 60 || rolls[1] as f32 > species.dung_chance
             || !self.pen_accepts_dung(at)
         {
             return None;
         }
         let at = meta.and_then(|rng| self.pen_dung_square(at, rng)).unwrap_or(at);
+        let item = self.animal_dung_item(record, species)?;
+        self.stage_animal_floor_item(at, item, edits)
+    }
+
+    fn animal_dung_item(&mut self, record: &Record, species: &Species) -> Option<ItemRecord> {
+        let registry = self.inventory.catalog().lookup(species.dung.as_ref()?)?;
         let genes = self.animals.needs.get(&record.id).copied()
             .or_else(|| needs::Needs::read(record, false).ok()).unwrap_or_default();
         let size_ratio = species.size_bounds(genes)
             .map_or(1.0, |(_, max)| record.size(species) / max);
         let weight = self.inventory.catalog().info(registry)?.script.weight
             * (if species.juvenile { 0.3 } else { 1.0 } * size_ratio);
+        let id = self.inventory.allocate_container_id();
+        self.inventory.build_item(registry, id)?.with_custom_weight(weight)
+    }
+
+    fn stage_animal_floor_item(&mut self, at: At, item: ItemRecord, edits: &mut Vec<ItemEdit>)
+        -> Option<(At, usize, ItemRecord)>
+    {
         let floor = ContainerId::Floor {
             x: at.0,
             y: at.1,
@@ -4458,8 +4715,6 @@ impl Game {
         };
         let base = self.inventory.ground_objects(at.0, at.1, at.2)?;
         let items = self.inventory.items_in(&floor).ok()?;
-        let id = self.inventory.allocate_container_id();
-        let item = self.inventory.build_item(registry, id)?.with_custom_weight(weight)?;
         edits.push(ItemEdit {
             container: floor,
             remove: None,
@@ -4561,6 +4816,16 @@ impl Game {
         self.kill_animal_with_records(id, driver, Some(DeathFeedback::Vehicle(reaction)), Vec::new())
     }
 
+    fn editor_kill_notice(id: i16) -> Vec<u8> {
+        use nec_proto::table::{Command, Value};
+        Command {
+            slot: 0,
+            module: "animal".into(),
+            verb: "kill".into(),
+            args: vec![(Value::Text("id".into()), Value::Number(id.into()))],
+        }.encode_server()
+    }
+
     fn kill_animal_with_records(
         &mut self,
         id: i16,
@@ -4576,6 +4841,9 @@ impl Game {
             .ok_or("animal missing")?;
         if !matches!(record.place, Place::Ground) {
             return Err("animal is not alive in the world");
+        }
+        if record.invincible {
+            return Err("animal is invincible");
         }
         // Stock DoDeath attributes a fatal hit to the attacking player.
         // Direct timed actions supply their own chat attribution and use
@@ -4641,7 +4909,8 @@ impl Game {
         let inventory = nec_proto::item::ItemContainerData::new("inventorymale", 8);
         let bytes = nec_proto::lifecycle::DeadBody::encode_saved(&appearance, &inventory)
             .map_err(|_| "animal corpse encoding failed")?;
-        if matches!(feedback, Some(DeathFeedback::Trailer { grab: true, .. } | DeathFeedback::Carried(_))) {
+        if matches!(feedback, Some(DeathFeedback::Trailer { grab: true, .. }
+            | DeathFeedback::Carried(_) | DeathFeedback::Roost(_))) {
             let item = self.carcass_item(id, &mut record, &bytes, &inventory)?;
             let hands = (item.id(), item.id());
             let edit = ItemEdit {
@@ -4668,8 +4937,36 @@ impl Game {
                 self.send_equip(actor, Target::Near);
                 return Ok(());
             }
-            let Some(DeathFeedback::Trailer { durable, .. }) = feedback else { unreachable!() };
-            let mut observers = self.publish_trailer_departure(id, durable, actor, false);
+            let mut observers = match feedback {
+                Some(DeathFeedback::Roost(host)) => {
+                    let observers = self.known_animal_recipients(id);
+                    self.animals.loaded_residents.remove(&id);
+                    // A delete alone only clears animalInside. NetworkPlayerAI
+                    // needs the departure delta to clear deadBodiesInside too.
+                    for &observer in &observers {
+                        let record = &self.animals.records[&id];
+                        let species = &self.animals.species[&record.kind];
+                        let mut view = record.view(id, species, Location::Carried, self.world_age, false);
+                        let staff = self.has_capability(observer, "AnimalCheats");
+                        let skill = self.bodies.get(&observer)
+                            .map_or(0, |b| nec_proto::health::perk_level(b.condition.husbandry_xp, false));
+                        self.animal_detail_flags(&mut view, staff, skill);
+                        view.acceptance = self.receiver_acceptance(observer, id, record, staff);
+                        view.moving = false;
+                        let mut delta = vec![0; 8];
+                        put_i32(&mut delta, 1);
+                        put_i16(&mut delta, id);
+                        view.network(false, &mut delta);
+                        self.push_ordered_animal_update(observer, delta);
+                    }
+                    self.unlink_hutch_animal(id, observers.clone());
+                    self.publish_hutch(host);
+                    observers
+                }
+                Some(DeathFeedback::Trailer { durable, .. }) =>
+                    self.publish_trailer_departure(id, durable, actor, false),
+                _ => unreachable!(),
+            };
             self.publish_item_edits(actor, vec![edit]);
             if !observers.contains(&actor) {
                 observers.push(actor);
@@ -4679,18 +4976,7 @@ impl Game {
             }
             return Ok(());
         }
-        let reward = match record.kind.as_str() {
-            "hen" | "chick" | "cockerel" => "Base.ChickenWhole",
-            "ewe" | "ram" | "lamb" => "Base.MuttonChop",
-            "cow" | "bull" | "cowcalf" => "Base.Steak",
-            "sow" | "boar" | "piglet" => "Base.PorkChop",
-            "turkeyhen" | "gobblers" | "turkeypoult" => "Base.TurkeyWhole",
-            _ => "Base.Venison",
-        };
-        let butcher = StoreWrite::put(
-            Key::Meta(butchery::reward_key(corpse)),
-            reward.as_bytes().to_vec(),
-        );
+        let butcher = record.ground_reward(corpse);
         extra.extend([record.write()?, butcher]);
         self.inventory
             .add_encoded_corpse(
@@ -4733,7 +5019,21 @@ impl Game {
             at.2 as i8,
             &bytes,
         );
-        if let Some(DeathFeedback::Vehicle(reaction)) = feedback {
+        if matches!(feedback, Some(DeathFeedback::Editor)) {
+            // ClientCommands.animal.kill uses the fake attacker. A known
+            // live animal creates its own body through DeadAnimalPacket.
+            // Don't also add the same body or delete the falling animal.
+            let command = Self::editor_kill_notice(id);
+            for actor in self.m8_recipients(at, 88.) {
+                let target = Target::Player(actor);
+                if self.animals.known.get_mut(&actor).is_some_and(|ids| ids.remove(&id)) {
+                    self.push(Target::Player(actor), PacketType::ClientCommand, command.clone());
+                    self.push(target, PacketType::AnimalDeath, death.clone());
+                } else {
+                    self.push(target, PacketType::AddCorpseToMap, body.clone());
+                }
+            }
+        } else if let Some(DeathFeedback::Vehicle(reaction)) = feedback {
             // DeadAnimalPacket.postpone lets the client finish its fall. Neither
             // an immediate body nor a relevance deletion may replace that actor.
             // Stock sends death on entry to AnimalFalldownState. Allow half
@@ -4771,6 +5071,11 @@ impl Game {
         let square = self
             .find_butchery_body(actor, identity)
             .ok_or("corpse is out of reach or protected")?;
+        // The freshly rendered body can still offer Butcher. Stock checks
+        // isAnimalSkeleton on the server before it handles the meat yield.
+        if self.ground_carcass(identity.0).is_some_and(|(_, record)| record.editor_skeleton) {
+            return self.take_animal_bones(actor, identity);
+        }
         let reward_key = butchery::reward_key(identity.0);
         let bytes = self
             .inventory
@@ -4785,6 +5090,7 @@ impl Game {
         let mut body = self.bodies.get(&actor).cloned().unwrap_or_default();
         let mut dead = None;
         let mut skeleton = None;
+        let mut feathers = Vec::new();
         let mut edits = Vec::new();
         if let Some((id, mut record)) = source {
             let species = self
@@ -4800,6 +5106,11 @@ impl Game {
             }
             if !def.parts.is_empty() {
                 edits = self.harvest_parts(actor, &record, &species, &mut body.condition)?;
+                if let Some((name, count)) = record.feathers(&species) {
+                    for _ in 0..count {
+                        feathers.push(self.animal_reward(actor, name)?);
+                    }
+                }
                 if carcass.head {
                     if let Some(head) = &def.head {
                         edits.push(self.animal_reward(actor, head)?);
@@ -4828,6 +5139,8 @@ impl Game {
         if !awarded {
             edits.push(self.animal_reward(actor, name)?);
         }
+        let parts = edits.len();
+        edits.extend(feathers);
         if skeleton.is_some() {
             self.inventory.apply_item_edits(&edits, extra)
         } else {
@@ -4841,7 +5154,14 @@ impl Game {
         if awarded {
             self.publish_butcher_xp(actor, body);
         }
+        let feathers: Vec<_> = edits.drain(parts..).filter_map(|edit| edit.insert).collect();
         self.publish_item_edits(actor, edits);
+        if !feathers.is_empty() {
+            let bag = ContainerId::PlayerInventory { player: actor };
+            self.push(Target::Player(actor), PacketType::AddInventoryItemToContainer,
+                nec_proto::inventory::encode_add_items(&bag, &feathers));
+            self.sync_carry_change(actor);
+        }
         let mut payload = Vec::new();
         put_i16(&mut payload, identity.0);
         payload.push(identity.1);
@@ -4884,7 +5204,63 @@ impl Game {
             }
             return;
         }
-        if !self.has_capability(actor, "AnimalCheats") || command.verb != "add" {
+        if !self.has_capability(actor, "AnimalCheats")
+            || self.dead.contains(&actor) || self.pending_player_deaths.contains_key(&actor)
+        {
+            return;
+        }
+        if command.verb == "killInTrailer" {
+            self.kill_trailer_resident(actor, command);
+            return;
+        }
+        if matches!(command.verb.as_str(), "removeEggFromNestBox" | "removeFromHutch" | "forceHutch")
+            || (command.verb == "kill" && command.args.len() == 5)
+            || (command.verb == "forceEgg" && command.integer("id")
+                .and_then(|v| i16::try_from(v).ok())
+                .and_then(|id| self.animals.records.get(&id))
+                .is_some_and(|a| matches!(a.place, Place::Hutch(_))))
+        {
+            self.edit_hutch(actor, command);
+            return;
+        }
+        if matches!(command.verb.as_str(),
+            "acceptance" | "setStress" | "setHunger" | "setThirst" |
+            "setAge" | "setWool" | "setMilk" | "addBaby" |
+            "pregnant" | "pregnancyTime" | "fertilized" | "fertilizedTime" |
+            "addBucketMilk" | "addEgg" | "forceEgg" | "dung" |
+            "forceSit" | "forceWander" | "randomIdle" | "happy" | "invincible" |
+            "updateStatsAway" | "attackPlayer"
+        ) {
+            self.edit_animal_stats(actor, command);
+            return;
+        }
+        if matches!(command.verb.as_str(), "kill" | "remove") {
+            let Some(id) = command.integer("id").and_then(|id| i16::try_from(id).ok()) else { return };
+            let Some(record) = self.animals.records.get(&id) else { return };
+            let at = record.at();
+            if command.args.len() != 1 || !matches!(record.place, Place::Ground)
+                || !self.near_site(actor, at, 24.) || !self.house_interaction_allowed(actor, at.0, at.1)
+                || !self.animals.known.get(&actor).is_some_and(|ids| ids.contains(&id))
+            {
+                return;
+            }
+            if command.verb == "kill" {
+                if record.invincible {
+                    // The Lua notice follows setHealth even when protection
+                    // blocks it. No death packet or corpse in that case.
+                    let notice = Self::editor_kill_notice(id);
+                    for peer in self.known_animal_recipients(id) {
+                        self.push(Target::Player(peer), PacketType::ClientCommand, notice.clone());
+                    }
+                    return;
+                }
+                let _ = self.kill_animal_with_records(id, -1, Some(DeathFeedback::Editor), Vec::new());
+            } else {
+                self.remove_editor_animal(id);
+            }
+            return;
+        }
+        if !matches!(command.verb.as_str(), "add" | "hutch") {
             return;
         }
         let (Some(kind), Some(x), Some(y), Some(z)) = (
@@ -4911,63 +5287,36 @@ impl Game {
         let Some(id) = self.animals.next.checked_add(1) else {
             return;
         };
-        let born = if species.juvenile {
-            self.world_age
-        } else {
-            self.world_age - 2_400.0
-        };
-        let mut record = Record {
-            id: i32::from(id),
-            spawn: String::new(),
-            kind: kind.to_owned(),
-            position: [x as f32 + 0.5, y as f32 + 0.5, z as f32],
-            origin: at,
-            wander: 8,
-            direction: 0,
-            place: Place::Ground,
-            hutch_slot: None,
-            nesting: None,
-            genome: Vec::new(),
-            name: String::new(),
-            health: 1.0,
-            hunger: 0.1,
-            thirst: 0.1,
-            stress: 0.1,
-            pet_timer: 0.0,
-            born,
-            female: None,
-            initial_age_days: 0,
-            domesticated: false,
-            age_bonus: None,
-            unloaded_hour: None,
-            shelter_unloaded_at: None,
-            promoted: false,
-            body_size: None,
-            size_day: None,
-            body_weight: None,
-            breed: None,
-            updated: self.world_age,
-            next_dung: self.world_age + 24.0,
-            pen_midnight: None,
-            lactation: None,
-            milk: species.milk * 0.4,
-            wool: species.wool * 0.4,
-            eggs: 0,
-            egg_day: Some(growth_day(self.world_age, born)),
-            fertility: None,
-            yield_at: self.world_age + 24.0,
-            pregnant_until: None,
-            pregnancy: None,
-            next_pregnancy: None,
-            mother: None,
-            tied: None,
-            story_stake: false,
-            carcass: None,
-            trapped: None,
-        };
+        // LuaManager.addAnimal constructs an ordinary IsoAnimal. Ranch yields
+        // and random starting lactation do not apply to the editor.
+        let mut record = self.newborn_animal(id, kind.to_owned(), at, self.world_age);
+        let days = species.min_age.max(1);
+        record.born -= f64::from(days - i32::from(record.initial_age_days)) * 24.;
+        record.egg_day = Some(growth_day(self.world_age, record.born));
+        record.hunger = 0.;
+        record.thirst = 0.;
         record.breed = command.text("breed").map(str::to_owned);
-        self.init_juvenile(&mut record);
+        use nec_proto::table::Value;
+        record.editor_skeleton = match Value::get(&command.args, "skeleton") {
+            Some(Value::Bool(true)) if command.verb == "add" && species.can_be_skeleton => true,
+            None | Some(Value::Bool(false)) => false,
+            _ => return,
+        };
         self.stage_poultry_founder_genome(&mut record);
+        // IsoAnimal.initStress uses the expressed allele and world age since
+        // the apocalypse. Juveniles skip the age contribution.
+        let Ok(genes) = needs::Needs::read(&record, false) else { return };
+        let mut base = 0.01 + self.craft_wear_rng.below(14000) as f32 / 100000.;
+        if !species.juvenile {
+            let offset = f32::from(self.sandbox.time_since_apocalypse.saturating_sub(1)) * 30.;
+            base += (self.world_age as f32 / 24. + offset) * 0.005;
+        }
+        record.stress = (base * (2. - genes.stress.unwrap_or(1.))).clamp(0., 0.7);
+        record.direction = self.craft_wear_rng.below(8) as u8;
+        if command.verb == "hutch" {
+            self.add_editor_resident(actor, command, at, id, record);
+            return;
+        }
         let _ = self.commit_animal(id, record, &[], Vec::new());
     }
 }
@@ -5313,6 +5662,53 @@ mod tests {
     }
 
     #[test]
+    fn editor_animal_death_and_removal_have_distinct_atomic_outcomes() {
+        use nec_game::fixtures::store_with_failure_injection;
+        use nec_persist::MemoryStore;
+        for kill in [false, true] {
+            let (store, fail) = store_with_failure_injection(Box::new(MemoryStore::new()));
+            let mut game = hen_in_store(store);
+            game.animals.known.entry(1).or_default().insert(1);
+            let request = |g: &mut Game| {
+                if kill {
+                    let _ = g.kill_animal_with_records(1, -1, Some(DeathFeedback::Editor), Vec::new());
+                } else {
+                    g.remove_editor_animal(1);
+                }
+            };
+            game.outbox.clear();
+            fail();
+            request(&mut game);
+            assert!(game.outbox.is_empty() && game.animals.known[&1].contains(&1));
+            assert!(matches!(game.animals.records[&1].place, Place::Ground));
+            request(&mut game);
+            assert!(!game.animals.known[&1].contains(&1));
+            assert_eq!(game.inventory.corpses_on(10, 10, 0), usize::from(kill));
+            assert_eq!(game.animals.records[&1].carcass.is_some(), kill);
+            assert_eq!(game.outbox.iter().filter(|p| p.kind == PacketType::AnimalDeath).count(), usize::from(kill));
+            assert!(!game.outbox.iter().any(|p| p.kind == PacketType::AddCorpseToMap));
+        }
+    }
+
+    #[test]
+    fn editor_revives_registered_animal_once_and_retires_its_butcher_reward() {
+        let mut game = with_hen();
+        let breed = game.animals.records[&1].breed.clone();
+        let genome = game.animals.records[&1].genome.clone();
+        game.kill_animal_with_records(1, 1, None, vec![]).unwrap();
+        let (square, appearance) = game.inventory.store().corpse_appearances_in_cell(0, 0).remove(0);
+        let body = nec_proto::lifecycle::DeadBody::saved_id(&appearance).unwrap().0;
+        game.raise_ground_animal(square, body).unwrap();
+        assert!(game.raise_ground_animal(square, body).is_none());
+        assert_eq!(game.inventory.corpses_on(10, 10, 0), 0);
+        assert!(game.inventory.store().get(&Key::Meta(butchery::reward_key(body))).is_none());
+        let hen = &game.animals.records[&1];
+        assert!(matches!(hen.place, Place::Ground));
+        assert_eq!((hen.health, &hen.genome, &hen.breed), (1., &genome, &breed));
+        assert!(hen.carcass.is_none());
+    }
+
+    #[test]
     fn remove_corpses_retires_ground_carcass_and_its_yield() {
         let mut game = with_hen();
         game.kill_animal_with_records(1, 1, None, vec![]).unwrap();
@@ -5477,6 +5873,7 @@ mod tests {
                 eggs: Some(EggLayer {
                     item: "Base.Egg".into(),
                     eggs_per_day: 1,
+                    laying_month: 0,
                     hatch_hours: 21 * 24,
                     fertility_hours: 14 * 24,
                     child: Some("chick".into()),
@@ -5501,6 +5898,9 @@ mod tests {
                 knockdown: false,
                 laceration: false,
                 sit_randomly: true,
+                idle_animations: 5,
+                sitting_animations: 1,
+                happy_animations: 0,
                 wander_mul: 500.0,
                 hunger_trigger: 0.1,
                 hunger_boost: 1.0,
@@ -5509,6 +5909,7 @@ mod tests {
                 eat_grass: false,
                 trough_food: vec!["Grass".into(), "Hay".into(), "AnimalFeed".into()],
                 breed_milk: None,
+                can_be_skeleton: false,
                 eat_from_mother: false,
                 can_lead: false,
                 need_mom: false,
@@ -5522,6 +5923,8 @@ mod tests {
             },
         );
         let record = Record {
+            invincible: false,
+            forced_hutch: None,
             id: 1,
             spawn: "test-stall".into(),
             kind: "hen".into(),
@@ -5560,13 +5963,18 @@ mod tests {
             eggs: 1,
             egg_day: None,
             fertility: None,
+            inactive_fertility: None,
+            inactive_pregnancy: None,
             yield_at: game.world_age + 24.0,
             pregnant_until: None,
             pregnancy: None,
             next_pregnancy: None,
             mother: None,
             tied: None,
+            tether_paid: false,
+            keeper_acceptance: BTreeMap::new(),
             story_stake: false,
+            editor_skeleton: false,
             carcass: None,
             trapped: None,
         };
@@ -6093,7 +6501,9 @@ mod tests {
     fn carried_animal_replacement_rechecks_owner_and_commits_one_two_handed_item() {
         let media = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets");
         let data = nec_game::GameData::load(&media, "Muldraugh, KY").unwrap();
-        let mut game = Game::new(data.inventory(Box::new(nec_persist::MemoryStore::new()), 39));
+        let (store, fail) = nec_game::fixtures::store_with_failure_injection(
+            Box::new(nec_persist::MemoryStore::new()));
+        let mut game = Game::new(data.inventory(store, 39));
         game.load_animals(Some(&media), "", AnimalRules::default()).unwrap();
         for id in [1, 2] {
             let name = format!("keeper{id}");
@@ -6135,6 +6545,45 @@ mod tests {
         assert_eq!(Some(item.registry_id()), game.inventory.catalog().lookup("Base.CorpseAnimal"));
         assert_eq!(game.inventory.corpses_on(20, 21, 0), 0);
         assert!(!game.outbox.iter().any(|m| matches!(m.kind, PacketType::AnimalDeath | PacketType::AddCorpseToMap)));
+
+        let source = ItemRef(bag.clone(), new);
+        let next = butchery::FollowUp::Butcher;
+        assert!(game.drop_carcass(1, source.clone(), next).is_err());
+        let knife = game.inventory.catalog().lookup("Base.KitchenKnife").unwrap();
+        let it = game.inventory.build_item(knife, 72).unwrap();
+        game.inventory.insert_item(&bag, it).unwrap();
+        assert!(game.drop_carcass(2, source.clone(), next).is_err());
+        assert!(game.drop_carcass(1, source.clone(), butchery::FollowUp::Bones).is_err());
+        game.outbox.clear();
+        fail();
+        assert!(game.drop_carcass(1, source.clone(), next).is_err());
+        assert!(game.outbox.is_empty());
+        assert_eq!(game.inventory.corpses_on(20, 21, 0), 0);
+        assert!(game.own_inventory_item(1, &bag, new).is_some());
+        assert_eq!(game.hands[&1], (new, new));
+        game.drop_carcass(1, source.clone(), next).unwrap();
+        assert!(game.drop_carcass(1, source, next).is_err());
+        assert!(game.own_inventory_item(1, &bag, new).is_none());
+        assert_eq!(game.hands[&1], (-1, -1));
+        assert_eq!(game.inventory.corpses_on(20, 21, 0), 1);
+        let mut callbacks = game.outbox.iter().filter(|m| m.kind == PacketType::ClientCommand);
+        let msg = callbacks.next().unwrap();
+        assert!(callbacks.next().is_none());
+        assert_eq!(msg.target, Target::Player(1));
+        let cmd = nec_proto::table::Command::read_body(0, &mut nec_proto::Reader::new(&msg.payload)).unwrap();
+        assert_eq!(cmd.verb, "butcher");
+        let Some(nec_proto::table::Value::DeadBody(id, kind)) =
+            nec_proto::table::Value::get(&cmd.args, "corpse") else { panic!("no body") };
+        let identity = (*id, *kind);
+        assert!(game.take_animal_bones(1, identity).is_err());
+        game.butcher_animal(1, identity).unwrap();
+        assert!(game.butcher_animal(1, identity).is_err());
+        let items = game.inventory.items_in(&bag).unwrap();
+        let count = |s| items.iter().filter(|i| Some(i.registry_id()) == game.inventory.catalog().lookup(s)).count();
+        assert_eq!(count("Base.ChickenFoot"), 2);
+        assert_eq!(count("Base.ChickenWhole"), 1);
+        assert!(count("Base.ChickenFeather") > 0);
+        assert_eq!(game.inventory.corpses_on(20, 21, 0), 0);
     }
 
     #[test]
@@ -6690,6 +7139,20 @@ mod tests {
                 .count(),
             1
         );
+        // Harvested head cannot yield a second skull. Test direct and
+        // inventory continuations against the same saved Holstein skeleton.
+        if carried {
+            game.pick_up_carcass(1, ground_id).unwrap();
+            let Place::CarcassItem(item) = game.animals.records[&2].place else { panic!() };
+            game.drop_carcass(1, ItemRef(bag.clone(), item), butchery::FollowUp::Bones).unwrap();
+        }
+        game.take_animal_bones(1, ground_id).unwrap();
+        assert!(game.take_animal_bones(2, ground_id).is_err());
+        let haul = game.inventory.items_in(&bag).unwrap();
+        let received = |name| haul.iter().any(|e| Some(e.registry_id()) == game.inventory.catalog().lookup(name));
+        assert!(received("Base.AnimalBone") && received("Base.LargeAnimalBone"));
+        assert!(!received("Base.Cow_Skull"));
+        assert_eq!(game.inventory.corpses_on(at.0, at.1, 0), 1);
         drop(game);
         std::fs::remove_file(path).unwrap();
     }

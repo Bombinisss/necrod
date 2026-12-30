@@ -745,6 +745,12 @@ impl Game {
         }
     }
 
+    pub(super) fn after_dawn(&self) -> bool {
+        let clock = self.clock();
+        let dawn = Solar::configured(clock, self.climate.season).dawn;
+        clock.time_of_day > dawn && clock.time_of_day < dawn + 2.0
+    }
+
     pub(super) fn farm_weather(&self) -> (Option<f32>, bool) {
         (
             self.climate.liquid_rain(self.world_age, self.clock()),
@@ -864,6 +870,34 @@ impl Game {
             return "Weather change could not be saved.";
         }
         reply
+    }
+
+    // ISTriggerThunderUI targets one online square or each online player.
+    // Unlike the console commands this enables all three effects together.
+    pub(super) fn editor_thunder(&mut self, actor: i16, command: &nec_proto::table::Command) -> Option<()> {
+        use nec_proto::table::Value;
+        if !self.has_capability(actor, "ClimateManager") {
+            return None;
+        }
+        let &Value::Bool(all) = Value::get(&command.args, "isAll")? else { return None };
+        let online = self.positions.values().filter_map(|&(x,y,_)| {
+            (x.is_finite() && y.is_finite()).then_some((x.floor() as i32, y.floor() as i32))
+        });
+        if all && command.args.len() == 1 {
+            for (x,y) in online.collect::<Vec<_>>() {
+                self.publish_thunder(Target::Near, x, y, [1; 3]);
+            }
+        } else if !all && command.args.len() == 3 {
+            let (x,y) = (command.integer("x")?, command.integer("y")?);
+            // A remote player's interpolated square can differ by one tile.
+            if !online.into_iter().any(|(px,py)| px.abs_diff(x) <= 1 && py.abs_diff(y) <= 1) {
+                return None;
+            }
+            self.publish_thunder(Target::Near, x, y, [1; 3]);
+        } else {
+            return None;
+        }
+        Some(())
     }
 
     pub(super) fn command_thunder(&mut self, username: Option<&str>, lightning: bool) -> String {

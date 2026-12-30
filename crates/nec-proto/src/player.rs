@@ -86,6 +86,7 @@ pub struct PlayerCharacter {
     read_book_ids: Vec<i16>,
     pub condition: Condition,
     pub on_fire: bool,
+    pub self_cheats: crate::join::PlayerCheats,
     pub extra_info_flags: crate::join::PlayerCheats,
 }
 
@@ -105,6 +106,7 @@ impl PlayerCharacter {
             read_book_ids: Vec::new(),
             condition: Condition::default(),
             on_fire: false,
+            self_cheats: Default::default(),
             extra_info_flags: Default::default(),
         }
     }
@@ -248,9 +250,11 @@ impl PlayerCharacter {
         //        isMovablesCheat, isFarmingCheat, isFishingCheat,
         //        isCanUseBrushTool, isFastMoveCheat, isTimedActionInstantCheat,
         //        isUnlimitedEndurance, isUnlimitedAmmo, isKnowAllRecipes,
-        //        isSneaking, isDeathDragDown — 15 bytes, all off. These stay
-        //        alongside PlayerCheats.save (row 65).
-        out.extend_from_slice(&[0u8; 15]);
+        //        isSneaking, isDeathDragDown. Stock writes these legacy
+        //        fields alongside the full CheatType set in row 65.
+        out.extend([5, 6, 9, 10, 12, 7, 8, 14, 11, 13, 2, 3, 4]
+            .map(|ordinal| u8::from(self.self_cheats.0[ordinal])));
+        out.extend_from_slice(&[0, 0]);
         // 59 (60,61 repeated)  readLiterature — none
         put_i32(&mut out, 0);
         // 62 (63 repeated)  readPrintMedia — none
@@ -258,7 +262,7 @@ impl PlayerCharacter {
         // 64  lastAnimalPet
         put_i64(&mut out, 0);
         // 65  this.getCheats() — PlayerCheats.save: i32 count, then count x i8
-        put_i32(&mut out, 0);
+        self.self_cheats.write(&mut out);
         // 66  getHoursSurvived
         put_f64(&mut out, self.condition.hours_survived);
         // 67  getZombieKills

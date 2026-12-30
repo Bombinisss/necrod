@@ -856,12 +856,41 @@ mod tests {
         assert_eq!(burned.3[built_crate], (0, rubble, false));
         assert_eq!(burned.3.len(), site.sprites.len() + 2);
         drop(reopened);
-        let (mut final_reload, _) = open();
+        let (mut final_reload, fail) = open();
         assert!(final_reload.fires.flames.is_empty());
         assert!(final_reload.inventory.items_in(&id(real_crate)).is_err());
         assert!(final_reload.inventory.items_in(&id(built_crate)).is_err());
         assert_eq!(final_reload.objects_on_site(at).len(), 2);
+        final_reload.inventory.player_joined(1, "fire-test", 0);
+        final_reload.positions.insert(1, (x + 5.5, y, 0.0));
+        assert!(final_reload.ash_job(1, at, real_crate as i16).is_err());
+        final_reload.positions.insert(1, (x + 0.5, y + 0.5, 0.0));
+        assert!(final_reload.ash_job(1, at, 0).is_err());
+        let built = final_reload.ash_job(1, at, built_crate as i16).unwrap();
+        let authored = final_reload.ash_job(1, at, real_crate as i16).unwrap();
+        fail();
+        assert!(final_reload.finish_ash_removal(1, authored.clone()).is_err());
+        assert_eq!(final_reload.site(at).unwrap().sprites[real_crate], rubble);
+        assert!(final_reload.outbox.iter().all(|m| m.kind != PacketType::RemoveItemFromSquare));
+        final_reload.finish_ash_removal(1, authored.clone()).unwrap();
+        assert!(final_reload.finish_ash_removal(1, authored).is_err());
+        // The shifted index may now name another pile. Never remove that neighbor.
+        assert!(final_reload.finish_ash_removal(1, built).is_err());
+        let built = final_reload.ash_job(1, at, (built_crate - 1) as i16).unwrap();
+        fail();
+        assert!(final_reload.finish_ash_removal(1, built.clone()).is_err());
+        assert_eq!(final_reload.objects_on_site(at).len(), 2);
+        final_reload.finish_ash_removal(1, built).unwrap();
         drop(final_reload);
+        let fresh = nec_game::GameData::load(&media, "Muldraugh, KY").unwrap();
+        let mut restored = Game::new(fresh.inventory(Box::new(SqliteStore::open(&save).unwrap()), 81));
+        restored.set_world(fresh.world.clone());
+        restored.load_topology(Some(&media)).unwrap();
+        restored.load_fires("FireSpread=false").unwrap();
+        assert_eq!(restored.site(at).unwrap().sprites.len(), built_crate - 1);
+        assert_eq!(restored.objects_on_site(at).len(), 1);
+        assert!(restored.objects_on_site(at).iter().all(|row| row.id != 1));
+        drop(restored);
         std::fs::remove_file(save).unwrap();
     }
 }

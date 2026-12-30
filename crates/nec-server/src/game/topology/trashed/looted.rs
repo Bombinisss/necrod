@@ -239,7 +239,7 @@ impl Game {
                     index,
                     (open, false, by_key, key),
                     Some(health),
-                    object_state::door_sheet(self.inventory.store(), at, index),
+                    object_state::door_flags(self.inventory.store(), at, index),
                 ));
                 if locked {
                     updates.push((
