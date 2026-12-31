@@ -22,6 +22,7 @@ fn roll_location(
     easy: bool,
     rate: f32,
     unlocked: bool,
+    key_chance: u32,
     rng: &mut Rng,
     search: impl FnOnce(&mut Rng) -> io::Result<Option<Location>>,
 ) -> io::Result<(Location, bool)> {
@@ -31,7 +32,7 @@ fn roll_location(
     let chance = rate * 25.;
     let mut location = if easy {
         Location::Glove
-    } else if rng.below(100) > 70 {
+    } else if rng.below(100) > key_chance {
         Location::None
     } else if unlocked && (rng.below(100) as f32) < chance {
         Location::Ignition
@@ -65,6 +66,10 @@ fn roll_location(
 }
 
 // The roll that decides to use a ring is separate from the roll for its style.
+pub(in crate::game::vehicles) fn glove_ring(script: &Script, rate: f32, rng: &mut Rng) -> Option<String> {
+    zone_ring(script, Location::Glove, rate, rng).map(str::to_owned)
+}
+
 fn zone_ring<'a>(
     script: &'a Script,
     location: Location,
@@ -226,9 +231,8 @@ impl Game {
             return self.give_story_key(saved, actor);
         };
         let house = self.zone_house_key(saved.position, rng)?;
-        let registry = self.inventory.catalog().lookup("Base.CarKey")
-            .ok_or_else(|| io::Error::other("missing Base.CarKey"))?;
-        let mut keys = self.story_vehicle_key(registry, saved.key_id, Some(&name), house);
+        let key = self.create_vehicle_key(saved)?;
+        let mut keys = self.wrap_keys(key, Some(&name), house);
         self.story_keys.entry(actor).or_default().push(keys.remove(0));
         Ok(())
     }
@@ -284,7 +288,7 @@ impl Game {
             0
         };
         self.scene_car_cargo(
-            saved, script, Some(kind), distribution, false, staged, outdoor, rng, writes,
+            saved, script, Some(kind), distribution, false, staged, 70, outdoor, rng, writes,
         )
     }
 
@@ -296,6 +300,7 @@ impl Game {
         distribution: Option<&str>,
         crashed: bool,
         staged: usize,
+        key_chance: u32,
         outdoor: &mut Outdoor,
         rng: &mut Rng,
         writes: &mut Vec<StoreWrite>,
@@ -315,6 +320,7 @@ impl Game {
             self.vehicles.rules.easy,
             rate,
             unlocked && !saved.script.contains("Smashed"),
+            key_chance,
             rng,
             |r| self.find_key_spot(outdoor, saved, staged, crashed || saved.script.contains("Smashed"), r),
         )?;
@@ -326,11 +332,6 @@ impl Game {
         let mut glove = vec![];
         let mut carrier = None;
         if location != Location::None {
-            let registry = self
-                .inventory
-                .catalog()
-                .lookup("Base.CarKey")
-                .ok_or_else(|| io::Error::other("missing vehicle key"))?;
             // putKeyToContainer uses the car square's actual building, never the nearest one.
             let building = if matches!(location, Location::Storage(..)) {
                 self.map.as_ref().and_then(|w| {
@@ -349,13 +350,15 @@ impl Game {
             } else {
                 None
             };
-            let mut items = self.story_vehicle_key(registry, saved.key_id, ring, house);
+            let key = self.create_vehicle_key(saved)?;
+            let mut items = self.wrap_keys(key, ring, house);
             let key = items.remove(0);
             if location == Location::Glove {
                 glove.push(key);
                 glove.extend(items);
             } else if let Location::Storage(x, y, index) = location {
                 outdoor.storage_record(search::storage_id(x, y, outdoor.level, index), key);
+                saved.key_spawned = true;
                 if let Some(b) = building.filter(|_| (rng.below(100) as f32) < rate * 25.) {
                     if let Some(extra) = self.camp_house_key(b)? {
                         let style = zone_ring(script, Location::Glove, rate, rng);
@@ -364,8 +367,10 @@ impl Game {
                 }
             } else if let Location::Carrier(id) = location {
                 carrier = Some((id, key));
+                saved.key_spawned = true;
             } else if location == Location::Ignition {
                 saved.ignition = Some(key.into_bytes());
+                saved.key_spawned = true;
             } else if let Some(map) = &self.map {
                 for _ in 0..100 {
                     let x = saved.position[0] as i32 - 10 + rng.below(20) as i32;
@@ -379,6 +384,7 @@ impl Game {
                         && !sq.sprites.iter().any(|&id| tiles.is_solid_trans(id))
                     {
                         outdoor.floor_record([x as f32, y as f32], key);
+                        saved.key_spawned = true;
                         break;
                     }
                 }
@@ -397,7 +403,31 @@ impl Game {
 mod tests {
     use super::*;
     fn key_roll(kind: Kind, burnt: bool, easy: bool, rate: f32, rng: &mut Rng) -> (Location, bool) {
-        roll_location(kind, burnt, easy, rate, true, rng, |_| Ok(None)).unwrap()
+        roll_location(kind, burnt, easy, rate, true, 70, rng, |_| Ok(None)).unwrap()
+    }
+
+    #[test]
+    fn parking_key_distribution_without_available_carriers() {
+        for (gate,rate,unlocked) in [(70,0.4,true),(70,0.4,false),(20,0.4,true),(70,0.,true),(70,4.,true)] {
+            let mut rng=Rng::new(826);
+            let mut bins=[0i32;4];
+            for _ in 0..100_000 {
+                let (loc,_) = roll_location(None,false,false,rate,unlocked,gate,&mut rng,|_|Ok(None)).unwrap();
+                bins[match loc { Location::Ignition=>0,Location::Glove=>1,Location::Nearby=>2,Location::None=>3,_=>unreachable!() }]+=1;
+            }
+            // BaseVehicle.trySpawnKey uses <= for the type gate. Later
+            // keyLootNew draws use <, independently, until one succeeds.
+            let eligible=(gate+1) as f32 * 1000.;
+            let p=rate*0.25;
+            let inside=if unlocked {p} else {0.};
+            let ignition=eligible*inside;
+            let glove=(eligible-ignition)*inside;
+            let floor=(eligible-ignition-glove)*p;
+            eprintln!("key n=100000 gate={gate} rate={rate} unlocked={unlocked} ignition glove ground none {bins:?}");
+            for (n,target) in bins.into_iter().zip([ignition,glove,floor,100000.-ignition-glove-floor]){
+                assert!((n as f32-target).abs()<=5.*(target*(1.-target/100000.)).sqrt()+1.);
+            }
+        }
     }
     #[test]
     fn zone_key_lock_distributions() {
@@ -411,12 +441,48 @@ mod tests {
         let mut rng = Rng::new(97);
         for _ in 0..100 {
             let (loc, _) =
-                roll_location(Kind::HunterCamp, false, false, 4., false, &mut rng, |_| {
+                roll_location(Kind::HunterCamp, false, false, 4., false, 70, &mut rng, |_| {
                     Ok(None)
                 })
                 .unwrap();
             assert!(matches!(loc, Location::Nearby | Location::None));
         }
+    }
+
+    #[test]
+    fn story_parts_match_age_location_and_wear() {
+        let media = nec_game::find_media_dir().unwrap();
+        let data = nec_game::GameData::load(&media, "Muldraugh, KY").unwrap();
+        let mut game = Game::new(data.inventory(Box::new(nec_persist::MemoryStore::new()), 523));
+        game.set_world(data.world.clone());
+        game.world_age = 2.;
+        game.sandbox.time_since_apocalypse = 3;
+        let content = Arc::new(VehicleContent::load(&media, "Muldraugh, KY"));
+        let rules = VehicleRules::default().overlay("RecentlySurvivorVehicles = 1,");
+        game.set_vehicle_content(content, rules).unwrap();
+        let mut empty = 0;
+        for seed in 0..128 {
+            let city = seed % 2 == 0;
+            let site = if city { (13252, 3084, true) } else { (9871, 6656, true) };
+            let car = game.stage_outdoor_car(
+                "Base.PickUpTruck_Camo", "zone", Some(site), format!("test:{seed}"),
+                &mut Rng::new(seed), &mut vec![], Some((Kind::HunterCamp, &mut Outdoor::default())),
+            ).unwrap().unwrap();
+            assert_eq!(car.script, if city { "Base.PickUpTruck" } else { "Base.PickUpTruck_Camo" });
+            assert!((95..=100).contains(&car.engine_quality));
+            for state in car.parts.values().filter(|s| s.item.is_some()) {
+                assert_eq!(installed_item(state).unwrap().condition(), Some(state.condition as u8));
+            }
+            let item = installed_item(&car.parts["Battery"]).unwrap();
+            let delta = game.inventory.catalog().info(item.registry_id()).unwrap().script.use_delta.unwrap();
+            let amount = item.base_fields().unwrap().uses.unwrap_or(1) as f32 * delta;
+            assert!((0.529..=0.831).contains(&amount), "{amount}");
+            let tank = &car.parts["GasTank"];
+            let fuel = tank.fuel.unwrap();
+            assert!(fuel >= 0. && fuel <= tank_capacity(&game.inventory, tank));
+            empty += usize::from(fuel == 0.);
+        }
+        assert!((1..128).contains(&empty));
     }
 
     #[test]
@@ -563,7 +629,7 @@ mod tests {
                 ] {
                     let seed = (0..1000)
                         .find(|seed| {
-                            roll_location(kind, false, false, 1., true, &mut Rng::new(*seed), |r| {
+                            roll_location(kind, false, false, 1., true, 70, &mut Rng::new(*seed), |r| {
                                 game.find_key_spot(
                                     &Outdoor::default(),
                                     &game.vehicles.live[&1].saved.clone(),

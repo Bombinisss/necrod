@@ -43,7 +43,8 @@ impl Plan<'_> {
             }
         }
         if let Some(updated) = item.with_bag(&bag) {
-            item = game.inventory.fill_story_bag(updated, [pos[0], pos[1], self.origin.2 as f32]);
+            item = updated;
+            self.out.bag_fills.insert(item.id(), nec_game::inventory::SceneBag::Ground([pos[0], pos[1], self.origin.2 as f32]));
         }
         self.out.edits[i].insert = Some(item);
     }

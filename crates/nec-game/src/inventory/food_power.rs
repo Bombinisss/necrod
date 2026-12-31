@@ -38,28 +38,33 @@ impl ApplianceSite {
 /// The provider can change without a revision when coverage remains active.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub(super) struct GeneratorProof {
+    /// Container temperature uses the other members of an intact sprite grid.
     pub(super) powered: bool,
+    /// Food.updateAge checks the source square itself.
+    pub(super) local: bool,
     pub(super) unplugged: bool,
     revision: u64,
     steady_outage_epoch: Option<u64>,
 }
 
 impl GeneratorProof {
-    pub(super) fn first(powered: bool) -> Self {
+    pub(super) fn first((powered, local): (bool, bool)) -> Self {
         Self {
             powered,
+            local,
             ..Self::default()
         }
     }
 
-    pub(super) fn transition(self, powered: bool) -> Option<Self> {
+    pub(super) fn transition(self, powered: (bool, bool)) -> Option<Self> {
         self.switch(powered, false)
     }
 
-    pub(super) fn switch(self, powered: bool, unplugged: bool) -> Option<Self> {
-        (self.powered != powered || self.unplugged != unplugged).then_some(())?;
+    pub(super) fn switch(self, (powered, local): (bool, bool), unplugged: bool) -> Option<Self> {
+        (self.powered != powered || self.local != local || self.unplugged != unplugged).then_some(())?;
         Some(Self {
             powered,
+            local,
             unplugged,
             revision: self.revision.checked_add(1)?,
             steady_outage_epoch: None,
@@ -74,7 +79,14 @@ impl GeneratorProof {
     }
 
     pub(super) fn encode(self) -> Vec<u8> {
-        let mut bytes = vec![if self.unplugged { 2 } else { u8::from(self.powered) }];
+        // Keep historic single-tile tags stable. Only mixed supply needs new tags.
+        let mut bytes = vec![match (self.unplugged, self.powered, self.local) {
+            (true, _, _) => 2,
+            (_, false, false) => 0,
+            (_, true, true) => 1,
+            (_, true, false) => 3,
+            (_, false, true) => 4,
+        }];
         bytes.extend(self.revision.to_be_bytes());
         if let Some(epoch) = self.steady_outage_epoch {
             bytes.extend(epoch.to_be_bytes());
@@ -86,12 +98,13 @@ impl GeneratorProof {
         let (&tag, fields) = bytes.split_first()?;
         let (revision, outage) = fields.split_at_checked(8)?;
         let powered = match tag {
-            0 | 2 => false,
-            1 => true,
+            0 | 2 | 4 => false,
+            1 | 3 => true,
             _ => return None,
         };
         Some(Self {
             powered,
+            local: matches!(tag, 1 | 4),
             unplugged: tag == 2,
             revision: u64::from_be_bytes(revision.try_into().ok()?),
             steady_outage_epoch: match outage {

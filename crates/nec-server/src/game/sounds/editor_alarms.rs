@@ -49,7 +49,7 @@ impl Game {
                 .get(&Self::building_alarm_key(id))
                 .is_none();
             if armed {
-                self.sounds.initial_alarms.entry(id).or_insert(0);
+                self.sounds.initial_alarms.entry(id).or_insert(super::DEFAULT_ALARM_DECAY);
             }
             self.sounds.edited_alarms.insert(id, (at, armed));
         }
@@ -139,7 +139,7 @@ impl Game {
         let edit = StoreWrite::put(Key::Meta(name(id)), serde_json::to_vec(&at).ok()?);
         self.inventory.store_mut().commit(&[marker, edit]).ok()?;
         if armed {
-            self.sounds.initial_alarms.entry(id).or_insert(0);
+            self.sounds.initial_alarms.entry(id).or_insert(super::DEFAULT_ALARM_DECAY);
         }
         self.announce_editor_alarm(id, at, armed);
         Some(())
@@ -213,6 +213,8 @@ mod tests {
         game.editor_set_alarm(0, &edit(false)).unwrap();
         assert!(game.stage_window_alarm(at, true, &mut Vec::new()).is_none());
         game.editor_set_alarm(0, &edit(true)).unwrap();
+        game.world_age = 75.0 * 24.0;
+        assert!(game.stage_window_alarm(at, true, &mut Vec::new()).is_some());
         game.load_building_alarms().unwrap();
         assert_eq!(game.sounds.edited_alarms[&id], (at, true));
         let mut writes = Vec::new();

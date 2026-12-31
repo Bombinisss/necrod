@@ -18,20 +18,7 @@ fn normalized(key: &str, value: &str) -> Option<String> {
         (min..=max).contains(&n).then(|| super::decimal_string(n))
     };
     match key {
-        "SafetyToggleTimer" | "SafetyCooldownTimer" => integer(0, 1000),
-        "SafetyDisconnectDelay" => integer(0, 60),
-        "BadWordPolicy" => integer(1, 3),
-        "MaxPlayers" => integer(1, super::MAX_PLAYERS),
-        "ResetID" | "PingLimit" | "SaveWorldEveryMinutes" | "WarSafehouseHitPoints" | "MaxAccountsPerUser" => {
-            integer(0, i32::MAX)
-        }
-        "WarStartDelay" | "WarDuration" => integer(60, i32::MAX),
-        "LoginQueueConnectTimeout" => integer(20, 1200),
-        "BloodSplatLifespanDays" => integer(0, 365),
-        "BackupsCount" => integer(1, 300),
-        "BackupsPeriod" => integer(0, 1500),
-        "MultiplayerStatisticsPeriod" => integer(0, 10),
-        "MaxPacketsPerSecond" => integer(100, 1000),
+        "ResetID" => integer(0, i32::MAX),
         "VoiceMinDistance" | "VoiceMaxDistance" => decimal(0., 100000.),
         "SpeedLimit" => decimal(10., 150.),
         "FastForwardMultiplier" => decimal(1., 100.),
@@ -43,14 +30,16 @@ fn normalized(key: &str, value: &str) -> Option<String> {
         | "Mods"
         | "Map"
         | "ServerPlayerID"
+        | "server_browser_announced_ip"
         | "PublicName"
         | "WorkshopItems"
+        | "BadWordListFile"
+        | "GoodWordListFile"
         | "BadWordReplacement"
         | "ServerWelcomeMessage"
         | "PublicDescription"
         | "ClientCommandFilter"
         | "ClientActionLogs" => Some(value.trim().to_owned()),
-        _ if key.starts_with("AntiCheat") => integer(1, 4),
         _ => {
             if let Some(&(_, _, min, max)) = INTS.iter().find(|row| row.0 == key) {
                 return integer(min, max);
@@ -131,6 +120,8 @@ impl Game {
         if caller.is_some_and(|id| !self.has_capability(id, capability)) {
             return Some("Permission denied.".into());
         }
+        let actor = caller.and_then(|id| self.services.online.get(&id))
+            .map_or("Server", |p| p.username.as_str()).to_owned();
         let args = nec_game::commands::split_words(line);
         let reply = match (verb.as_str(), &args[1..]) {
             ("showoptions", []) => {
@@ -151,14 +142,17 @@ impl Game {
                 result
             }
             ("reloadoptions", []) => match self.reload_m7_options() {
-                Ok(()) => "Options reloaded".into(),
+                Ok(()) => {
+                    self.append_server_log("admin.log", &format!("{actor} reloaded options"));
+                    "Options reloaded".into()
+                }
                 Err(error) if caller.is_none() => {
                     format!("Server options could not be reloaded: {error}")
                 }
                 Err(_) => "Server options could not be reloaded.".into(),
             },
             ("changeoption", [key, value]) if line.matches('"').count() % 2 == 0 => {
-                self.change_option(key, value)
+                self.change_option(&actor, key, value)
             }
             ("changeoption", _) => "Usage: changeoption name \"value\"".into(),
             _ => format!("Usage: {verb}"),
@@ -166,7 +160,7 @@ impl Game {
         Some(reply)
     }
 
-    fn change_option(&mut self, key: &str, value: &str) -> String {
+    fn change_option(&mut self, actor: &str, key: &str, value: &str) -> String {
         if key.len() > 128 || !key.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_') {
             return "Invalid option name.".into();
         }
@@ -202,9 +196,7 @@ impl Game {
         let mut rules = self.health_rules.clone();
         rules.apply_server_options(&setting);
         self.set_health_rules(rules);
-        if matches!(key, "GlobalChat" | "ChatStreams") {
-            self.reconcile_chats();
-        }
+        self.append_server_log("admin.log", &format!("{actor} changed option {setting}"));
         format!("Option : {key} is now : {value}")
     }
 }

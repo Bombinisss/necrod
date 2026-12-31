@@ -563,21 +563,34 @@ fn sandbox_entries(line: &str) -> Vec<&str> {
 /// Direct scalar options in a stock SandboxVars table or an option fragment.
 /// Nested groups such as ZombieConfig have their own namespace.
 pub fn sandbox_options(lua: &str) -> impl Iterator<Item = (&str, &str)> {
+    sandbox_fields(lua).filter_map(|(group, key, value)| group.is_none().then_some((key, value)))
+}
+
+/// A stock table has scalar fields and one level of named option groups.
+/// Keep the group so e.g. XP Strength and zombie Strength cannot collide.
+pub fn sandbox_fields(lua: &str) -> impl Iterator<Item = (Option<&str>, &str, &str)> {
     let mut depth = 0usize;
+    let mut group = None;
     lua.lines().flat_map(sandbox_entries).filter_map(move |entry| {
         if entry == "}" {
             depth = depth.saturating_sub(1);
+            if depth == 0 {
+                group = None;
+            }
             return None;
         }
         if let Some(prefix) = entry.strip_suffix('{') {
             let name = prefix.trim().trim_end_matches('=').trim();
             if depth != 0 || !matches!(name, "" | "return" | "SandboxVars") {
+                if depth == 0 {
+                    group = Some(name);
+                }
                 depth += 1;
             }
             return None;
         }
         let (key, value) = entry.split_once('=')?;
-        (depth == 0).then_some((key.trim(), value.trim()))
+        (depth <= 1).then_some((group, key.trim(), value.trim()))
     })
 }
 
@@ -656,6 +669,9 @@ impl Sandbox {
             2 => 30.0,
             3 => 60.0,
             4 => 90.0,
+            28 => 1.0,
+            29 => 2.0,
+            30 => 5.0,
             5.. => f64::from(self.day_length - 3) * 60.0,
             _ => 90.0,
         }
@@ -891,7 +907,7 @@ impl Sandbox {
                         }
                     }
                 }
-                (false, "DayLength", Some(n @ 1..=27)) => sandbox.day_length = n as u8,
+                (false, "DayLength", Some(n @ 1..=30)) => sandbox.day_length = n as u8,
                 (false, "ZoneStoryChance", Some(n @ 1..=7)) => sandbox.zone_story_chance = n as u8,
                 (false, "SurvivorHouseChance", Some(n @ 1..=7)) => sandbox.survivor_house_chance = n as u8,
                 (false, "LockedHouses", Some(n @ 1..=6)) => sandbox.locked_houses = n as u8,
@@ -1410,6 +1426,12 @@ impl Population {
         } else {
             f64::from(intensity)
         }
+    }
+
+    /// IsoMetaGrid masks the header before IsoMetaChunk.getLootZombieIntensity.
+    /// The Uniform setting affects the native worker, not this room roll.
+    pub fn room_intensity(terrain: i64, chunk: (i32, i32), noise: bool, raw: u8) -> u8 {
+        if noise && !density::allows_population(terrain, chunk) { 0 } else { raw }
     }
 
     /// Stock rounds the base quota before applying the cell's age multiplier.

@@ -26,6 +26,19 @@ Project Zomboid files and dependencies.
 - **World editing.** Place interactive furniture, doors and windows with
   the brush tools. Edit fences, enclosures, vehicles and livestock.
   Some debug controls require the updated Necrod-Sync client mod.
+- **Exploration and population.** Each account keeps its map discoveries
+  across reconnects. Newly discovered rooms can spawn zombies independently
+  of the surrounding area's population quota.
+- **Vehicles and keys.** Parked cars and road scenes use regional vehicle
+  models, paint, wear and fuel settings. Keys found in buildings, bags or
+  on zombies can unlock vehicles in loaded areas and keep that link across
+  restarts.
+- **Power and food.** Food ages in map containers and player-built storage.
+  Refrigerated displays and appliances spanning multiple tiles account for
+  changes in grid and generator power.
+- **Server settings.** Joining players receive the active sandbox preset
+  and grouped settings. Operators can configure word lists for account
+  names and chat. See [server options](#serveroptionsini) below.
 - **Gameplay.** Fixes cover automatic drinking, fishing rewards, moving
   filled storage, garment repairs, tire pressure, radio batteries and
   timed actions. Administration and mod compatibility are still partial.
@@ -56,9 +69,11 @@ chmod +x ./necrod
 ./necrod 127.0.0.1:16261
 ```
 
-The address is optional. The default is `127.0.0.1:16261`, which accepts
-connections from this computer only. Wait for the game data summary and
-the listening message. Type commands in the same terminal. Use `save` for
+Omit the address to listen on `127.0.0.1` using `DefaultPort` from
+`ServerOptions.ini` (16261 by default). This accepts connections from this
+computer only. An explicit address and port override that setting.
+Wait for the game data summary and the listening message. Type commands
+in the same terminal. Use `save` for
 a checkpoint and `quit` for a final save and graceful shutdown. Wait for the
 process to exit before replacing files or copying a world.
 
@@ -153,8 +168,8 @@ For LAN play bind to the server's LAN address, for example
 `0.0.0.0:16261`. Allow the selected **UDP** port only from the networks you
 intend to serve. For incoming connections through NAT, forward the same UDP
 port to the host. Players enter the reachable address. The `Public` option
-does not control network access. The socket address comes from the command
-line. Leave RCON disabled unless you need remote administration.
+does not control network access. Leave RCON disabled unless you need
+remote administration.
 
 ## World and configuration reference
 
@@ -191,6 +206,9 @@ If you set `NECROD_SAVE`, use the directory containing that database.
 
 | Server option | Default | Meaning |
 |---|---|---|
+| `DefaultPort` | 16261 | UDP port when no command line address is supplied. Restart to change the listening port. |
+| `BadWordListFile` | Empty | File of terms to filter in account names and chat |
+| `GoodWordListFile` | Empty | File of exceptions to the word filter |
 | `Open` | true | Allow new accounts to register |
 | `MaxPlayers` | 32 | Configured slots, 1–1,000. Actual capacity depends on the workload. |
 | `MaxPacketsPerSecond` | 300 | Packet rate setting, 100–1,000 |
@@ -200,6 +218,11 @@ If you set `NECROD_SAVE`, use the directory containing that database.
 | `PauseEmpty` | true | Pause when no players are connected |
 | `SaveWorldEveryMinutes` | 0 | Additional scheduled world checkpoints, disabled at zero |
 | `BackupsOnStart` | true | Rotate startup backups of an existing world |
+
+Keep word lists beside `ServerOptions.ini` or in a subdirectory. Use relative
+filenames such as `filters/blocked.txt` and write one term per line in UTF-8.
+Clients can see the configured filenames. Restart after changing either
+list or its path. `reloadoptions` alone leaves the active word lists unchanged.
 
 For the full set of parsed options see
 [the option definitions](crates/nec-server/src/game/services/options.rs).

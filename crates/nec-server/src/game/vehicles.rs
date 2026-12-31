@@ -15,6 +15,9 @@ use std::io;
 use std::sync::Arc;
 
 const RECORD_PREFIX: &str = "m8:vehicle:";
+#[cfg(test)]
+mod generation_audit;
+mod generation;
 mod crash;
 mod stories;
 mod fire_crew;
@@ -32,6 +35,7 @@ mod tire;
 mod wash;
 mod command;
 mod editor;
+mod loot_keys;
 mod removal;
 mod clearance;
 use pump::{pump_fields, write_supply, Change as PumpChange, Supply as PumpSupply};
@@ -118,9 +122,7 @@ impl PartState {
             }
             // Stock VehiclePart.getNumberByCondition uses a 20% baseline and floors
             // the result to an integer after rounding to two decimal places.
-            let condition = self.condition.clamp(0, 100) as f32;
-            let factor = (condition + 20.0 * (100.0 - condition) / 100.0) / 100.0;
-            ((capacity as f32 * factor).max(5.0) * 100.0).round() as i32 / 100
+            worn_capacity(capacity as f32, self.condition as i32)
         }))
     }
 
@@ -160,6 +162,10 @@ struct Edge {
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 struct Saved {
+    // Claims on existing vehicles become visible only after the new
+    // vehicle and its cargo have been committed together.
+    #[serde(skip)]
+    cargo_claims: Option<Box<nec_game::inventory::CargoKeys>>,
     durable: i32,
     spawn: String,
     script: String,
@@ -208,7 +214,13 @@ struct Saved {
     #[serde(default)]
     entered: bool,
     moved: bool,
+    #[serde(default = "legacy_key_spawned")]
+    key_spawned: bool,
 }
+
+// Old saves always advertised an issued key. An absent key could already
+// be in a player's inventory, so never reissue one based on absence alone.
+fn legacy_key_spawned() -> bool { true }
 
 fn parked_quality() -> u8 { 90 }
 
@@ -521,6 +533,7 @@ pub struct VehicleRules {
     car_alarm: u8,
     locked_car: u8,
     recent_survivors: u8,
+    attraction: f64,
     general_condition: u8,
     gas: u8,
     chance_has_gas: u8,
@@ -537,6 +550,7 @@ impl Default for VehicleRules {
             car_alarm: 4,
             locked_car: 4,
             recent_survivors: 3,
+            attraction: 1.,
             general_condition: 3,
             gas: 3,
             chance_has_gas: 2,
@@ -552,8 +566,12 @@ impl VehicleRules {
         roll < chance && !script.contains("burnt") && !script.contains("smashed")
     }
 
-    pub fn overlay(mut self, lua: &str) -> Self {
-        for (key, value) in nec_game::population::sandbox_options(lua) {
+    pub fn overlay(self, lua: &str) -> Self {
+        self.with_options(nec_game::population::sandbox_options(lua))
+    }
+
+    fn with_options<'a>(mut self, entries: impl Iterator<Item = (&'a str, &'a str)>) -> Self {
+        for (key, value) in entries {
             match key {
                 "EnableVehicles" => self.enabled = value == "true",
                 "TrafficJam" => self.traffic_jam = value == "true",
@@ -567,6 +585,13 @@ impl VehicleRules {
                 }
                 "CarSpawnRate" => {
                     self.spawn_rate = value.parse().unwrap_or(self.spawn_rate).clamp(1, 5)
+                }
+                "ZombieAttractionMultiplier" => {
+                    if let Ok(n) = value.parse::<f64>() {
+                        if (0.0..=100.0).contains(&n) {
+                            self.attraction = n;
+                        }
+                    }
                 }
                 "CarGeneralCondition" => self.general_condition = value.parse().unwrap_or(self.general_condition).clamp(1, 5),
                 "CarAlarm" => self.car_alarm = value.parse().unwrap_or(self.car_alarm).clamp(1, 6),
@@ -605,6 +630,7 @@ pub(super) struct Vehicles {
     spawns: HashSet<String>,
     road_water: HashMap<(i32, i32), (usize, bool)>,
     seeded_chunks: HashSet<(i32, i32)>,
+    generated_parking: HashSet<(i32, i32)>,
     loaded: HashMap<i16, HashSet<(i32, i32)>>,
     known: HashMap<i16, HashSet<i16>>,
     next_passenger_update_ms: i64,
@@ -635,6 +661,9 @@ impl Vehicles {
             rules,
             ..Self::default()
         };
+        for (_, bytes) in inventory.store().meta_entries("m8:parking:")? {
+            vehicles.generated_parking.insert(serde_json::from_slice(&bytes)?);
+        }
         // Preserve the ID high-water mark and spent parking spawns across restarts.
         for (key, bytes) in inventory.store().meta_entries(removal::REMOVED)? {
             let id = key[removal::REMOVED.len()..].parse::<i32>().map_err(io::Error::other)?;
@@ -674,8 +703,21 @@ impl Vehicles {
 
     fn add(&mut self, mut saved: Saved, inventory: &mut Inventory) -> Option<i16> {
         let script = self.content.scripts.get(&saved.script)?;
+        // Older parking records can contain the impossible McCoy override.
+        // Repair the live copy without rerolling paint, cargo or valid skins.
+        if !(0..script.skins.max(1) as i32).contains(&saved.skin) {
+            saved.skin = 0;
+        }
         let id = self.last_runtime.checked_add(1)?;
         self.last_runtime = id;
+        if let Some(claims) = saved.cargo_claims.take() {
+            for claim in &claims.vehicles {
+                let existing = self.live.get_mut(claim).expect("committed cargo key vehicle");
+                existing.saved.moved = true;
+                existing.saved.key_spawned = true;
+            }
+            claims.publish(inventory);
+        }
         let durable = saved.durable;
         for spec in &script.parts {
             if let Some(part) = saved.parts.get_mut(&spec.name) {
@@ -925,9 +967,10 @@ fn sample(
         [0.0, 0.0, 0.0, 1.0]
     };
     let mut saved = Saved {
+        cargo_claims: Default::default(),
         durable: id,
         spawn: thing.key.clone(),
-        script: thing.script.clone(),
+        script: script.name.clone(),
         position: thing.position,
         physics_height: None,
         wheel_suspension: Vec::new(),
@@ -957,12 +1000,22 @@ fn sample(
         towing: None,
         entered: false,
         moved: false,
+        key_spawned: false,
     };
     let mut chosen = HashMap::new();
     for part in &script.parts {
         let mut options = part.items.as_slice();
         let selected;
-        if let Some(rng) = choices.as_deref_mut().filter(|_| !options.is_empty()) {
+        if part.empty_on_create {
+            // VehiclePart.repair picks uniformly from the raw list. It does
+            // not run the creation callback or its radio substitutions.
+            options = if thing.key.starts_with("command:") && !options.is_empty() {
+                let index = choices.as_deref_mut().map_or(0, |r| r.below(options.len() as u32) as usize);
+                &options[index..=index]
+            } else {
+                &[]
+            };
+        } else if let Some(rng) = choices.as_deref_mut().filter(|_| !options.is_empty()) {
             // Vehicles.lua caches the first successful quality roll per ordered
             // item list, so matching tires, seats and brakes share a variant.
             let index = *chosen.entry(part.items.as_slice()).or_insert_with(|| {
@@ -1020,6 +1073,13 @@ fn sample(
         }
         saved.parts.insert(part.name.clone(), state);
     }
+    // Story and command vehicles also run BaseVehicle.doVehicleColor. Use a
+    // separate draw so introducing paint does not perturb story decisions.
+    if let Some(rng) = choices {
+        let mut visual = nec_game::loot::Rng::new(rng.clone().next_u64() ^ 0x5041494e54);
+        saved.paint = Some(generation::paint(script, false, &mut visual));
+        saved.skin = visual.below(script.skins.max(1) as u32) as i32;
+    }
     saved
 }
 
@@ -1045,7 +1105,14 @@ impl Game {
     pub(super) fn sensor_vehicle_positions(&self) -> impl Iterator<Item = [f32; 3]> + '_ {
         self.vehicles.live.values().map(|vehicle| vehicle.position())
     }
-    pub(crate) fn vehicle_sandbox_options(&self) -> [(&'static str, String); 11] {
+    // Existing vehicles and visited chunks retain their generated state.
+    pub(super) fn apply_vehicle_options(&mut self, values: &BTreeMap<String, String>) {
+        self.vehicles.rules = self.vehicles.rules.with_options(
+            values.iter().map(|(key, value)| (key.as_str(), value.as_str())),
+        );
+    }
+
+    pub(crate) fn vehicle_sandbox_options(&self) -> [(&'static str, String); 12] {
         let rules = self.vehicles.rules;
         [
             ("EnableVehicles", rules.enabled.to_string()),
@@ -1059,6 +1126,7 @@ impl Game {
             ("LockedCar", rules.locked_car.to_string()),
             ("RecentlySurvivorVehicles", rules.recent_survivors.to_string()),
             ("TrafficJam", rules.traffic_jam.to_string()),
+            ("ZombieAttractionMultiplier", rules.attraction.to_string()),
         ]
     }
 
@@ -1098,14 +1166,40 @@ impl Game {
 
     fn seed_vehicle_chunk(&mut self, wx: i32, wy: i32) {
         let rules = self.vehicles.rules;
-        if !rules.enabled
-            || rules.spawn_rate == 1
-            || self.vehicles.seeded_chunks.contains(&(wx, wy))
-        {
+        let chunk = (wx, wy);
+        if self.vehicles.seeded_chunks.contains(&chunk) {
             return;
         }
+        let enabled = rules.enabled && rules.spawn_rate != 1;
         let content = self.vehicles.content.clone();
-        let parked = content.parked((wx, wy), rules.spawn_rate, self.zombie_seed);
+        // Keep the first visit even for an empty lot. A later sandbox change
+        // or removal must not refill rejected stalls after a restart.
+        if !self.vehicles.generated_parking.contains(&chunk) {
+            if enabled && !self.populate_parking(chunk) {
+                return;
+            }
+            if content.has_parking(chunk) {
+                let mark = StoreWrite::put(Key::Meta(format!("m8:parking:{wx}:{wy}")),
+                    serde_json::to_vec(&chunk).expect("integer pair"));
+                if let Err(e) = self.inventory.store_mut().commit(&[mark]) {
+                    eprintln!("parking completion {wx},{wy}: {e}");
+                    return;
+                }
+                self.vehicles.generated_parking.insert(chunk);
+            }
+        }
+        if !enabled || self.road_story(chunk) {
+            self.vehicles.seeded_chunks.insert(chunk);
+        }
+    }
+
+    fn populate_parking(&mut self, (wx, wy): (i32, i32)) -> bool {
+        let rules = self.vehicles.rules;
+        let content = self.vehicles.content.clone();
+        let mut parked = content.parked((wx, wy), rules.spawn_rate, self.zombie_seed);
+        if rules.traffic_jam {
+            parked.extend(content.traffic((wx, wy), self.zombie_seed));
+        }
         let explicit = content.spawns.get(&(wx, wy)).into_iter().flatten();
         for (spawn, placement) in explicit.map(|s| (s, None))
             .chain(parked.iter().map(|p| (&p.spawn, Some(p))))
@@ -1124,22 +1218,37 @@ impl Game {
                 continue;
             };
             let Some(id) = self.vehicles.last_durable.checked_add(1) else {
-                break;
+                return false;
             };
-            let mut saved = sample(spawn, id, script, &mut self.inventory, rules, None);
-            if let Some(p) = placement {
-                saved.skin = p.skin;
-                saved.quaternion = p.rotation;
-            }
             let mut rng = nec_game::loot::Rng::new(self.zombie_seed ^ u64::from(sample_number));
-            saved.alarms = rules.armed(&spawn.script, rng.below(100));
-            if !self.seed_vehicle(saved, script, &mut rng) {
-                return;
+            let mut writes = Vec::new();
+            let script = if placement.is_some() {
+                let [x, y, _] = spawn.position;
+                let square = (x.floor() as i32, y.floor() as i32);
+                let Ok(resolved) = self.spawn_script(&content, script, square, &mut rng, &mut writes) else {
+                    return false;
+                };
+                resolved
+            } else {
+                script
+            };
+            let mut saved = sample(spawn, id, script, &mut self.inventory, rules, placement.map(|_| &mut rng));
+            let jam = placement.is_some_and(|p| p.traffic_jam);
+            saved.alarms = !jam && !placement.is_some_and(|p| p.secondary) && rules.armed(&spawn.script, rng.below(100));
+            if let Some(p) = placement {
+                if self.initialize_parked(&mut saved, script, p, &mut rng).is_none() {
+                    eprintln!("vehicle initialization failed: {}", spawn.key);
+                    return false;
+                }
+                if self.vehicles.parking_overlap(&saved, script) {
+                    continue;
+                }
+            }
+            if !self.seed_vehicle(saved, script, &mut rng, placement.map(|p| p.key_chance), jam, writes) {
+                return false;
             }
         }
-        if self.road_story((wx, wy)) {
-            self.vehicles.seeded_chunks.insert((wx, wy));
-        }
+        true
     }
 
     // Stock randomizes the containers once per vehicle. Choose a shared
@@ -1190,10 +1299,18 @@ impl Game {
             let mut data = ItemContainerData::new(kind, capacity);
             data.explored = true;
             if is_glove {
+                // Storage rolls can put a house key here instead of a vehicle key.
+                let is_car_key = |item: &ItemRecord| {
+                    item.key().is_some_and(|k| k.key_id == saved.key_id)
+                        && Some(item.registry_id()) == self.inventory.catalog().lookup("Base.CarKey")
+                };
+                saved.key_spawned |= glove_items.iter().any(|item| {
+                    is_car_key(item) || item.bag().is_some_and(|bag| bag.contents.items.iter().any(is_car_key))
+                });
                 data.items.append(&mut glove_items);
             }
             if let Some(dist) = dist {
-                self.inventory.fill_vehicle_loot(dist, saved.position, rng, &mut data, writes)?;
+                self.fill_cargo_with_keys(saved, dist, rng, &mut data, writes)?;
             }
             writes.push(StoreWrite::put(
                 Key::Meta(format!("m8:vehicle-container:{}:{}", saved.durable, part.name)),
@@ -1203,17 +1320,22 @@ impl Game {
         Ok(())
     }
 
-    fn seed_vehicle(&mut self, mut saved: Saved, script: &Script, rng: &mut nec_game::loot::Rng) -> bool {
-        let mut extra = Vec::new();
-        if self.initial_vehicle_cargo(&mut saved, script, rng, true, &mut extra).is_err() {
+    fn seed_vehicle(&mut self, mut saved: Saved, script: &Script, rng: &mut nec_game::loot::Rng, chance: Option<u32>, jam: bool, mut extra: Vec<StoreWrite>) -> bool {
+        let mut scene = super::outdoor::Outdoor::default();
+        if let Some(chance) = chance {
+            if let Err(reason) = self.scene_car_cargo(&mut saved, script, None, None, jam, 0,
+                chance, &mut scene, rng, &mut extra) {
+                eprintln!("parked vehicle cargo: {reason}");
+                return false;
+            }
+        } else if self.initial_vehicle_cargo(&mut saved, script, rng, true, &mut extra).is_err() {
+            // Explicit injected fixtures do not use the ParkingStall distribution.
             return false;
         }
-        let Ok(write) = saved.write() else {
-            return false;
-        };
+        let Ok(write) = saved.write() else { return false };
         extra.push(write);
-        if let Err(reason) = self.inventory.apply_item_edits(&[], extra) {
-            eprintln!("m8: vehicle seed commit failed: {reason:?}");
+        if let Err(reason) = scene.commit_vehicle(self, extra) {
+            eprintln!("m8: vehicle seed commit failed: {reason}");
             return false;
         }
         self.vehicles.last_durable = saved.durable;
@@ -1417,16 +1539,17 @@ impl Game {
                 saved.condition[0],
                 saved.condition[1],
             ],
-            loudness: if self.vehicles.rules.easy { 35 } else { 75 },
+            loudness: self.engine_loudness(script, saved),
             quality: i32::from(saved.engine_quality),
             key_id: saved.key_id,
+            key_spawned: saved.key_spawned,
             headlights: saved.headlights,
             horn: car.horn,
             reversing: car.backup_beep,
             lightbar: saved.lightbar,
             siren: saved.siren,
             color: saved.color(),
-            engine_power: script.power,
+            engine_power: saved.engine_power(script),
             mechanical_id: saved.durable,
             alarmed: saved.alarms,
             alarm_started: saved.alarm_started.unwrap_or_default(),
@@ -1501,11 +1624,31 @@ impl Game {
         }
     }
 
-    fn engine_fields(&self, out: &mut Vec<u8>, script: &Script, state: u8, quality: u8) {
+    // BaseVehicle.updatePartStats replaces the initial Lua loudness when the
+    // parts are installed. Missing mufflers leave the full script loudness.
+    fn engine_loudness(&self, script: &Script, saved: &Saved) -> i32 {
+        if !saved.parts.contains_key("Engine") {
+            return 0;
+        }
+        let base = (script.engine_loudness as f64 * self.vehicles.rules.attraction / 2.) as f32;
+        let Some((rating, condition)) = saved.parts.get("Muffler").and_then(|part| {
+            let item = installed_item(part)?;
+            let info = self.inventory.catalog().info(item.registry_id())?;
+            let rating = info.script.engine_loudness;
+            (rating > 0.).then_some((rating, part.condition as f32))
+        }) else {
+            return (base * 2.) as i32;
+        };
+        let adjusted = condition + 20. * (100. - condition) / 100.;
+        let effective = ((rating * (adjusted / 100.)).max(10.) * 100.).round() / 100.;
+        (base * (1. + (100. - effective) / 100.)) as i32
+    }
+
+    fn engine_fields(&self, out: &mut Vec<u8>, script: &Script, state: u8, saved: &Saved) {
         out.push(state);
-        put_i32(out, i32::from(quality));
-        put_i32(out, if self.vehicles.rules.easy { 35 } else { 75 });
-        put_i32(out, script.power);
+        put_i32(out, i32::from(saved.engine_quality));
+        put_i32(out, self.engine_loudness(script, saved));
+        put_i32(out, saved.engine_power(script));
         match state {
             ENGINE_STARTING_FAILED => out.push(ENGINE_NO_POWER),
             ENGINE_SHUTTING_DOWN => out.push(ENGINE_TURNED_OFF),
@@ -1558,7 +1701,7 @@ impl Game {
             } else {
                 0
             };
-            self.engine_fields(&mut sections, script, state, saved.engine_quality);
+            self.engine_fields(&mut sections, script, state, saved);
         }
         if mask & vehicle::PROPERTIES != 0 {
             sections.extend_from_slice(&[saved.hotwired.into(), saved.hotwire_broken.into()]);
@@ -2711,6 +2854,7 @@ mod tests {
             "Base.CarNormal".into(),
             Script {
                 name: "Base.CarNormal".into(),
+                engine_loudness: 75,
                 passengers: vec!["FrontLeft".into(), "FrontRight".into()],
                 attachments: vec!["trailer".into()],
                 parts: vec![nec_game::vehicle_content::Part {
@@ -2814,6 +2958,7 @@ mod tests {
                 ("LockedCar", "6".into()),
                 ("RecentlySurvivorVehicles", "2".into()),
                 ("TrafficJam", "false".into()),
+                ("ZombieAttractionMultiplier", "1".into()),
             ]
         );
     }
@@ -2845,6 +2990,10 @@ mod tests {
         game.set_world(Arc::new(nec_game::WorldMap::open(&media, "Muldraugh, KY").unwrap()));
         game.vehicle_chunk(1, 1330, 1182);
         game.vehicle_chunk(1, 1329, 1182);
+        // Exclude the extra glove key. Keep this fixture's unscaled loot
+        // policy so a weight of 100 still guarantees exactly one pencil.
+        game.vehicles.rules.easy = false;
+        game.sandbox = game.sandbox.clone().overridden_by("KeyLootNew = 0,");
         let spawn = "addvehicle CarNormal 10640.9,9463.8,0";
         assert_eq!(game.console_command(spawn), "Vehicle spawned");
         let first = game.inventory.store().meta("m8:vehicle-container:2:GloveBox").unwrap();
@@ -2875,6 +3024,7 @@ local distributionTable = { CarNormal = { Normal = VehicleDistributions.Test } }
         let mut game = stock_vehicle_game_with_store(store);
         let media = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets");
         game.set_world(Arc::new(nec_game::WorldMap::open(&media, "Muldraugh, KY").unwrap()));
+        game.key_names = nec_game::building_keys::KeyNames::load(&media);
         let spawn = "addvehicle CarNormal 10640.9,9463.8,0";
         assert_eq!(game.console_command(spawn), "Invalid location 10640,9463,0");
         game.vehicle_chunk(1, 1330, 1182);
@@ -2907,11 +3057,27 @@ local distributionTable = { CarNormal = { Normal = VehicleDistributions.Test } }
             assert_eq!(tank.fuel, Some(capacity));
             let key = ItemRecord::from_bytes(saved.ignition.clone().unwrap()).unwrap();
             assert_eq!(key.key().unwrap().key_id, saved.key_id);
+            assert_eq!(key.saved_display_name(), Some("Vehicle Key - Chevalier Nyala"));
+            assert_eq!(key.packed_rgb(), Some(editor::key_tint(saved.color())));
             let glove = game.inventory.store().meta(&format!("m8:vehicle-container:{id}:GloveBox")).unwrap();
             let contents = ItemContainerData::decode(&glove).unwrap();
             assert!(contents.explored);
             assert!(!contents.items.is_empty());
-            assert!(contents.items.iter().all(|i| i.key().is_none_or(|key| key.key_id != saved.key_id)));
+            // Easy Use gives a separate glove key before the command creates
+            // the current key. Reopening the save must not add another one.
+            let mut matching = Vec::new();
+            for item in contents.items {
+                if let Some(bag) = item.bag() {
+                    matching.extend(bag.contents.items);
+                }
+                matching.push(item);
+            }
+            matching.retain(|i| i.key().is_some_and(|k| k.key_id == saved.key_id));
+            assert_eq!(matching.len(), 1);
+            assert_ne!(matching[0].id(), key.id());
+            assert_eq!(matching[0].saved_display_name(), key.saved_display_name());
+            assert!(!saved.parts["DoorFrontLeft"].door_locked);
+            assert!(!saved.parts.values().any(|part| part.lock_broken));
             let tires: Vec<_> = saved.parts.iter().filter(|(k,_)| k.starts_with("Tire"))
                 .filter_map(|(_,p)| installed_item(p).map(|i|i.registry_id())).collect();
             assert_eq!(tires.len(), 4);
@@ -4478,7 +4644,7 @@ local distributionTable = { CarNormal = { Normal = VehicleDistributions.Test } }
         driver.engine = true;
         driver.driver_control = true;
 
-        // Stock capture 171210, frames 309, 345 and 484â€“506, rebased to
+        // Stock capture 171210, frames 309, 345 and 484Ă˘â‚¬â€ś506, rebased to
         // vehicle 2 and driver 1. The client repeats release until it sees
         // the authority update. Frame 488 was already in flight.
         game.on_vehicle_packet(1, PacketType::VehicleCollide, &[0, 2, 0, 1, 1], 100);
@@ -7073,7 +7239,9 @@ local distributionTable = { CarNormal = { Normal = VehicleDistributions.Test } }
     fn engine_noise_tracks_rpm_options_range_and_shutdown() {
         let mut game = attached_pair();
         game.positions.insert(2, (37.0, 36.0, 3.0));
-        game.vehicles.live.get_mut(&1).unwrap().engine = true;
+        let car = game.vehicles.live.get_mut(&1).unwrap();
+        car.saved.parts.entry("Engine".into()).or_default();
+        car.engine = true;
         let pulses = |game: &mut Game, now| {
             game.outbox.clear();
             game.tick_vehicle_audio(now);
@@ -7445,8 +7613,33 @@ struct VehicleActionResult {
     body: Option<nec_game::body_damage::BodyHealth>,
 }
 
+impl Saved {
+    // Vehicles.Create.Engine uses the saved quality, not engine part wear.
+    fn engine_power(&self, script: &Script) -> i32 {
+        if !self.parts.contains_key("Engine") {
+            return 0;
+        }
+        let factor = (f64::from(self.engine_quality) * 1.6 / 100.).clamp(0.6, 1.);
+        (f64::from(script.power) * factor) as i32
+    }
+}
+
 fn installed_item(part: &PartState) -> Option<ItemRecord> {
     ItemRecord::from_bytes(part.item.clone()?).ok()
+}
+
+fn worn_capacity(capacity: f32, condition: i32) -> i32 {
+    let condition = condition.clamp(0, 100) as f32;
+    let factor = (condition + 20.0 * (100.0 - condition) / 100.0) / 100.0;
+    ((capacity * factor).max(5.0) * 100.0).round() as i32 / 100
+}
+
+#[test]
+fn story_parts_worn_capacity() {
+    assert_eq!(worn_capacity(49., 17), 16);
+    assert_eq!(worn_capacity(50., 0), 10);
+    assert_eq!(worn_capacity(15., 0), 5);
+    assert_eq!(worn_capacity(49., 100), 49);
 }
 
 fn tank_capacity(inventory: &Inventory, part: &PartState) -> f32 {
@@ -7458,7 +7651,7 @@ fn tank_capacity(inventory: &Inventory, part: &PartState) -> f32 {
     };
     let capacity = info.script.max_item_capacity.max(0.0);
     if info.script.condition_affects_capacity {
-        (capacity * ((part.condition.clamp(0, 100) as f32 / 100.0) * 0.5 + 0.5)).floor()
+        worn_capacity(capacity, part.condition as i32) as f32
     } else {
         capacity
     }
@@ -8715,7 +8908,7 @@ impl Game {
             for state in [ENGINE_STARTING, ENGINE_STARTING_SUCCESS] {
                 let car = &self.vehicles.live[&job.id];
                 let mut fields = Vec::new();
-                self.engine_fields(&mut fields, &self.vehicles.content.scripts[&car.saved.script], state, car.saved.engine_quality);
+                self.engine_fields(&mut fields, &self.vehicles.content.scripts[&car.saved.script], state, &car.saved);
                 let body = vehicle::delta(job.id, car.physics.position, vehicle::ENGINE, &fields);
                 self.vehicle_broadcast(job.id, None, PacketType::VehicleUpdate, &body);
             }
@@ -8968,15 +9161,16 @@ impl Game {
         }
         self.vehicles.engine_noise_due = now + 100;
         let modifier = self.engine_attraction_modifier();
-        let loudness = if self.vehicles.rules.easy { 35.0 } else { 75.0 };
         let running: Vec<_> = self.vehicles.live.iter().filter_map(|(&id, car)| {
             if !car.engine {
                 return None;
             }
             let at = super::topology::position_square(car.position())?;
-            Some((id, at, car.physics.engine_speed))
+            let script = self.vehicles.content.scripts.get(&car.saved.script)?;
+            let loudness = self.engine_loudness(script, &car.saved);
+            Some((id, at, car.physics.engine_speed, f64::from(loudness)))
         }).collect();
-        for (id, at, speed) in running {
+        for (id, at, speed, loudness) in running {
             // Until the driver sends physics, use the stock idle RPM.
             let rpm = if speed > 0.0 { f64::from(speed) } else { 750.0 };
             let level = ((loudness * rpm / 2500.0).trunc() * modifier) as i32;

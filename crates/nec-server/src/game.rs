@@ -32,8 +32,8 @@ mod fishing;
 mod floor_blood;
 
 #[derive(Clone, Copy, PartialEq)]
-enum StoryBodyKind {
-    CrashVictim(Option<i32>, Option<i32>),
+enum StoryBodyKind<'a> {
+    CrashVictim(Option<i32>, Option<i32>, Option<&'a outdoor::CrashKeyStyle>),
     Burnt,
     Skeleton,
     Devoured,
@@ -942,8 +942,7 @@ impl Game {
                 name,
                 profession: profession.as_deref().unwrap_or_default(),
                 traits,
-                starter_kit: self.sandbox_wire().is_some_and(|options| options.iter()
-                    .any(|&(key, value)| key == "StarterKit" && value == "true")),
+                starter_kit: self.sandbox_setting("StarterKit") == Some("true"),
                 building: self.map.as_ref().and_then(|map| map.building_id_at(x, y, z)),
                 world_seed: self.zombie_seed,
             }
@@ -3096,6 +3095,10 @@ impl Game {
             return;
         }
         self.log_client_command(actor, &command);
+        if command.module == "map" {
+            self.on_visited_command(actor, &command);
+            return;
+        }
         if command.module == "hutch" {
             self.editor_hutch_dirt(actor, &command);
             return;
@@ -3325,11 +3328,9 @@ impl Game {
                 body,
             );
         };
-        match self.inventory.begin_open_container(
-            &request.container,
-            self.outfits.as_ref().map(|(_, table)| table),
-            true,
-        ) {
+        match self.with_loot_cars(|inv, pick, outfits| {
+            inv.begin_open_with_cars(&request.container, outfits, true, pick)
+        }) {
             Ok(ContainerOpen::Ready(items)) => send(self, items),
             Ok(ContainerOpen::Pending(result, loot)) => {
                 self.after_commit(result, move |game, saved| {
@@ -3763,7 +3764,8 @@ impl Game {
         } else {
             &population.sandbox
         };
-        let (count, quota) = self.initial_chunk_population(sandbox, (wx, wy), chunk.intensity);
+        let config = if self.services.active_sandbox() { self.population_config() } else { sandbox };
+        let (count, quota) = self.initial_chunk_population(config, (wx, wy), chunk.intensity);
         let planned = if matches!(sandbox.zombies, nec_game::population::ZombiePopulation::Stock { .. }) {
             self.initial_chunk_tiles((wx, wy), quota.as_ref())
         } else {
@@ -4003,7 +4005,7 @@ impl Game {
             return reply;
         }
         if let Some(result) = self.account_command(line) {
-            return result.unwrap_or_else(|error| error).to_owned();
+            return result;
         }
         if let Some(result) = self.sound_console(line) {
             return result.to_owned();
@@ -4219,9 +4221,8 @@ impl Game {
             }
             self.received_movement(online_id, now);
             self.positions.insert(online_id, authoritative);
-            let facing = nec_proto::zombie::PlayerPosition::facing_angle(payload).ok();
             let square = (position.x.floor(), position.y.floor(), position.z.floor());
-            if let Err(error) = self.observe_rooms(online_id, authoritative, facing) {
+            if let Err(error) = self.observe_rooms(online_id, authoritative) {
                 // Leave discovery retryable. Marking this room explored would
                 // suppress its pending spawn records on the next update.
                 eprintln!("saving spotted rooms: {error}");
@@ -5862,6 +5863,7 @@ impl Game {
         self.tick_effect_deliveries(now);
         self.retry_spawn_zombie_removals(now);
         self.poll_worldgen(false);
+        self.update_visited();
         self.tick_world_save(now);
         self.checkpoint_ordinary_zombies(now);
         self.checkpoint_floor_blood(now);

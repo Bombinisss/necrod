@@ -447,6 +447,20 @@ mod tests {
         game.tick_nest_incubation(49.);
         assert!(game.hutch_eggs(at)[0].is_empty());
         assert_eq!(game.hutch_eggs(at)[1][0].id(), ids[3]);
+        // The largest permitted delay wraps in Java, after isRotten().
+        game.sandbox.rotten_food_removal_days = i32::MAX;
+        let mut state = game.hutch_egg_state(at, host).unwrap();
+        let mut egg = game.fresh_nest_egg(&layer).unwrap();
+        let item = egg.item().unwrap();
+        let mut food = item.food().unwrap();
+        food.age = 22.;
+        food.last_aged = 49.;
+        egg.bytes = item.with_food(&food).unwrap().into_bytes();
+        state.eggs[0].push(egg);
+        game.publish_hutch_state(at, state);
+        game.tick_nest_incubation(50.);
+        assert!(game.hutch_eggs(at)[0].is_empty());
+        assert_eq!(game.hutch_eggs(at)[1][0].id(), ids[3]);
     }
 
     #[test]

@@ -18,6 +18,8 @@ mod trading;
 mod war;
 mod worldgen;
 mod zombie_edits;
+mod visited;
+mod words;
 
 const LOCAL: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
 
@@ -4128,6 +4130,66 @@ fn shared_map_symbols_require_authorship_and_durable_removal() {
 }
 
 #[test]
+fn stock_account_names_and_optional_console_password_are_distinct_from_login() {
+    let mut g = game();
+    bind(&mut g, 1, "Dana", "admin");
+    for invalid in ["A", "AdminCrew", "ADMIN", "Odd.Name", "A/B", "A\\B", "A;B",
+        "A@B", "A$B", "A,B", "A'B", "A?B", "A\0B", "A\"B",
+        "Clerk1234567890123456789012345678"] {
+        assert!(!super::accounts::stock_name(invalid), "{invalid}");
+        assert_eq!(g.login_account(2, LOCAL, &login(invalid)).unwrap_err(), "InvalidUsername");
+        assert!(!g.services.accounts.users.contains_key(&canonical(invalid)));
+    }
+    assert!(super::accounts::stock_name("admin"));
+    for name in ["Clerk+Two", "Clerk:Four", "Clerk!Two", "Map Clerk", "MintRed",
+                 "Clerk123456789012345678901234567", "RenéTest", "Clerk™"] {
+        assert_eq!(g.console_command(&format!("adduser \"{name}\"")),
+                   format!("User {name} created without password"));
+        assert!(g.services.accounts.users.contains_key(&canonical(name)));
+    }
+    assert_eq!(g.console_command("adduser mintred"), "A user with this name already exists");
+    assert_eq!(g.login_account(2, LOCAL, &login("Clerk+Two")).unwrap_err(), "UserPasswordRequired");
+    assert_eq!(g.service_command(Some(1), "adduser Renée").unwrap(),
+               "User Renée created without password");
+    assert_eq!(g.login_account(2, LOCAL, &login("RenéTest")).unwrap_err(), "NonAsciiCharacters");
+    assert_eq!(g.console_command("setpassword RenéTest necrod-fixture"), "Account updated.");
+    g.setup_m7_options("AllowNonAsciiUsername=true", None, None).unwrap();
+    g.load_services().unwrap();
+    assert_eq!(g.login_account(2, LOCAL, &login("RenéTest")).unwrap(), "RenéTest");
+    let wide = "界".repeat(32);
+    assert!(super::accounts::stock_name(&wide));
+    assert!(super::accounts::stock_name(&"😀".repeat(16)));
+    assert!(!super::accounts::stock_name(&"😀".repeat(17)));
+    assert_eq!(g.login_account(3, LOCAL, &login(&wide)).unwrap(), wide);
+}
+
+#[test]
+fn optional_console_adduser_never_reclaims_a_removed_identity_or_logs_a_secret() {
+    let dir = std::env::temp_dir().join(format!("necrod-create-log-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let (store, fail) = nec_game::fixtures::store_with_failure_injection(Box::new(MemoryStore::new()));
+    let mut g = new_game(store);
+    g.setup_m7_options("", Some(&dir.join("options.ini")), None).unwrap();
+    let log = dir.join("admin.log");
+    fail();
+    assert_eq!(g.console_command("adduser Temp"), "Account change failed.");
+    assert!(!g.services.accounts.users.contains_key("temp"));
+    assert!(!log.exists());
+    assert_eq!(g.console_command("adduser Temp necrod-fixture"), "Account updated.");
+    g.console_command("removeuserfromwhitelist Temp");
+    assert_eq!(g.console_command("adduser Temp"), "Trusted provisioning required");
+    assert!(g.services.accounts.dropped.contains_key("temp"));
+    assert_eq!(g.console_command("adduser Other"), "User Other created without password");
+    let text = std::fs::read_to_string(&log).unwrap();
+    assert!(text.contains("System created user Temp with password"));
+    assert!(text.contains("System created user Other without password"));
+    assert_eq!(text.matches("created user").count(), 2);
+    assert!(!text.contains("necrod-fixture"));
+    std::fs::remove_file(log).unwrap();
+    std::fs::remove_dir(dir).unwrap();
+}
+
+#[test]
 fn client_account_commands_protect_secrets_and_only_revoke_after_commit() {
     let (store, fail) = nec_game::fixtures::store_with_failure_injection(Box::new(MemoryStore::new()));
     let mut game = new_game(store);
@@ -4812,6 +4874,248 @@ fn addxp_enforces_permissions_and_commits_before_private_replication() {
     game.on_receive_command(1, &strings(&["/addxp Bob Woodwork=-40 -true"]));
     assert_eq!(game.bodies[&2].condition.other_skill_xp["Woodwork"], 70.0);
     assert!(!game.outbox.iter().any(|m| m.kind == PacketType::ObjectChange));
+}
+
+#[test]
+fn stock_population_worker_keeps_boot_gate_and_refreshes_only_on_successful_reload() {
+    let path = std::env::temp_dir().join(format!("necrod-pop-reload-{}.ini", std::process::id()));
+    for (initial, changed) in [(3, 6), (6, 3)] {
+        let mut game = game();
+        bind(&mut game, 1, "Alice", "admin");
+        game.setup_m7_options("", Some(&path), None).unwrap();
+        let startup = nec_game::population::Sandbox::parse(&format!(
+            "VERSION = 6, Zombies = {initial}, ZombieVoronoiNoise = false, ZombieConfig = {{ PopulationMultiplier = 1.2 }}"
+        ));
+        game.set_sandbox(startup.clone());
+        let target = |g: &Game| g.initial_chunk_population(g.population_config(), (0, 0), 255).0;
+        assert_eq!(target(&game) > 0, initial == 3);
+        let mut packet = Vec::new();
+        nec_proto::connection::write_sandbox_options(
+            &mut packet,
+            &[
+                ("Zombies", if changed == 3 { "3" } else { "6" }),
+                ("ZombieConfig.PopulationMultiplier", if changed == 3 { "1.2" } else { "0.0" }),
+                ("ZombieConfig.PopulationStartMultiplier", "1.5"),
+                ("ZombieConfig.RespawnHours", "10.0"),
+                ("ZombieConfig.RedistributeHours", "8.0"),
+                ("ZombieVoronoiNoise", "true"),
+                ("Distribution", "2"),
+                ("ZombieLore.Strength", "1"),
+            ],
+            "Extinction",
+        );
+        game.on_sandbox_options(1, &packet).unwrap();
+        assert_eq!(game.sandbox.zombies.multiplier() > 0.0, changed == 3);
+        assert_eq!(game.sandbox.strength, 1);
+        assert_eq!(target(&game) > 0, initial == 3);
+        std::fs::write(&path, "AntiCheatPlayer=8").unwrap();
+        assert!(game.reload_m7_options().is_err());
+        assert_eq!(game.population_config(), &startup);
+        std::fs::write(&path, "").unwrap();
+        game.reload_m7_options().unwrap();
+        assert_eq!(target(&game), 0);
+        let timing = &game.population_config().population_timing;
+        assert_eq!(timing.respawn_hours, 10.0);
+        assert_eq!(timing.redistribute_hours, 8.0);
+        assert_eq!(timing.start_multiplier, 1.5);
+        assert!(!timing.uniform_distribution && !timing.voronoi_noise);
+        let mut reopened = Game::new(game.inventory);
+        reopened.set_sandbox(startup);
+        reopened.load_services().unwrap();
+        assert_eq!(reopened.population_config().zombies.multiplier() > 0.0, changed == 3);
+        let timing = &reopened.population_config().population_timing;
+        assert!(timing.uniform_distribution && timing.voronoi_noise);
+    }
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn live_alarm_options_preserve_existing_buildings_across_reload() {
+    let assets = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets");
+    let data = nec_game::GameData::load_default(&assets, "Muldraugh, KY").unwrap();
+    let mut game = Game::new(data.inventory(Box::new(MemoryStore::new()), 8));
+    game.set_world(data.world.clone());
+    bind(&mut game, 1, "Alice", "admin");
+    bind(&mut game, 2, "Bob", "user");
+    let packet = |frequency, decay, modifier| {
+        let mut body = Vec::new();
+        nec_proto::connection::write_sandbox_options(
+            &mut body,
+            &[("Alarm", frequency), ("AlarmDecay", decay), ("AlarmDecayModifier", modifier)],
+            "Apocalypse",
+        );
+        body
+    };
+    let armed = packet("6", "2", "-1");
+    assert!(game.on_sandbox_options(2, &armed).is_none());
+    game.on_sandbox_options(1, &armed).unwrap();
+    game.load_building_alarms().unwrap();
+    let rolls = |game: &Game| game.inventory.store().try_meta("building-alarms/v1").unwrap().unwrap();
+    let initial = rolls(&game);
+    type Entry = (((i32, i32), usize), Option<i32>);
+    let records: Vec<Entry> = serde_json::from_slice(&initial).unwrap();
+    assert_eq!(records.len(), data.world.large_buildings().len());
+    assert!(records.iter().any(|(_, days)| days.is_none()));
+    assert!(records.iter().any(|(_, days)| days.is_some_and(|d| d > 0)));
+    assert!(records.iter().all(|(_, days)| days.is_none_or(|d| (0..30).contains(&d))));
+
+    let off = packet("1", "1", "2147483647");
+    assert!(game.on_sandbox_options(2, &off).is_none());
+    assert_eq!(game.sandbox.house_alarm_frequency, 6);
+    game.on_sandbox_options(1, &off).unwrap();
+    assert_eq!(game.sandbox.house_alarm_frequency, 1);
+    assert_eq!(game.sandbox.house_alarm_decay, 1);
+    assert_eq!(rolls(&game), initial);
+    let mut reopened = Game::new(game.inventory);
+    reopened.set_world(data.world.clone());
+    reopened.load_services().unwrap();
+    reopened.load_building_alarms().unwrap();
+    assert_eq!(reopened.sandbox.house_alarm_frequency, 1);
+    assert_eq!(reopened.sandbox.house_alarm_decay, 1);
+    assert_eq!(reopened.sandbox_setting("AlarmDecayModifier"), Some("2147483647"));
+    assert_eq!(rolls(&reopened), initial);
+}
+
+#[test]
+fn live_sandbox_utility_cutoffs_reach_mapped_appliances_and_piped_water() {
+    use crate::game::medical::cleaning::Water;
+    use nec_proto::timed_action::ObjectRef;
+
+    let assets = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets");
+    let data = nec_game::GameData::load_default(&assets, "Muldraugh, KY").unwrap();
+    let mut game = Game::new(data.inventory(Box::new(MemoryStore::new()), 8));
+    game.set_world(data.world.clone());
+    bind(&mut game, 1, "Alice", "admin");
+    bind(&mut game, 2, "Bob", "user");
+    game.world_age = 167.0;
+    let check = |game: &mut Game, water: bool, power: bool| {
+        let sink = ObjectRef { x: 10753, y: 9410, z: 0, index: 2 };
+        match game.fixture_water_source(sink) {
+            Some(Water::Infinite) => assert!(water),
+            Some(Water::Reserve { available, .. }) => {
+                assert!(!water);
+                assert_eq!(available, 20.0);
+            }
+            _ => panic!("missing piped sink"),
+        }
+        assert_eq!(game.appliance_powered((10748, 9410, 0)), power);
+    };
+    check(&mut game, true, true);
+    for (water, power) in [("0", "14"), ("0", "0"), ("14", "0"), ("14", "14"), ("7", "7")] {
+        let mut body = Vec::new();
+        nec_proto::connection::write_sandbox_options(
+            &mut body,
+            &[("WaterShutModifier", water), ("ElecShutModifier", power)],
+            "Apocalypse",
+        );
+        assert!(game.on_sandbox_options(2, &body).is_none());
+        game.on_sandbox_options(1, &body).unwrap();
+        check(&mut game, water != "0", power != "0");
+    }
+    // Stock dedicated copies the selector without rolling a new shutoff day.
+    // TimeSinceApo, in contrast, offsets the age used by both services.
+    for (water, power, age) in [("1", "9", "1"), ("9", "1", "1"), ("9", "9", "2"), ("7", "8", "1")] {
+        let mut body = Vec::new();
+        nec_proto::connection::write_sandbox_options(
+            &mut body,
+            &[("WaterShut", water), ("ElecShut", power), ("TimeSinceApo", age)],
+            "Apocalypse",
+        );
+        let before = game.services.sandbox_wire.clone();
+        assert!(game.on_sandbox_options(2, &body).is_none());
+        assert_eq!(before, game.services.sandbox_wire);
+        game.on_sandbox_options(1, &body).unwrap();
+        assert_eq!(game.sandbox_setting("WaterShutModifier"), Some("7"));
+        assert_eq!(game.sandbox_setting("ElecShutModifier"), Some("7"));
+        check(&mut game, age == "1", age == "1");
+    }
+    let mut reopened = Game::new(game.inventory);
+    reopened.set_world(data.world.clone());
+    reopened.load_services().unwrap();
+    assert_eq!(reopened.sandbox_setting("WaterShut"), Some("7"));
+    assert_eq!(reopened.sandbox_setting("ElecShut"), Some("8"));
+    assert_eq!(reopened.sandbox.time_since_apocalypse, 1);
+    // Stock mains use strict < in double precision, but the grid uses <= in float.
+    for (age, water, power) in [(167.99, true, true), (168.0, false, true), (168.01, false, false)] {
+        reopened.world_age = age;
+        check(&mut reopened, water, power);
+    }
+}
+
+#[test]
+fn sandbox_preset_label_changes_only_on_authorized_committed_edits() {
+    let mut backing = nec_game::fixtures::World::new();
+    let mut game = game();
+    std::mem::swap(&mut backing.inventory, &mut game.inventory);
+    bind(&mut game, 1, "Alice", "admin");
+    bind(&mut game, 2, "Bob", "user");
+    let mut packet = Vec::new();
+    nec_proto::connection::write_sandbox_options(
+        &mut packet,
+        &[("Zombies", "3"), ("ZombieConfig.PopulationMultiplier", "1.2"),
+          ("ZombieConfig.PopulationStartMultiplier", "1.5"),
+          ("ZombieConfig.PopulationPeakMultiplier", "2.0")],
+        "Extinction",
+    );
+    assert!(game.on_sandbox_options(2, &packet).is_none());
+    assert_eq!(game.sandbox_preset(), "Apocalypse");
+    backing.fail_next_store_commit();
+    assert!(game.on_sandbox_options(1, &packet).is_none());
+    assert_eq!(game.sandbox_preset(), "Apocalypse");
+    assert!(game.inventory.store().meta("m7:sandbox:v1").is_none());
+    assert!(game.outbox.iter().all(|m| m.kind != PacketType::SandboxOptions));
+    game.on_sandbox_options(1, &packet).unwrap();
+    assert_eq!(game.sandbox_preset(), "Extinction");
+    assert_eq!(game.sandbox.zombies.stock_options(), (3, 1.2));
+    assert_eq!(game.sandbox.population_timing.start_multiplier, 1.5);
+    assert_eq!(game.sandbox.population_timing.peak_multiplier, 2.0);
+    let relay = game.outbox.iter().find(|m| m.kind == PacketType::SandboxOptions).unwrap();
+    assert_eq!(super::options::decode_sandbox(&relay.payload).unwrap().1, "Extinction");
+}
+
+#[test]
+fn sandbox_xp_rates_follow_accepted_edits_and_survive_restart() {
+    let mut backing = nec_game::fixtures::World::new();
+    let mut game = game();
+    std::mem::swap(&mut backing.inventory, &mut game.inventory);
+    bind(&mut game, 1, "Alice", "admin");
+    bind(&mut game, 2, "Bob", "user");
+    let payload = |values: &[(&str, &str)]| {
+        let mut bytes = Vec::new();
+        nec_proto::connection::write_sandbox_options(&mut bytes, values, "");
+        bytes
+    };
+    let grant = |game: &mut Game, expected| {
+        game.console_command("addxp Bob Mechanics=4 -true");
+        assert_eq!(game.bodies[&2].condition.skill_xp("Mechanics"), expected);
+    };
+    grant(&mut game, 1.0);
+    let global = payload(&[
+        ("MultiplierConfig.Global", "2"), ("MultiplierConfig.Mechanics", "3"),
+        ("LevelForMediaXPCutoff", "7"),
+    ]);
+    backing.fail_next_store_commit();
+    assert!(game.on_sandbox_options(1, &global).is_none());
+    assert_eq!(game.experience.media_cutoff, 3);
+    grant(&mut game, 2.0);
+    game.on_sandbox_options(1, &global).unwrap();
+    grant(&mut game, 4.0);
+    let individual = payload(&[("MultiplierConfig.GlobalToggle", "false")]);
+    assert!(game.on_sandbox_options(2, &individual).is_none());
+    grant(&mut game, 6.0);
+    game.on_sandbox_options(1, &individual).unwrap();
+    grant(&mut game, 9.0);
+    game.on_sandbox_options(1, &payload(&[("MultiplierConfig.Mechanics", "0")])).unwrap();
+    grant(&mut game, 9.0);
+    game.console_command("addxp Bob Mechanics=4 -false");
+    assert_eq!(game.bodies[&2].condition.skill_xp("Mechanics"), 13.0);
+    assert_eq!(game.experience.media_cutoff, 7);
+    let mut reopened = Game::new(game.inventory);
+    reopened.load_experience(None, Some("SandboxVars = { MultiplierConfig = { Mechanics = 5, Axe = 6 } }"));
+    reopened.load_services().unwrap();
+    assert_eq!(reopened.experience.sandbox_rate("Mechanics"), 0.0);
+    assert_eq!(reopened.experience.sandbox_rate("Axe"), 6.0);
+    assert_eq!(reopened.experience.media_cutoff, 7);
 }
 
 #[test]
@@ -5894,6 +6198,52 @@ fn option_reload_resets_points_and_motion_timeout_only_after_success() {
 }
 
 #[test]
+fn configured_port_and_public_reload_do_not_expose_transport_credentials() {
+    let mut game = game();
+    let dir = std::env::temp_dir().join(format!("necrod-ports-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("ServerOptions.ini");
+    let ini = "Password=secret-a\nRCONPassword=secret-b\nDiscordToken=secret-c\nWebhookAddress=secret-d\n";
+    std::fs::write(&path, ini).unwrap();
+    let port = |ini| Game::startup_settings(ini, &path, &dir).map(|p| p.0);
+    assert_eq!(port(ini).unwrap(), 16261);
+    assert_eq!(port("DefaultPort=0").unwrap(), 0);
+    assert_eq!(port("DefaultPort=65535").unwrap(), 65535);
+    for bad in ["DefaultPort=65536", "UDPPort=-1", "UDPPort=bad"] {
+        assert!(port(bad).is_err());
+    }
+    game.setup_m7_options(ini, Some(&path), None).unwrap();
+    game.publish_bound_port(27152);
+    game.reload_m7_options().unwrap();
+    let values = game.client_options();
+    assert_eq!(values.len(), 138);
+    for pair in [
+        ("DefaultPort", "27152"), ("UDPPort", "16262"), ("DiscordEnable", "false"),
+        ("server_browser_announced_ip", ""), ("WebhookAddress", ""),
+    ] {
+        assert!(values.contains(&pair), "{pair:?}");
+    }
+    assert!(!game.console_command("showoptions").contains("secret-"));
+    game.console_command("changeoption WebhookAddress secret-e");
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), ini);
+    game.console_command("changeoption DefaultPort 27153");
+    game.console_command("changeoption UDPPort 27154");
+    game.console_command("changeoption server_browser_announced_ip 192.0.2.17");
+    game.reload_m7_options().unwrap();
+    let values = game.client_options();
+    assert!(values.contains(&("DefaultPort", "27153")));
+    assert!(values.contains(&("UDPPort", "27154")));
+    assert!(values.contains(&("server_browser_announced_ip", "192.0.2.17")));
+    assert_eq!(port(&std::fs::read_to_string(&path).unwrap()).unwrap(), 27153);
+    for packet in game.outbox.iter().filter(|p| p.kind == PacketType::ReloadOptions) {
+        assert!(!String::from_utf8_lossy(&packet.payload).contains("secret-"));
+    }
+    let audit = std::fs::read_to_string(dir.join("admin.log")).unwrap();
+    assert!(!audit.contains("secret-"));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn option_commands_keep_private_values_local_and_commit_one_setting_before_publish() {
     let mut game = game();
     bind(&mut game, 1, "Alice", "admin");
@@ -5970,6 +6320,14 @@ fn option_commands_keep_private_values_local_and_commit_one_setting_before_publi
     let update = game.outbox.iter().rev().find(|m| m.kind == PacketType::ReloadOptions).unwrap();
     let pair = b"\0\x0aMaxPlayers\0\x03254";
     assert!(update.payload.windows(pair.len()).any(|window| window == pair));
+    let audit = std::fs::read_to_string(dir.join("admin.log")).unwrap();
+    assert!(audit.contains("Alice changed option Open=false"));
+    assert!(audit.contains("Alice reloaded options"));
+    assert!(audit.contains("Server changed option MaxPlayers=1000"));
+    for rejected in ["Bob ", "Cara ", "Open=true", "MaxPlayers=1001", "never-publish", "RCONPassword"] {
+        assert!(!audit.contains(rejected), "{rejected}");
+    }
+    std::fs::remove_file(dir.join("admin.log")).unwrap();
     std::fs::remove_file(path).unwrap();
     std::fs::remove_dir(dir).unwrap();
 }
@@ -6008,6 +6366,78 @@ fn option_snapshots_do_not_publish_private_values_and_sandbox_requires_valid_pay
     assert!(game.on_sandbox_options(1, &invalid).is_none());
     assert_eq!(game.sandbox.day_length, 8);
     assert_eq!(game.inventory.store().meta("m7:sandbox:v1"), Some(body));
+}
+
+#[test]
+fn sandbox_file_preserves_group_names_and_applies_only_persisted_edits_on_reopen() {
+    let lua = r#"SandboxVars = {
+        VERSION = 6, StarterKit = true, MultiHitZombies = true,
+        MultiplierConfig = { Strength = 3.25 }, ZombieLore = { Strength = 4 },
+        LootItemRemovalList = "A,B", Unknown = 7, GeneratorTileRange = 24,
+    }"#;
+    let mut game = game();
+    game.load_sandbox_fields(lua);
+    game.set_sandbox(nec_game::population::Sandbox::parse(lua));
+    assert_eq!(game.sandbox_setting("ZombieLore.Strength"), Some("4"));
+    assert_eq!(game.sandbox_setting("MultiplierConfig.Strength"), Some("3.25"));
+    assert_eq!(game.sandbox_setting("StarterKit"), Some("true"));
+    assert_eq!(game.sandbox_setting("LootItemRemovalList"), Some("A,B"));
+    assert_eq!(game.sandbox_setting("Unknown"), None);
+    assert_eq!(game.sandbox_file_fields().count(), 6);
+    assert_eq!(game.sandbox.strength, 4);
+    bind(&mut game, 1, "Alice", "admin");
+    let mut body = Vec::new();
+    nec_proto::connection::write_sandbox_options(
+        &mut body, &[("StarterKit", "false"), ("GeneratorTileRange", "27")], "",
+    );
+    game.on_sandbox_options(1, &body).unwrap();
+    assert_eq!(game.sandbox_setting("StarterKit"), Some("false"));
+    assert_eq!(game.sandbox.generator.radius, 27);
+    let mut reopened = Game::new(game.inventory);
+    let changed = lua.replace("MultiHitZombies = true", "MultiHitZombies = false");
+    reopened.load_sandbox_fields(&changed);
+    reopened.set_sandbox(nec_game::population::Sandbox::parse(&changed));
+    reopened.load_services().unwrap();
+    assert_eq!(reopened.sandbox_setting("StarterKit"), Some("false"));
+    assert_eq!(reopened.sandbox_setting("MultiHitZombies"), Some("false"));
+    assert_eq!(reopened.sandbox.strength, 4);
+    assert_eq!(reopened.sandbox.generator.radius, 27);
+}
+
+#[test]
+fn sandbox_rejects_bad_fields_atomically_and_rechecks_live_permissions() {
+    let mut game = game();
+    bind(&mut game, 1, "Dana", "admin");
+    let snapshot = |key: &str, value: &str| {
+        let mut bytes = Vec::new();
+        nec_proto::connection::write_sandbox_options(
+            &mut bytes, &[("GeneratorTileRange", "32"), (key, value)], "",
+        );
+        bytes
+    };
+    for (key, value) in [
+        ("StarterKit", "1"), ("RearVulnerability", "4"), ("WaterShutModifier", "-2"),
+        ("ZombieLore.PlayerSpawnZombieRemoval", "5"), ("ZombieLore.Strength", "5"),
+        ("GeneratorVerticalPowerRange", "16"), ("ZombieConfig.RallyGroupSize", "1001"),
+        ("MultiplierConfig.Strength", "NaN"), ("MultiplierConfig.Global", "1000.01"),
+        ("Zombies", "0"), ("Zombies", "999"), ("DayLength", "31"), ("Unregistered", "1"),
+    ] {
+        assert!(game.on_sandbox_options(1, &snapshot(key, value)).is_none(), "{key}");
+        assert_eq!(game.sandbox.generator.radius, 20);
+        assert!(game.inventory.store().meta("m7:sandbox:v1").is_none());
+    }
+    assert!(game.outbox.iter().all(|m| m.kind != PacketType::SandboxOptions));
+    for (index, minutes) in [("28", 1.0), ("29", 2.0), ("30", 5.0)] {
+        game.on_sandbox_options(1, &snapshot("DayLength", index)).unwrap();
+        assert_eq!(game.sandbox.minutes_per_day(), minutes);
+    }
+    let previous = game.inventory.store().meta("m7:sandbox:v1").unwrap();
+    game.console_command("setaccesslevel Dana user");
+    game.outbox.clear();
+    assert!(game.on_sandbox_options(1, &snapshot("DayLength", "4")).is_none());
+    assert_eq!(game.sandbox.minutes_per_day(), 5.0);
+    assert_eq!(game.inventory.store().meta("m7:sandbox:v1"), Some(previous));
+    assert!(game.outbox.is_empty());
 }
 
 #[test]
@@ -6195,6 +6625,42 @@ fn an_unrelated_stock_option_edit_preserves_an_out_of_range_legacy_multiplier() 
     restarted.load_services().unwrap();
     assert_eq!(restarted.sandbox.zombies, ZombiePopulation::Legacy(8));
     assert_eq!(restarted.sandbox.day_length, 8);
+}
+
+#[test]
+fn safety_timers_share_stock_ini_command_and_reload_bounds() {
+    let mut game = game();
+    let path = std::env::temp_dir().join(format!("necrod-safety-bounds-{}.ini", std::process::id()));
+    let initial = "SafetyToggleTimer=1000\nSafetyCooldownTimer=1000\nSafetyDisconnectDelay=60\n";
+    std::fs::write(&path, initial).unwrap();
+    game.setup_m7_options(initial, Some(&path), None).unwrap();
+    bind(&mut game, 1, "Alice", "user");
+    let request = nec_proto::lifecycle::SafetyState::default().encode_update(0);
+    game.on_change_safety(1, &request);
+    assert!((999.0..=1000.0).contains(&game.safety_state(1).toggle));
+    bind(&mut game, 2, "Bob", "user");
+    game.record_safety_contact(1, 2, 1);
+    assert_eq!(game.safety_state(1).cooldown, 1000.0);
+    for (key, max) in [("SafetyToggleTimer", 1000), ("SafetyCooldownTimer", 1000), ("SafetyDisconnectDelay", 60)] {
+        for invalid in [-1, max + 1] {
+            std::fs::write(&path, format!("{key}={invalid}")).unwrap();
+            assert!(game.reload_m7_options().is_err());
+            assert_eq!(game.services.options.int(key), max);
+            std::fs::write(&path, initial).unwrap();
+            game.console_command(&format!("changeoption {key} {invalid}"));
+            assert_eq!(game.services.options.int(key), max);
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), initial);
+        }
+    }
+    for key in ["SafetyToggleTimer", "SafetyCooldownTimer", "SafetyDisconnectDelay"] {
+        game.console_command(&format!("changeoption {key} 0"));
+        assert_eq!(game.services.options.int(key), 0);
+    }
+    game.reload_m7_options().unwrap();
+    assert_eq!(game.services.safety_toggle_ms(), 0);
+    assert_eq!(game.services.safety_cooldown_ms(), 0);
+    assert_eq!(game.services.options.int("SafetyDisconnectDelay"), 0);
+    std::fs::remove_file(path).unwrap();
 }
 
 #[test]
@@ -6770,4 +7236,39 @@ fn weather_commands_emit_one_private_notice_and_only_authorized_thunder_events()
     }
     assert_eq!(game.console_command("lightning"), "Pass a username");
     assert_eq!(game.console_command("alarm"), "Not in a room");
+}
+
+#[test]
+fn vehicle_sandbox_wire_only_applies_after_commit_and_survives_restart() {
+    let path = std::env::temp_dir().join(format!("necrod-parking-sandbox-{}.db", crate::server_nanos()));
+    let db = || Box::new(nec_persist::SqliteStore::open(&path).unwrap());
+    let (store, fail) = nec_game::fixtures::store_with_commit_failure_on(
+        db(), nec_persist::Key::Meta("m7:sandbox:v1".into()),
+    );
+    let mut game = new_game(store);
+    game.load_services().unwrap();
+    bind(&mut game, 1, "Alice", "admin");
+    bind(&mut game, 2, "Bob", "user");
+    let before = game.vehicle_sandbox_options();
+    let changes = [
+        ("EnableVehicles", "false"), ("VehicleEasyUse", "true"), ("CarSpawnRate", "5"),
+        ("InitialGas", "1"), ("ChanceHasGas", "3"), ("CarAlarm", "6"),
+        ("VehicleStoryChance", "1"), ("CarGeneralCondition", "2"), ("LockedCar", "6"),
+        ("RecentlySurvivorVehicles", "2"), ("TrafficJam", "false"), ("ZombieAttractionMultiplier", "2.5"),
+    ];
+    let mut packet = vec![];
+    nec_proto::connection::write_sandbox_options(&mut packet, &changes, "Apocalypse");
+    assert!(game.on_sandbox_options(2, &packet).is_none());
+    fail();
+    assert!(game.on_sandbox_options(1, &packet).is_none());
+    assert_eq!(game.vehicle_sandbox_options(), before);
+    game.on_sandbox_options(1, &packet).unwrap();
+    let after = changes.map(|(key, value)| (key, value.to_string()));
+    assert_eq!(game.vehicle_sandbox_options(), after);
+    drop(game);
+    let mut restored = new_game(db());
+    restored.load_services().unwrap();
+    assert_eq!(restored.vehicle_sandbox_options(), after);
+    drop(restored);
+    std::fs::remove_file(path).unwrap();
 }

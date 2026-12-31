@@ -218,14 +218,22 @@ impl super::Game {
             if packet.id<0 || self.zombies.contains(packet.id) || !ids.insert(packet.id) || packet.reanimated_body.is_some() { return Err("invalid ordinary spawn batch"); }
         }
         let mut bindings=Vec::new();
+        let mut ring_updates = Vec::new();
         for packet in &packets {
+            let upgraded = self.stage_zombie_car_key(packet, &mut writes)?;
+            let building_key = upgraded.as_ref().map(|(_, item)| item)
+                .or_else(|| self.zombie_keys.get(&packet.id))
+                .map(|item| item.as_bytes().to_vec());
+            if let Some((car, ring)) = upgraded {
+                ring_updates.push((packet.id, car, ring));
+            }
             next=next.checked_add(1).ok_or("zombie identities exhausted")?;
             self.ensure_zombie_appearance(packet.id,packet.outfit_id);
             let record=SavedOrdinary { identity:next,packet:packet.encode(),health:f32::from(packet.health)/nec_proto::zombie::HEALTH_SCALE,
                 appearance:save_appearance(&self.zombie_appearances.get(&packet.id).ok_or("spawn appearance missing")?.1)?,
                 story_key:self.story_keys.get(&packet.id).and_then(|v| v.first()).map(|item| item.as_bytes().to_vec()),
                 extra_story_keys:self.story_keys.get(&packet.id).into_iter().flatten().skip(1).map(|item| item.as_bytes().to_vec()).collect(),
-                building_key:self.zombie_keys.get(&packet.id).map(|item| item.as_bytes().to_vec()) };
+                building_key };
             writes.extend(record.split()?);
             bindings.push((packet.id,next));
         }
@@ -237,6 +245,10 @@ impl super::Game {
                 self.story_keys.remove(&id);
             }
         })?;
+        for (actor, car, ring) in ring_updates {
+            self.publish_vehicle_key_claim(car);
+            self.zombie_keys.insert(actor, ring);
+        }
         for packet in packets { self.zombies.insert(packet); }
         for (id,identity) in bindings { self.zombies.bind_ordinary_identity(id,identity)?; }
         Ok(result)

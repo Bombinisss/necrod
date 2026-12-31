@@ -1,4 +1,7 @@
 //! Rectangular ParkingStall zones. Read the shipped table assignments as data.
+mod traffic;
+#[cfg(test)]
+mod model_audit;
 use super::{Spawn, VehicleContent};
 use crate::{loot::Rng, lua_table::table_after};
 use std::{
@@ -6,14 +9,17 @@ use std::{
     path::Path,
 };
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Zone {
     models: Vec<(String, i32, f32)>,
     quality: Option<f32>,
+    part_damage: u32,
+    key_chance: Option<u32>,
     rate: Option<u32>,
     normal: Option<u32>,
     special: Option<u32>,
     burnt: u32,
+    over: u32,
     is_special: bool,
     is_burnt: bool,
     force: bool,
@@ -56,6 +62,7 @@ pub(super) struct Stall {
 pub(super) struct Parking {
     zones: BTreeMap<String, Zone>,
     specials: Vec<String>,
+    jams: HashMap<(i32,i32), Vec<traffic::Jam>>,
     pub(super) stalls: HashMap<(i32, i32), Vec<Stall>>,
 }
 pub struct Parked {
@@ -63,16 +70,42 @@ pub struct Parked {
     pub skin: i32,
     pub rotation: [f32; 4],
     pub legacy_key: String,
+    /// Values belong to the selected type, which may replace the map zone.
+    pub special: bool,
+    pub traffic_jam: bool,
+    pub secondary: bool,
+    pub quality: f32,
+    pub part_damage: u32,
+    pub key_chance: u32,
 }
 impl Parking {
     pub(super) fn load(media: &Path) -> Self {
         let data = std::fs::read_to_string(media.join("lua/shared/VehicleZoneDefinition.lua"))
             .unwrap_or_default();
         let mut out = Self::default();
+        // VehicleType.initNormal stores literal Lua names. Map lookups
+        // lower-case the requested zone, not the registered table keys.
         for line in data.lines() {
-            let Some(line) = line.trim().strip_prefix("VehicleZoneDistribution.") else {
+            let line = line.trim();
+            // The four jam zones share a local model table in the stock Lua.
+            let shared;
+            let line = if let Some(entry) = line.strip_prefix("trafficjamVehicles[") {
+                shared = format!("VehicleZoneDistribution.trafficjamw.vehicles[{entry}");
+                &shared
+            } else { line };
+            let Some(line) = line.strip_prefix("VehicleZoneDistribution.") else {
                 continue;
             };
+            // The installed script weights the business fleet by aliasing
+            // the completed table. Each alias is a separate special draw.
+            if let Some((alias, source)) = line.split_once("= VehicleZoneDistribution.") {
+                let source = source.trim().trim_end_matches(';').to_owned();
+                let alias = alias.trim().to_owned();
+                if let Some(zone) = out.zones.get(&source).cloned() {
+                    out.zones.insert(alias, zone);
+                }
+                continue;
+            }
             let Some((name, rest)) = line.split_once('.') else {
                 continue;
             };
@@ -82,7 +115,12 @@ impl Parking {
             let Some((field, value)) = rest.split_once('=') else {
                 continue;
             };
-            let zone = out.zones.entry(name.to_lowercase()).or_default();
+            if field.trim() == "vehicles" && value.trim().trim_end_matches(';') == "trafficjamVehicles" {
+                let models = out.zones.get("trafficjamw").map(|z| z.models.clone()).unwrap_or_default();
+                out.zones.entry(name.to_owned()).or_default().models = models;
+                continue;
+            }
+            let zone = out.zones.entry(name.to_owned()).or_default();
             let field = field.trim();
             let value = value.split(';').next().unwrap().trim();
             if let Some(model) = field
@@ -107,9 +145,12 @@ impl Parking {
             }
             match field {
                 "baseVehicleQuality" => zone.quality = value.parse().ok(),
+                "chanceToPartDamage" => zone.part_damage = value.parse().unwrap_or_default(),
+                "chanceToSpawnKey" => zone.key_chance = value.parse().ok(),
                 "spawnRate" => zone.rate = value.parse().ok(),
                 "chanceToSpawnNormal" => zone.normal = value.parse().ok(),
                 "chanceToSpawnSpecial" => zone.special = value.parse().ok(),
+                "chanceOfOverCar" => zone.over = value.parse().unwrap_or_default(),
                 "chanceToSpawnBurnt" => zone.burnt = value.parse().unwrap_or_default(),
                 "specialCar" => zone.is_special = value == "true",
                 "burntCar" => zone.is_burnt = value == "true",
@@ -127,9 +168,13 @@ impl Parking {
         out
     }
     fn choose(&self, name: &str, rng: &mut Rng) -> Option<&Zone> {
+        self.choose_type(name, rng, true)
+    }
+
+    fn choose_type(&self, name: &str, rng: &mut Rng, allow_normal: bool) -> Option<&Zone> {
         let mut z = self.zones.get(name)?;
         if rng.below(100) >= z.burnt {
-            if z.is_special && rng.below(100) < z.normal.unwrap_or(80) {
+            if allow_normal && z.is_special && rng.below(100) < z.normal.unwrap_or(80) {
                 z = self.zones.get("parkingstall")?;
             }
             if !z.is_special
@@ -157,7 +202,11 @@ impl Parking {
         } else {
             name.to_lowercase()
         };
-        if z != 0 || zone.contains("trafficjam") || !self.zones.contains_key(&zone) {
+        if z == 0 && zone.contains("trafficjam") {
+            self.add_jam(map, &zone, [x,y,w,h]);
+            return;
+        }
+        if z != 0 || !self.zones.contains_key(&zone) {
             return;
         }
         let direction = match line
@@ -191,15 +240,33 @@ impl Parking {
         }
     }
 }
+// IsoChunk.RandomizeModel requests the table override. BaseVehicle
+// ignores an out-of-range setter and selects a skin in createPhysics.
+// The shipped McCoy entries request index 2 on single-skin scripts.
+fn model_skin(index: i32, skins: usize, rng: &mut Rng) -> i32 {
+    if (0..skins as i32).contains(&index) {
+        index
+    } else if index >= 0 && skins <= 1 {
+        0
+    } else {
+        rng.below(skins.max(1) as u32) as i32
+    }
+}
+
 impl VehicleContent {
-    pub(super) fn road_quality(&self, zone: &str) -> Option<f32> {
-        Some(self.parking.zones.get(zone)?.quality.unwrap_or(1.))
+    // RandomizedWorldBase.addVehicle uses getRandomVehicleType(zone, false).
+    // Only the ordinary fallback for a specific type is disabled.
+    pub(super) fn story_model(&self, zone: &str, rng: &mut Rng) -> Option<(String, i32, f32, bool)> {
+        let selected = self.parking.choose_type(zone, rng, false)?;
+        let (name, index, _) = selected.model(rng)?;
+        let skin = model_skin(*index, self.scripts.get(name)?.skins, rng);
+        Some((name.clone(), skin, selected.quality.unwrap_or(1.), selected.is_special))
     }
 
     pub fn road_model(&self, zone: &str, rng: &mut Rng) -> Option<(String, i32)> {
         let (name, index, _) = self.parking.zones.get(zone)?.model(rng)?;
         let script = self.scripts.get(name)?;
-        let skin = if *index >= 0 { *index } else { rng.below(script.skins.max(1) as u32) as i32 };
+        let skin = model_skin(*index, script.skins, rng);
         Some((name.clone(), skin))
     }
 
@@ -221,11 +288,7 @@ impl VehicleContent {
                 }
                 let (script, index, _) = z.model(&mut rng)?;
                 let info = self.scripts.get(script)?;
-                let skin = if *index >= 0 {
-                    *index
-                } else {
-                    rng.below(info.skins.max(1) as u32) as i32
-                };
+                let skin = model_skin(*index, info.skins, &mut rng);
                 let dir = if s.fixed {
                     s.direction
                 } else {
@@ -255,7 +318,7 @@ impl VehicleContent {
                     center
                 } as f32;
                 position[a] = desired.clamp(base + 0.005, base + 0.995);
-                Some(Parked {
+                let primary = Parked {
                     spawn: Spawn {
                         key: s.key.clone(),
                         script: script.clone(),
@@ -265,9 +328,56 @@ impl VehicleContent {
                     skin,
                     rotation: [0., sin, 0., cos],
                     legacy_key: s.legacy.clone(),
-                })
+                    special: z.is_special,
+                    traffic_jam: false,
+                    secondary: false,
+                    quality: z.quality.unwrap_or(1.0),
+                    part_damage: z.part_damage,
+                    key_chance: z.key_chance.unwrap_or(70),
+                };
+                let secondary = if z.over > 0 && rng.below(100) <= z.over {
+                    self.secondary_stall(s, position, &mut rng)
+                } else {
+                    None
+                };
+                Some((primary, secondary))
             })
+            .flat_map(|(primary, extra)| std::iter::once(primary).chain(extra))
             .collect()
+    }
+
+    // IsoChunk.spawnVehicleRandomAngle runs even if the primary candidate
+    // collided. Both use the normal overlap check in proposal order.
+    fn secondary_stall(&self, stall: &Stall, position: [f32; 3], rng: &mut Rng) -> Option<Parked> {
+        let z = self.parking.choose(&stall.zone, rng)?;
+        let (script, index, _) = z.model(rng)?;
+        let info = self.scripts.get(script)?;
+        let skin = model_skin(*index, info.skins, rng);
+        let [_, _, w, h] = stall.bounds;
+        let horizontal = (4..=6).contains(&w) && (h <= 3 || h >= 6);
+        let mut at = position.map(f32::floor);
+        at[usize::from(horizontal)] += 0.5;
+        let half = rng.below(1 << 24) as f32 / (1 << 24) as f32 * std::f32::consts::PI;
+        let (sin, cos) = half.sin_cos();
+        // This helper only sets the zone and model. No VehicleType,
+        // primary alarm, rust or special-paint suppression is assigned.
+        Some(Parked {
+            spawn: Spawn {
+                key: format!("{}:over", stall.key),
+                script: script.clone(),
+                position: at,
+                facing_east: horizontal,
+            },
+            skin,
+            rotation: [0., sin, 0., cos],
+            legacy_key: stall.legacy.clone(),
+            special: false,
+            traffic_jam: false,
+            secondary: true,
+            quality: 1.,
+            part_damage: 0,
+            key_chance: 70,
+        })
     }
 }
 #[cfg(test)]
@@ -327,6 +437,10 @@ mod tests {
         );
         assert_eq!(p.zones["farm"].rate, Some(32));
         assert!(p.specials.iter().any(|s| s == "police"));
+        assert_eq!(p.specials.len(), 16);
+        assert_eq!(p.specials.iter().filter(|s| s.starts_with("business")).count(), 12);
+        assert_eq!(p.zones["business12"].models, p.zones["business"].models);
+        assert_eq!(p.zones["junkyard"].key_chance, Some(20));
         let mut rng = Rng::new(47);
         let count = (0..100000)
             .filter(|_| ordinary.model(&mut rng).unwrap().0 == "Base.CarNormal")
@@ -367,4 +481,26 @@ mod tests {
                 > 10
         );
     }
+}
+
+#[test]
+fn road_type_selection_skips_normal_fallback_but_retains_special_and_burnt() {
+    let media = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets");
+    let content = VehicleContent::load(&media, "Muldraugh, KY");
+    let mut rng = Rng::new(9413);
+    let mut bins = [0; 3];
+    for _ in 0..100_000 {
+        let (model, _, _, special) = content.story_model("police", &mut rng).unwrap();
+        assert!(special && matches!(model.as_str(), "Base.PickUpVanLightsPolice"
+            | "Base.CarLightsPolice" | "Base.VanSeats_Prison"));
+        let (_, _, quality, special) = content.story_model("good", &mut rng).unwrap();
+        if !special { assert_eq!(quality, 1.1); }
+        bins[0] += usize::from(special);
+        bins[1] += usize::from(content.story_model("bad", &mut rng).unwrap().3);
+        bins[2] += usize::from(content.story_model("junkyard", &mut rng).unwrap().0.contains("Burnt"));
+    }
+    eprintln!("story good-special bad-special junkyard-burnt {bins:?}/100000");
+    assert!((4500..5500).contains(&bins[0]));
+    assert!((800..1200).contains(&bins[1]));
+    assert!((38500..41500).contains(&bins[2]));
 }

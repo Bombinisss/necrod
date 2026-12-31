@@ -223,6 +223,7 @@ impl Game {
         hearth_items(&mut hearths, rng, &mut items);
         let mut edits = Vec::new();
         let mut offsets = HashMap::new();
+        let mut fills = HashMap::new();
         for ((x, y, z), name, survivor_drop) in items
             .into_iter()
             .map(|(at, name)| (at, name, false))
@@ -254,7 +255,9 @@ impl Game {
             } else {
                 item
             };
-            let item = self.inventory.fill_story_bag(item, pos);
+            if item.bag().is_some() {
+                fills.insert(uid, nec_game::inventory::SceneBag::Ground(pos));
+            }
             let mut offset = || {
                 if household {
                     0.5 + rng.below(500) as f32 / 1000.
@@ -317,12 +320,11 @@ impl Game {
             return self.finish_story_bodies(id, marker, &decision);
         }
         let edits = self
-            .commit_topology_records(
+            .commit_cache_topology(
                 fixtures.squares.into_iter().collect(),
-                &[],
                 records,
-                None,
-                |inventory, records, _| {
+                |inventory, mut records, pick| {
+                    inventory.fill_scene_bags(&mut edits, &fills, &mut records, pick)?;
                     inventory.commit_household_storage(
                         &storage_sites,
                         refill,
@@ -330,6 +332,7 @@ impl Game {
                         edits,
                         records,
                         &offsets,
+                        pick,
                     )
                 },
             )

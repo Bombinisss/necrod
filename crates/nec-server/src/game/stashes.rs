@@ -370,8 +370,7 @@ impl Game {
             .copied()
             .filter(|&(x, y, _, _)| Some((x.div_euclid(64), y.div_euclid(64))) != last)
             .collect();
-        self.inventory
-            .explore_map_storage(&earlier)
+        self.explore_storage_with_cars(&earlier)
             .map_err(|e| io::Error::other(format!("stash earlier cells: {e:?}")))?;
         Ok(sites.into_iter().collect())
     }
@@ -617,12 +616,10 @@ impl Game {
                         .map_err(|_| "stash save failed")?;
                     return Ok(None);
                 }
-                game.commit_topology_records(
+                game.commit_cache_topology(
                     placed.squares.into_iter().collect(),
-                    &[],
                     writes,
-                    None,
-                    |inventory, records, _| {
+                    |inventory, records, pick| {
                         inventory.commit_stash_storage(
                             &sites,
                             &tables,
@@ -630,6 +627,7 @@ impl Game {
                             edits,
                             records,
                             &offsets,
+                            pick,
                         )
                     },
                 )

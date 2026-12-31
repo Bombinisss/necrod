@@ -16,9 +16,7 @@ pub(super) struct Roads {
     ranches: Vec<[i32; 4]>,
     regions: Vec<([i32;4],String)>,
     professions: HashMap<String,Vec<String>>,
-    carpenters: HashMap<String, Vec<String>>,
-    patrol_vans: HashMap<String, Vec<String>>,
-    patrols: HashMap<String, Vec<String>>,
+    swaps: HashMap<String, HashMap<String, Vec<String>>>,
     smashed: HashMap<String, HashMap<String, String>>,
 }
 
@@ -34,6 +32,9 @@ pub struct StoryCar {
     /// BaseVehicle.setSmashed only replaces a vehicle when the face has a mapping.
     pub smashed: bool,
     pub zone_quality: Option<f32>,
+    pub special: bool,
+    /// A regional substitution must precede the face-specific wreck lookup.
+    pub pending_face: Option<usize>,
     pub spawn: Spawn,
     pub skin: i32,
     pub rotation: [f32; 4],

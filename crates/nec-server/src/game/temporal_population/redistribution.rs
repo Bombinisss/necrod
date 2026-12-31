@@ -50,9 +50,9 @@ fn outside_relevance(connections: &[Connection], x: f32, y: f32) -> bool {
 
 impl Game {
     pub(super) fn redistribute_zombie_population(&mut self, population: &nec_game::population::Population) {
-        let stock = matches!(self.sandbox.zombies, ZombiePopulation::Stock { .. });
-        let hours = self.sandbox.population_timing.redistribute_hours;
-        if hours == 0.0 || self.sandbox.zombies.multiplier() == 0.0 || self.map.is_none() {
+        let stock = matches!(self.population_config().zombies, ZombiePopulation::Stock { .. });
+        let hours = self.population_config().population_timing.redistribute_hours;
+        if hours == 0.0 || self.population_config().zombies.multiplier() == 0.0 || self.map.is_none() {
             return;
         }
         let history = &self.population_history;

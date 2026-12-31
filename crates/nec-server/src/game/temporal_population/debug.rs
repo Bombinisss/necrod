@@ -111,7 +111,7 @@ impl Game {
                 for (i, intensity) in intensities.into_iter().enumerate() {
                     let chunk = chunk_at(cell, i as u16);
                     let initial = Population::target_count_with_terrain(
-                        &self.sandbox,
+                        self.population_config(),
                         self.zombie_seed,
                         self.population_terrain_seed(),
                         chunk,
@@ -224,7 +224,7 @@ impl Game {
             }
             5 => {
                 row.last_respawn = self.world_age;
-                row.debug_respawn = self.sandbox.population_timing.respawn_hours > 0.;
+                row.debug_respawn = self.population_config().population_timing.respawn_hours > 0.;
             }
             _ => return Ok(()),
         }

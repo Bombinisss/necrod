@@ -89,6 +89,17 @@ impl ConnectionDetailsBody {
         role: RoleWire<'_>, global_objects: &[u8], mods: &[String], season: &ErosionSeason,
         erosion_time: [i32; 4], clock: crate::join::GameClock,
     ) -> Vec<u8> {
+        self.encode_with_season_and_preset(
+            public_options, sandbox_options, role, global_objects, mods, season,
+            erosion_time, clock, "",
+        )
+    }
+
+    pub fn encode_with_season_and_preset(
+        &self, public_options: &[(&str, &str)], sandbox_options: &[(&str, &str)],
+        role: RoleWire<'_>, global_objects: &[u8], mods: &[String], season: &ErosionSeason,
+        erosion_time: [i32; 4], clock: crate::join::GameClock, preset: &str,
+    ) -> Vec<u8> {
         let mut out = Vec::with_capacity(1024);
 
         // 1  isCoopHost
@@ -123,7 +134,7 @@ impl ConnectionDetailsBody {
             put_utf(&mut out, value);
         }
         // 17  SandboxOptions.save
-        write_sandbox_options(&mut out, sandbox_options, "");
+        write_sandbox_options(&mut out, sandbox_options, preset);
         // 18  GameTime
         encode_game_time(&mut out, clock);
         // 19  ErosionConfig.save

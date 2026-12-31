@@ -108,7 +108,9 @@ impl Game {
         if let Some(next) = &updated {
             writes.push(next.write());
         }
+        self.stage_visited(&mut writes);
         self.inventory.store_mut().commit(&writes)?;
+        self.visited_saved();
         if let Some(next) = updated {
             self.reanimations = next;
         }

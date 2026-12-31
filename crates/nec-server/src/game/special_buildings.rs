@@ -211,7 +211,7 @@ impl Game {
             .filter(|&(x, y, _, _)| Some((x.div_euclid(64), y.div_euclid(64))) != last)
             .collect();
         let err = |e| io::Error::other(format!("RBOther storage: {e:?}"));
-        self.inventory.explore_map_storage(&earlier).map_err(err)?;
+        self.explore_storage_with_cars(&earlier).map_err(err)?;
         let paper = self
             .inventory
             .catalog()

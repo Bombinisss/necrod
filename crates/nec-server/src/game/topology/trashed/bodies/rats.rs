@@ -350,8 +350,7 @@ impl Game {
             .copied()
             .filter(|&(x, y, z, _)| Some(super::super::storage::cell((x, y, z))) != last)
             .collect();
-        self.inventory
-            .explore_map_storage(&earlier)
+        self.explore_storage_with_cars(&earlier)
             .map_err(|e| io::Error::other(format!("{e:?}")))?;
         for (x, y, z, index) in sites {
             let slots = match self.inventory.object_containers(x, y, z, index) {

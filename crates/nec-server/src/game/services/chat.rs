@@ -244,27 +244,26 @@ impl Game {
             .options
             .value("ChatStreams")
             .split(',')
-            .any(|opt| opt.trim() == stream)
+            // ChatUtility removes double quotes but treats spaces as literal.
+            .any(|opt| opt.chars().filter(|&c| c != '"').eq(stream.chars()))
     }
 
     fn desired_chats(&self, id: i16) -> BTreeMap<i32, i32> {
         let mut desired = BTreeMap::new();
         for chat in STOCK_ORDER {
-            if self.chat_enabled(type_id(chat))
-                && (chat != ADMIN || self.has_capability(id, "AdminChat"))
-            {
+            // ChatServer.addDefaultChats joins even disabled channels. Options
+            // gate sending, whereas roles and group membership gate joining.
+            if chat != ADMIN || self.has_capability(id, "AdminChat") {
                 desired.insert(chat, type_id(chat));
             }
         }
-        if self.chat_enabled(1) {
-            for (&(left, right), &chat) in &self.services.chat.private {
-                if left == id || right == id {
-                    desired.insert(chat, 1);
-                }
+        for (&(left, right), &chat) in &self.services.chat.private {
+            if left == id || right == id {
+                desired.insert(chat, 1);
             }
         }
         for ((ty, name), chat) in &self.services.chat.groups {
-            if self.chat_enabled(*ty) && self.group_chat_member(id, *ty, name) {
+            if self.group_chat_member(id, *ty, name) {
                 desired.insert(*chat, *ty);
             }
         }
@@ -468,8 +467,10 @@ impl Game {
         if !self.chat_enabled(ty)
             || canonical(&player) != canonical(&author)
             || !valid_text(&text, 4096)
-            || text.encode_utf16().count()
-                > self.services.options.int("ChatMessageCharacterLimit") as usize
+            // ISChat creates its text box with the configured limit once.
+            // A live edit does not shrink existing boxes. Retain the stock
+            // upper bound and the independent byte bound for incoming text.
+            || text.encode_utf16().count() > 1024
         {
             return None;
         }
@@ -478,19 +479,18 @@ impl Game {
             return None;
         }
         read.finish().ok()?;
-        let (filtered, blocked) = self
-            .services
-            .options
-            .words
-            .filter(&text, self.services.options.value("BadWordReplacement"));
-        let text = if blocked {
-            self.apply_word_policy(id, &player, filtered)?
+        let options = &self.services.options;
+        let filtered = options.words.filter(&text, options.value("BadWordReplacement"));
+        let disconnect = if filtered.is_some() {
+            self.apply_word_policy(id, &player, &text)?
         } else {
-            text
+            None
         };
+        let message = filtered.as_deref().unwrap_or(&text);
         let mut body = chat.to_be_bytes().to_vec();
         put_utf(&mut body, &player);
-        put_utf(&mut body, &text);
+        // Never wrap a signed short or send the original on replacement overflow.
+        put_utf(&mut body, if message.len() <= i16::MAX as usize { message } else { "[HIDDEN]" });
         if ty == 0 {
             body.push(0);
         }
@@ -511,6 +511,11 @@ impl Game {
                 body.clone(),
             );
         }
+        // A kick/ban still delivers the censored chat to the original recipients.
+        if let Some(policy) = disconnect {
+            self.queue_service_disconnect(id, policy, "UI_ValidationFailed");
+            self.session_gone(id);
+        }
         Some(())
     }
 
@@ -529,40 +534,48 @@ impl Game {
         (a - x).powi(2) + (b - y).powi(2) + (az - bz).powi(2) < range * range
     }
 
-    fn apply_word_policy(&mut self, id: i16, username: &str, text: String) -> Option<String> {
+    fn apply_word_policy(
+        &mut self,
+        id: i16,
+        username: &str,
+        original: &str,
+    ) -> Option<Option<&'static str>> {
+        const ISSUER: &str = "BadWordPolicy";
         let key = canonical(username);
-        let reason = "BadWordPolicy";
+        let policy = self.services.options.int(ISSUER);
+        let now = self.now_ms();
+        let (kind, disconnect) = match policy {
+            1 if !self.has_capability(id, "CantBeBannedByAnticheat") => {
+                ("Banned", Some("UI_Policy_Ban"))
+            }
+            2 if !self.has_capability(id, "CantBeKickedByAnticheat") => {
+                ("Kicked", Some("UI_Policy_Kick"))
+            }
+            3 if self.services.online.get_mut(&id)?.validation.should_log(now) => {
+                ("SuspiciousActivity", None)
+            }
+            _ => return Some(None),
+        };
         let mut next = self.services.accounts.clone();
-        match self.services.options.int("BadWordPolicy") {
-            1 => {
-                next.ban_account(
-                    key.clone(),
-                    Ban {
-                        username: username.to_owned(),
-                        reason: reason.to_owned(),
-                    },
-                );
-                next.log(&key, "Banned", reason, "server", 1);
-                self.commit_accounts(next).ok()?;
-                self.kick_service_player(id, reason);
-                None
-            }
-            2 => {
-                let account = next.users.get_mut(&key)?;
+        next.log(&key, kind, original, ISSUER, 1);
+        // AntiCheat.doBanUser delegates the account change to BanSystem,
+        // which separately checks user-ban immunity and records its own row.
+        let ban = policy == 1 && !self.has_capability(id, "CantBeBannedByUser");
+        if ban {
+            next.ban_account(key.clone(), Ban {
+                username: username.to_owned(),
+                reason: ISSUER.to_owned(),
+            });
+            next.log(&key, "Banned", ISSUER, "System", 1);
+        } else if policy == 2 {
+            if let Some(account) = next.users.get_mut(&key) {
                 account.kicks = account.kicks.saturating_add(1);
-                next.log(&key, "Kicked", reason, "server", 1);
-                self.commit_accounts(next).ok()?;
-                self.kick_service_player(id, reason);
-                None
-            }
-            policy => {
-                next.log(&key, "AdminLog", reason, "server", 1);
-                self.commit_accounts(next).ok()?;
-                if policy == 4 {
-                    self.services.online.get_mut(&id)?.muted = true;
-                }
-                Some(text)
             }
         }
+        self.commit_accounts(next).ok()?;
+        if ban {
+            self.append_server_log("admin.log", &format!("System banned user {username}{ISSUER}"));
+        }
+        Some(disconnect)
     }
 }

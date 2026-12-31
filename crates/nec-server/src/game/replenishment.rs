@@ -181,9 +181,7 @@ impl Game {
             return Ok(());
         }
         self.sample_carried_food_clock();
-        let rows = self
-            .inventory
-            .explore_map_storage(&sites)
+        let rows = self.explore_storage_with_cars(&sites)
             .map_err(|e| io::Error::other(format!("loading chunk storage: {e:?}")))?;
         for (site, slots) in rows {
             let (pos, sprite, room, legacy, existing) = details[&site];
@@ -593,16 +591,18 @@ impl Game {
                 allowed.insert((x, y));
             }
         }
-        let changes = self
-            .inventory
-            .replenish_chunk(
+        let age = self.world_age as i32;
+        let changes = self.with_loot_cars(|inv, pick, _| {
+            inv.replenish_with_cars(
                 wx,
                 wy,
                 hour,
                 rules.max_items,
-                (self.world_age as i32, &rooms),
+                (age, &rooms),
                 |x, y| allowed.contains(&(x, y)),
+                pick,
             )
+        })
             .map_err(|e| io::Error::other(format!("{e:?}")))?;
         for (id, new) in changes {
             self.update_storage_overlay(&id, new.len() as isize);

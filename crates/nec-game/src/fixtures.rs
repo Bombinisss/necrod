@@ -199,6 +199,7 @@ pub const FURNITURE: [(&str, &[(&str, &str)]); 3] = [
 pub fn content() -> ItemContent {
     let tile = |properties: &[(&str, &str)]| nec_world::MoveableTile {
         grid: None,
+        grid_size: None,
         properties: properties
             .iter()
             .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
@@ -282,6 +283,7 @@ impl WorldView for FakeMap {
                 ..Default::default()
             }),
             FRIDGE => Some(TileContainers {
+                is_fridge: true,
                 is_trash_can: false,
                 primary: Some("fridge".into()),
                 primary_capacity: Some(25),
@@ -327,10 +329,21 @@ struct Counting {
     #[cfg(test)]
     scheduled: Rc<Cell<usize>>,
     fail_next_commit: Rc<Cell<bool>>,
+    failure_key: Option<Key>,
     meta_read_failure: Option<(&'static str, Rc<Cell<bool>>)>,
 }
 
 pub fn store_with_failure_injection(store: Box<dyn Store>) -> (Box<dyn Store>, impl Fn()) {
+    failure_store(store, None)
+}
+
+/// Arm the next commit touching this key. An unrelated world tick or
+/// background snapshot must not consume a gameplay test's injected fault.
+pub fn store_with_commit_failure_on(store: Box<dyn Store>, key: Key) -> (Box<dyn Store>, impl Fn()) {
+    failure_store(store, Some(key))
+}
+
+fn failure_store(store: Box<dyn Store>, failure_key: Option<Key>) -> (Box<dyn Store>, impl Fn()) {
     let fail_next_commit = Rc::new(Cell::new(false));
     let counting = Counting {
         inner: store,
@@ -338,6 +351,7 @@ pub fn store_with_failure_injection(store: Box<dyn Store>) -> (Box<dyn Store>, i
         #[cfg(test)]
         scheduled: Rc::default(),
         fail_next_commit: fail_next_commit.clone(),
+        failure_key,
         meta_read_failure: None,
     };
     (Box::new(counting), move || fail_next_commit.set(true))
@@ -354,6 +368,7 @@ pub fn store_with_meta_read_failure(
         #[cfg(test)]
         scheduled: Rc::default(),
         fail_next_commit: Rc::new(Cell::new(false)),
+        failure_key: None,
         meta_read_failure: Some((name, fail_read.clone())),
     };
     (Box::new(counting), move |fail| fail_read.set(fail))
@@ -368,6 +383,23 @@ impl Counting {
 }
 
 #[test]
+fn keyed_commit_fault_ignores_other_writes_then_rejects_one_whole_batch() {
+    let square = Key::Meta("square".into());
+    let other = Key::Meta("other".into());
+    let (mut store, fail) = store_with_commit_failure_on(Box::new(MemoryStore::new()), square.clone());
+    fail();
+    store.schedule_snapshot(vec![StoreWrite::put(other.clone(), vec![1])]).unwrap();
+    store.commit(&[StoreWrite::put(other.clone(), vec![2])]).unwrap();
+    let linked = [StoreWrite::put(other.clone(), vec![3]), StoreWrite::put(square.clone(), vec![4])];
+    assert!(store.commit(&linked).is_err());
+    assert_eq!(store.get(&other), Some(vec![2]));
+    assert_eq!(store.get(&square), None);
+    store.commit(&linked).unwrap();
+    assert_eq!(store.get(&other), Some(vec![3]));
+    assert_eq!(store.get(&square), Some(vec![4]));
+}
+
+#[test]
 fn live_inventory_forwards_periodic_snapshots_without_converting_them_to_commits() {
     let data = crate::GameData::load(&crate::find_media_dir().unwrap(), "Muldraugh, KY").unwrap();
     let scheduled = Rc::new(Cell::new(0));
@@ -376,6 +408,7 @@ fn live_inventory_forwards_periodic_snapshots_without_converting_them_to_commits
         writes: Rc::default(),
         scheduled: scheduled.clone(),
         fail_next_commit: Rc::default(),
+        failure_key: None,
         meta_read_failure: None,
     };
     let mut inventory = data.inventory(Box::new(store), 42);
@@ -403,7 +436,7 @@ impl Store for Counting {
     }
 
     fn schedule_snapshot(&mut self, writes: Vec<StoreWrite>) -> io::Result<()> {
-        if self.fail_next_commit.replace(false) {
+        if self.failure_key.is_none() && self.fail_next_commit.replace(false) {
             return Err(io::Error::other("test store commit failed"));
         }
         self.inner.schedule_snapshot(writes)?;
@@ -421,7 +454,10 @@ impl Store for Counting {
     }
 
     fn commit(&mut self, batch: &[StoreWrite]) -> io::Result<()> {
-        if self.fail_next_commit.replace(false) {
+        if self.fail_next_commit.get()
+            && self.failure_key.as_ref().is_none_or(|key| batch.iter().any(|write| &write.key == key))
+        {
+            self.fail_next_commit.set(false);
             return Err(io::Error::other("test store commit failed"));
         }
         self.inner.commit(batch)?;
@@ -557,6 +593,7 @@ impl World {
             #[cfg(test)]
             scheduled: Rc::default(),
             fail_next_commit: fail_next_commit.clone(),
+            failure_key: None,
             meta_read_failure: None,
         };
         let mut inventory = Inventory::new(

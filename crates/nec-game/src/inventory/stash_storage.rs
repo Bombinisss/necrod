@@ -31,6 +31,7 @@ impl Inventory {
         edits: Vec<ItemEdit>,
         records: Vec<StoreWrite>,
         offsets: &HashMap<i32, (f32, f32, f32)>,
+        pick: &mut CarPicker<'_>,
     ) -> Result<Vec<ItemEdit>, Reject> {
         self.commit_cache_storage(
             sites,
@@ -40,6 +41,7 @@ impl Inventory {
             records,
             offsets,
             FillMode::Stash,
+            pick,
         )
     }
 
@@ -48,6 +50,7 @@ impl Inventory {
         sites: &[ObjectAt],
         table: &str,
         records: Vec<StoreWrite>,
+        pick: &mut CarPicker<'_>,
     ) -> Result<Vec<ItemEdit>, Reject> {
         self.commit_cache_storage(
             sites,
@@ -57,6 +60,7 @@ impl Inventory {
             records,
             &HashMap::new(),
             FillMode::Safehouse,
+            pick,
         )
     }
 
@@ -70,6 +74,7 @@ impl Inventory {
         edits: Vec<ItemEdit>,
         records: Vec<StoreWrite>,
         offsets: &HashMap<i32, (f32, f32, f32)>,
+        pick: &mut CarPicker<'_>,
     ) -> Result<Vec<ItemEdit>, Reject> {
         self.commit_cache_storage(
             sites,
@@ -79,6 +84,7 @@ impl Inventory {
             records,
             offsets,
             FillMode::Replace,
+            pick,
         )
     }
 
@@ -91,6 +97,7 @@ impl Inventory {
         mut records: Vec<StoreWrite>,
         offsets: &HashMap<i32, (f32, f32, f32)>,
         mode: FillMode,
+        pick: &mut CarPicker<'_>,
     ) -> Result<Vec<ItemEdit>, Reject> {
         if edits
             .iter()
@@ -146,6 +153,11 @@ impl Inventory {
                 explored.push(container.clone());
             }
             let before = data.items.len();
+            // Only the last matching replacement survives. Earlier draws
+            // still advance the other loot rolls without reserving cars.
+            let last = tables
+                .iter()
+                .rposition(|t| self.loot.has_exact_container(t, kind));
             for (index, table) in tables.iter().enumerate() {
                 if !self.loot.has_exact_container(table, kind) {
                     continue;
@@ -153,6 +165,7 @@ impl Inventory {
                 if !keep {
                     data.items.clear();
                 }
+                let mut discard = |_: &mut Rng, _: bool| Ok(None);
                 // Each cache draw is independent of ordinary loot and replenishment.
                 self.fill_from(
                     &mut data,
@@ -160,6 +173,11 @@ impl Inventory {
                     -1 - index as i32,
                     &mut batch,
                     Some(table),
+                    if keep || last == Some(index) {
+                        pick
+                    } else {
+                        &mut discard
+                    },
                 )?;
             }
             edits.extend(data.items.into_iter().skip(before).map(|item| ItemEdit {
@@ -191,10 +209,17 @@ impl Inventory {
                     data.items.clear();
                     data.explored = true;
                 }
-                self.fill_from(&mut data, at, -1 - index as i32, &mut batch, Some(table))?;
+                self.fill_from(
+                    &mut data,
+                    at,
+                    -1 - index as i32,
+                    &mut batch,
+                    Some(table),
+                    pick,
+                )?;
             }
             if !data.explored && !fixture.fill_on_open {
-                self.fill(&mut data, at, 0, &mut batch)?;
+                self.fill_from(&mut data, at, 0, &mut batch, None, pick)?;
                 data.explored = true;
             }
             let key = store_key(&TopKey::Built {
@@ -203,12 +228,19 @@ impl Inventory {
             records.push(StoreWrite::put(key, data.encode()));
         }
         records.extend(batch.keys.writes);
+        records.extend(batch.car_writes);
         records.extend(batch.maps);
         records.extend(batch.media);
         let previous = std::mem::replace(&mut self.id_rng, batch.rng);
-        let result = self.commit_storage_edits(true, &edits, records, None, &explored, |id| {
-            offsets.get(&id).copied().unwrap_or_default()
-        });
+        let result = self.commit_storage_with_gloves(
+            true,
+            &edits,
+            records,
+            None,
+            &explored,
+            batch.gloves,
+            |id| offsets.get(&id).copied().unwrap_or_default(),
+        );
         if result.is_err() {
             self.id_rng = previous;
         } else {
@@ -249,6 +281,7 @@ mod tests {
                     vec![],
                     vec![],
                     &HashMap::new(),
+                    &mut |_, _| Ok(None),
                 )
                 .unwrap();
             let pen = edits.iter().find_map(|e| e.insert.clone()).unwrap();
@@ -280,7 +313,9 @@ mod tests {
                 assert_eq!(expected.len(), 1);
             }
             let edits = inv
-                .commit_safehouse_storage(&[site], "SafehouseLoot", Vec::new())
+                .commit_safehouse_storage(&[site], "SafehouseLoot", Vec::new(), &mut |_, _| {
+                    Ok(None)
+                })
                 .unwrap();
             assert_eq!(edits.len(), 1);
             let pen = edits[0].insert.clone().unwrap();
@@ -320,8 +355,16 @@ mod tests {
             &mut inv.loot_batch(),
         )
         .unwrap();
-        inv.commit_stash_storage(&[], &[table], &[fixture], vec![], vec![], &HashMap::new())
-            .unwrap();
+        inv.commit_stash_storage(
+            &[],
+            &[table],
+            &[fixture],
+            vec![],
+            vec![],
+            &HashMap::new(),
+            &mut |_, _| Ok(None),
+        )
+        .unwrap();
         let bytes = inv
             .store
             .get(&store_key(&TopKey::Built { durable: 1 }))
@@ -361,8 +404,15 @@ mod tests {
                         .unwrap();
                     ordinary += control.items.len();
                     let mut batch = inv.loot_batch();
-                    inv.fill_from(&mut row, at, -1, &mut batch, Some("GunCache1"))
-                        .unwrap();
+                    inv.fill_from(
+                        &mut row,
+                        at,
+                        -1,
+                        &mut batch,
+                        Some("GunCache1"),
+                        &mut |_, _| Ok(None),
+                    )
+                    .unwrap();
                     let before = row.items.clone();
                     cache += before.len();
                     inv.fill(&mut row, at, 0, &mut batch).unwrap();
@@ -410,6 +460,7 @@ mod tests {
                     vec![],
                     vec![],
                     &HashMap::new(),
+                    &mut |_, _| Ok(None),
                 )
                 .unwrap();
             assert_eq!(
@@ -428,7 +479,15 @@ mod tests {
             assert_eq!(after[1].1[0].items, untouched.items);
             let mut fresh = data.inventory(Box::new(nec_persist::MemoryStore::new()), 55);
             fresh
-                .commit_stash_storage(&[site], &["cache"], &[], vec![], vec![], &HashMap::new())
+                .commit_stash_storage(
+                    &[site],
+                    &["cache"],
+                    &[],
+                    vec![],
+                    vec![],
+                    &HashMap::new(),
+                    &mut |_, _| Ok(None),
+                )
                 .unwrap();
             let pre = fresh
                 .object_containers(site.0, site.1, site.2, site.3)

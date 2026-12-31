@@ -1805,9 +1805,18 @@ mod tests {
             game.prepare_map_troughs(wx, 1283, &data.world.chunk(wx, 1283).unwrap()).unwrap();
         }
         assert_eq!(game.animal_fixtures.troughs[&(10615, 10269, 0)].0.water, 0.);
-        for (x, y, expected) in [(10615, 10269, empty), (10616, 10270, dry)] {
+        for (x, y, mut expected) in [(10615, 10269, empty), (10616, 10270, dry)] {
             assert_eq!(game.inventory.store().get(&key(x, y)), Some(expected.encode()));
+            // Opening mapped storage initializes both food clocks on legacy hay.
+            // Keep the entire item comparison, including the original ID and age.
+            for item in &mut expected.items {
+                let mut food = item.food().unwrap();
+                food.last_aged = game.world_age as f32;
+                food.last_frozen_update = Some(game.world_age as f32);
+                *item = item.with_food(&food).unwrap();
+            }
             assert_eq!(game.inventory.object_containers(x, y, 0, 1).unwrap()[0].items, expected.items);
+            assert_eq!(game.inventory.store().get(&key(x, y)), Some(expected.encode()));
         }
     }
 

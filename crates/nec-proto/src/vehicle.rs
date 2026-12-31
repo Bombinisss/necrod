@@ -227,6 +227,7 @@ pub struct Full<'a> {
     pub loudness: i32,
     pub quality: i32,
     pub key_id: i32,
+    pub key_spawned: bool,
     pub headlights: bool,
     pub horn: bool,
     pub reversing: bool,
@@ -291,7 +292,7 @@ impl Full<'_> {
         put_i32(&mut out, self.quality);
         put_i32(&mut out, self.key_id);
         out.extend_from_slice(&[
-            1,
+            self.key_spawned.into(),
             self.headlights.into(),
             1,
             self.horn.into(),

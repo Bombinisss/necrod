@@ -1,7 +1,5 @@
-//! Dedicated AddVehicleCommand. Command cars have an ignition key rather
-//! than the spare seeded in a parked vehicle's glove compartment.
+//! Dedicated AddVehicleCommand repairs the car and sets its current key.
 use super::{sample, Game, Spawn, VehicleRules};
-use nec_proto::{item::ItemRecord, tails::KeyTail};
 
 const USAGE: &str = "Usage: /addvehicle script [username or x,y,z]";
 const INVALID: &str =
@@ -108,6 +106,11 @@ impl Game {
         let mut rng = nec_game::loot::Rng::new(
             self.zombie_seed ^ (id as u64).wrapping_mul(0x9e3779b97f4a7c15),
         );
+        let mut writes = Vec::new();
+        // AddVehicleCommand assigns the requested square, not the offset center.
+        let Ok(script) = self.spawn_script(&content, script, (x, y), &mut rng, &mut writes) else {
+            return Some("Could not save vehicle.".into());
+        };
         let mut saved = sample(
             &spawn,
             id,
@@ -120,29 +123,35 @@ impl Game {
             Some(&mut rng),
         );
         saved.engine_quality = 100;
-        let Some(registry) = self.inventory.catalog().lookup("Base.CarKey") else {
+        // Stock addToWorld rolls locks and tries a normal key before the
+        // command sets its own current key, repairs and unlocks only the driver.
+        super::fire_crew::zone_car::create_locks(&mut saved, script, self.vehicles.rules, &mut rng);
+        let mut scene = crate::game::outdoor::Outdoor::default();
+        scene.level = z as i8;
+        if self.scene_car_cargo(&mut saved, script, None, None, false, 0, 70,
+            &mut scene, &mut rng, &mut writes).is_err()
+        {
+            return Some("Could not save vehicle.".into());
+        }
+        let Ok(key) = self.create_vehicle_key(&saved) else {
             return Some(INVALID.into());
         };
-        saved.ignition = Some(
-            ItemRecord::fresh_key(
-                registry,
-                self.inventory.allocate_container_id(),
-                KeyTail {
-                    key_id: saved.key_id,
-                    number_of_key: 0,
-                },
-            )
-            .into_bytes(),
-        );
-        let mut writes = Vec::new();
-        if self.initial_vehicle_cargo(&mut saved, script, &mut rng, false, &mut writes).is_err() {
-            return Some("Could not save vehicle.".into());
+        saved.ignition = Some(key.into_bytes());
+        for part in saved.parts.values_mut() {
+            part.lock_broken = false;
+        }
+        if let Some(door) = script.passengers.first()
+            .and_then(|seat| script.passenger_access.get(seat))
+            .and_then(|access| access.door.as_ref())
+            .and_then(|name| saved.parts.get_mut(name))
+        {
+            door.door_locked = false;
         }
         let Ok(write) = saved.write() else {
             return Some(INVALID.into());
         };
         writes.push(write);
-        if self.inventory.apply_item_edits(&[], writes).is_err() {
+        if scene.commit_vehicle(self, writes).is_err() {
             return Some("Could not save vehicle.".into());
         }
         // The script and runtime ID were checked before the durable write.

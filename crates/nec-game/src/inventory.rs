@@ -36,9 +36,12 @@ mod animal_weight;
 mod floor_incubation;
 mod food_aging;
 
-pub use food_aging::{food_rot_multiplier, sample_ambient_freezing};
+pub use food_aging::{food_rot_multiplier, rotten_food_due, sample_ambient_freezing};
 mod annotated_maps;
 mod spawned_loot;
+pub use spawned_loot::{CargoKeys, SceneBag};
+mod car_keys;
+pub use car_keys::{CarPicker, LootCar};
 mod stash_storage;
 pub use stash_storage::StashFixture;
 mod replenishment;
@@ -110,6 +113,18 @@ pub trait WorldView {
     /// room it is in. `None` when no map data covers the square.
     fn square(&self, x: i32, y: i32, z: i32) -> Option<SquareView>;
     fn tile_containers(&self, sprite: i32) -> Option<TileContainers>;
+    /// IsoChunk marks every lower square under a rain blocker above ground.
+    fn authored_roof_above(&self, [x, y, z]: [i32; 3]) -> bool {
+        let Some(map) = self.authored_map() else { return false };
+        if z >= 31 { return false; }
+        map.chunk(x.div_euclid(8), y.div_euclid(8)).is_some_and(|chunk| {
+            chunk.squares.iter().any(|sq| {
+                sq.x == x.rem_euclid(8) as u8 && sq.y == y.rem_euclid(8) as u8
+                    && sq.z > z.max(0)
+                    && sq.sprites.iter().any(|&sprite| map.tiles().blocks_rain(sprite))
+            })
+        })
+    }
     /// What an object drawn with this sprite is, if it is a door or a window
     /// (`M4-PERSISTENCE.md` 6f).
     fn object_class(&self, _sprite: i32) -> Option<nec_world::ObjectClass> {
@@ -1306,6 +1321,13 @@ enum TopVal {
     Square(Vec<FloorItem>),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BuiltFoodKind {
+    Ambient,
+    Fridge,
+    Freezer,
+}
+
 #[derive(Clone, Copy)]
 struct ColdAppliance {
     site: ApplianceSite,
@@ -1325,10 +1347,8 @@ struct GeneratorPowerChange<'a> {
 
 impl ColdAppliance {
     fn storage(self, food_epoch: Option<u64>, generator: GeneratorProof) -> Option<FoodStorage> {
-        if !self.grid_eligible && !generator.powered {
-            return None;
-        }
         let appliance = food_aging::Appliance {
+            grid_eligible: self.grid_eligible,
             site: self.site,
             food_epoch: food_epoch?,
             generator,
@@ -1562,6 +1582,7 @@ pub struct Inventory {
     tops: HashMap<TopKey, TopVal>,
     /// Which containers an object has, found once from the map.
     object_containers: HashMap<ObjectAt, Vec<(String, i32)>>,
+    fridge_sprites: HashSet<i32>,
     composters: std::collections::BTreeSet<ObjectAt>,
     built_composters: std::collections::BTreeMap<(i32, i32, i32), usize>,
     burnt_map_objects: HashSet<ObjectAt>,
@@ -1570,7 +1591,6 @@ pub struct Inventory {
     built: HashMap<(i32, i32, i32), Vec<BuiltContainer>>,
     // Locate active wet containers without scanning the entire construction map.
     built_storage: HashMap<i32, ((i32, i32, i32), usize)>,
-    built_appliances: HashMap<i32, ((i32, i32, i32), usize)>,
     known_ids: HashSet<i32>,
     /// Stock item infection reduction is runtime-only and is lost when the item reloads.
     item_infection_power: HashMap<i32, f32>,
@@ -1647,6 +1667,7 @@ impl Inventory {
             ground_enabled: true,
             tops: HashMap::new(),
             object_containers: HashMap::new(),
+            fridge_sprites: HashSet::new(),
             composters: Default::default(),
             built_composters: Default::default(),
             burnt_map_objects: HashSet::new(),
@@ -1654,7 +1675,6 @@ impl Inventory {
             vehicles: HashMap::new(),
             built: HashMap::new(),
             built_storage: HashMap::new(),
-            built_appliances: HashMap::new(),
             known_ids: HashSet::new(),
             item_infection_power: HashMap::new(),
             item_runtime_weight: HashMap::new(),
@@ -1708,7 +1728,6 @@ impl Inventory {
         if let Some(previous) = self.built.get(&at) {
             for row in previous {
                 self.built_storage.remove(&row.durable);
-                self.built_appliances.remove(&row.durable);
             }
         }
         for (index, row) in rows.iter().enumerate() {
@@ -1718,12 +1737,8 @@ impl Inventory {
             if row.container.as_ref().is_some_and(|(kind, _)| kind == "composter") {
                 self.built_composters.insert(at, index);
             }
-            if row
-                .container
-                .as_ref()
-                .is_some_and(|(kind, _)| matches!(kind.as_str(), "campfire" | "barbecue" | "freezer"))
-            {
-                self.built_appliances.insert(row.durable, (at, index));
+            if row.container.is_some() && self.world.tile_containers(row.sprite).is_some_and(|t| t.is_fridge) {
+                self.fridge_sprites.insert(row.sprite);
             }
         }
         if rows.is_empty() {
@@ -2305,11 +2320,12 @@ impl Inventory {
         let loading: Vec<_> = chunks.difference(&self.appliance_chunks).copied().collect();
         if !loading.is_empty() {
             let built: Vec<_> = self
-                .built_appliances
+                .built_storage
                 .iter()
                 .filter_map(|(&durable, &((x, y, _), _))| {
                     let chunk = (x.div_euclid(8), y.div_euclid(8));
-                    (chunks.contains(&chunk) && !self.appliance_chunks.contains(&chunk))
+                    (chunks.contains(&chunk) && !self.appliance_chunks.contains(&chunk)
+                        && self.built_food_kind(durable).is_some())
                         .then_some(TopKey::Built { durable })
                 })
                 .collect();
@@ -2370,7 +2386,7 @@ impl Inventory {
             self.appliance_chunks.insert((wx, wy));
         }
         self.appliance_chunks.retain(|chunk| chunks.contains(chunk));
-        let built_appliances = &self.built_appliances;
+        let built_storage = &self.built_storage;
         self.appliance_queue.retain(|key, _| {
             self.tops.contains_key(key)
                 && match key {
@@ -2378,7 +2394,7 @@ impl Inventory {
                         chunks.contains(&(x.div_euclid(8), y.div_euclid(8)))
                     }
                     TopKey::Player(player) => self.players.contains_key(player),
-                    TopKey::Built { durable } => built_appliances.get(durable).is_some_and(
+                    TopKey::Built { durable } => built_storage.get(durable).is_some_and(
                         |&((x, y, _), _)| chunks.contains(&(x.div_euclid(8), y.div_euclid(8))),
                     ),
                     _ => false,
@@ -2413,7 +2429,7 @@ impl Inventory {
                         index: object,
                         container_index: container,
                     }),
-                    TopKey::Built { durable } => self.built_appliance_index(durable).map(
+                    TopKey::Built { durable } => self.built_storage_index(durable).map(
                         |(x, y, z, index)| ContainerId::ObjectContainer {
                             x,
                             y,
@@ -2950,7 +2966,8 @@ impl Inventory {
         let (x, y) = match *key {
             TopKey::Object { x, y, .. } if self.is_map_food_container(key) => (x, y),
             TopKey::Built { durable } => {
-                let &((x, y, _), _) = self.built_appliances.get(&durable)?;
+                self.built_food_kind(durable)?;
+                let &((x, y, _), _) = self.built_storage.get(&durable)?;
                 (x, y)
             }
             _ => return None,
@@ -3041,12 +3058,12 @@ impl Inventory {
         match key {
             TopKey::Player(_) => FoodLocation::new(Some(FoodStorage::Carried)),
             TopKey::Square { .. } => FoodLocation::new(self.floor_food.storage()),
-            TopKey::Built { durable } if self.map_cooking_container(key).is_some() => {
+            TopKey::Built { durable } if self.built_food_kind(*durable) == Some(BuiltFoodKind::Ambient) => {
                 FoodLocation::new(food_epoch.map(|food_epoch| FoodStorage::BuiltContainer {
                     durable: *durable,
                     food_epoch,
                 }))
-                .with_cooking_container(true)
+                .with_cooking_container(self.map_cooking_container(key).is_some())
             }
             TopKey::Object { .. } | TopKey::Built { .. } => {
                 if let Some(site) = self.ambient_container(key) {
@@ -3060,11 +3077,11 @@ impl Inventory {
                 }
                 self.cold_appliance(key)
                     .map_or_else(FoodLocation::default, |appliance| {
-                        let powered = coverage.covers(appliance.site.at, false);
+                        let powered = self.cold_supply(coverage, appliance.site);
                         let saved = self.store.get(&appliance.site.key());
                         let recorded = saved.as_deref().and_then(GeneratorProof::decode);
                         let proof = match recorded {
-                            Some(proof) if proof.unplugged || proof.powered == powered => {
+                            Some(proof) if proof.unplugged || (proof.powered, proof.local) == powered => {
                                 return FoodLocation::new(appliance.storage(food_epoch, proof))
                             }
                             Some(proof) => proof.transition(powered),
@@ -3076,7 +3093,7 @@ impl Inventory {
                             proof.and_then(|proof| appliance.storage(food_epoch, proof)),
                         )
                         .with_unproved_source(
-                            powered || saved.is_some() || !appliance.legacy_grid_scope,
+                            powered.0 || powered.1 || saved.is_some() || !appliance.legacy_grid_scope,
                         )
                     })
             }
@@ -3093,14 +3110,112 @@ impl Inventory {
         }
     }
 
+    // A built container may change its network index when a neighbor goes
+    // away. Use the durable ID for aging and resolve the live index on send.
+    fn built_food_kind(&self, durable: i32) -> Option<BuiltFoodKind> {
+        let &(at, index) = self.built_storage.get(&durable)?;
+        let row = self.built.get(&at)?.get(index)?;
+        match row.container.as_ref()?.0.as_str() {
+            "composter" => None,
+            "freezer" => Some(BuiltFoodKind::Freezer),
+            "fridge" => Some(BuiltFoodKind::Fridge),
+            _ if self.fridge_sprites.contains(&row.sprite) => Some(BuiltFoodKind::Fridge),
+            _ => Some(BuiltFoodKind::Ambient),
+        }
+    }
+
+    // ItemContainer.isSquarePowered uses cardinal room neighbors for grid
+    // access. Generator access instead follows the consumer's exterior flag.
+    // IsoObject.getSpriteGridObjects excludes self. ItemContainer only falls
+    // back to the original square if no other grid member is present.
+    fn other_cold_supply(
+        &self, [x, y, z]: [i32; 3], sprite: i32, test: impl Fn([i32; 3]) -> bool,
+    ) -> Option<bool> {
+        let tiles = self.world.authored_map()?.tiles();
+        let base = tiles.moveable_by_id(sprite)?;
+        let (index, total) = base.grid?;
+        if total <= 1 { return None; }
+        let (width, height) = base.grid_size?;
+        let area = width * height;
+        let origin = [x - (index - 1) % width, y - (index - 1) % area / width, z - (index - 1) / area];
+        let mut found = false;
+        for pos in 0..total {
+            if pos + 1 == index { continue; }
+            let at = [origin[0] + pos % width, origin[1] + pos % area / width, origin[2] + pos / area];
+            let [a, b, c] = at;
+            let belongs = |id| {
+                tiles.moveable_by_id(id).is_some_and(|tile| {
+                    tile.grid == Some((pos + 1, total))
+                        && tiles.sheet_of(id).map(|p| p.0) == tiles.sheet_of(sprite).map(|p| p.0)
+                        && ["Facing", "GroupName", "CustomName"].iter()
+                            .all(|key| tile.get(key) == base.get(key))
+                })
+            };
+            let present = self.world.square(a, b, c).is_some_and(|sq| {
+                sq.sprites.iter().enumerate().any(|(i, &id)| {
+                    belongs(id) && !self.burnt_map_objects.contains(&(a, b, c, i as i16))
+                })
+            }) || self.built.get(&(a, b, c)).is_some_and(|rows| rows.iter().any(|row| belongs(row.sprite)));
+            if present {
+                if test(at) { return Some(true); }
+                found = true;
+            }
+        }
+        found.then_some(false)
+    }
+
+    fn cold_supply(&self, coverage: &Coverage, site: ApplianceSite) -> (bool, bool) {
+        let local = self.food_generator_power(coverage, site.at);
+        let powered = self.other_cold_supply(site.at, site.sprite, |at| self.food_generator_power(coverage, at));
+        (powered.unwrap_or(local), local)
+    }
+
+    fn appliance_grid(&self, at: [i32; 3], sprite: i32, room: Option<&str>) -> bool {
+        self.other_cold_supply(at, sprite, |pt @ [x, y, z]| {
+            self.world.square(x, y, z).is_some_and(|sq| self.cold_grid_eligible(pt, sq.room.as_deref()))
+        }).unwrap_or_else(|| self.cold_grid_eligible(at, room))
+    }
+
+    fn cold_grid_eligible(&self, [x, y, z]: [i32; 3], room: Option<&str>) -> bool {
+        if self.food_power_regions.no_power(x, y) {
+            return false;
+        }
+        if let Some(name) = room {
+            return !name.to_ascii_lowercase().contains("derelict");
+        }
+        [(0, -1), (0, 1), (-1, 0), (1, 0)].into_iter().any(|(dx, dy)| {
+            self.world.square(x.saturating_add(dx), y.saturating_add(dy), z)
+                .is_some_and(|sq| sq.room.is_some())
+        })
+    }
+
+    fn food_generator_power(&self, coverage: &Coverage, at @ [x, y, z]: [i32; 3]) -> bool {
+        if !coverage.covers(at, false) {
+            return false;
+        }
+        if coverage.covers(at, true)
+            || self.world.square(x, y, z).is_some_and(|sq| sq.room.is_some())
+            || self.world.authored_roof_above(at)
+        {
+            return true;
+        }
+        let Some(map) = self.world.authored_map() else { return false };
+        (z.max(0) + 1..=31).any(|level| {
+            self.built.get(&(x, y, level)).is_some_and(|rows| {
+                rows.iter().any(|row| map.tiles().blocks_rain(row.sprite))
+            })
+        })
+    }
+
     fn cold_appliance(&self, key: &TopKey) -> Option<ColdAppliance> {
         if let TopKey::Built { durable } = *key {
-            let &((x, y, z), index) = self.built_appliances.get(&durable)?;
+            let &((x, y, z), index) = self.built_storage.get(&durable)?;
             let row = self.built.get(&(x, y, z))?.get(index)?;
-            if row.container.as_ref()?.0 != "freezer" || durable < 0 {
+            let kind = self.built_food_kind(durable)?;
+            if kind == BuiltFoodKind::Ambient || durable < 0 {
                 return None;
             }
-            let room = self.world.square(x, y, z)?.room?;
+            let room = self.world.square(x, y, z)?.room;
             // Negative object numbers cannot collide with authored map slots.
             // Retain all 31 durable ID bits even if another object moves.
             return Some(ColdAppliance {
@@ -3110,9 +3225,8 @@ impl Inventory {
                     slot: durable as i16,
                     sprite: row.sprite,
                 },
-                freezer: true,
-                grid_eligible: !room.to_ascii_lowercase().contains("derelict")
-                    && !self.food_power_regions.no_power(x, y),
+                freezer: kind == BuiltFoodKind::Freezer,
+                grid_eligible: self.appliance_grid([x, y, z], row.sprite, room.as_deref()),
                 legacy_grid_scope: false,
             });
         }
@@ -3131,19 +3245,18 @@ impl Inventory {
         }
         let kinds = self.object_containers.get(&(x, y, z, object))?;
         let (kind, _) = kinds.get(usize::try_from(slot).ok()?)?;
+        let square = self.world.square(x, y, z)?;
+        let sprite = *square.sprites.get(usize::try_from(object).ok()?)?;
         let freezer = match kind.as_str() {
-            "fridge" => false,
             "freezer" => true,
+            "fridge" => false,
+            _ if self.fridge_sprites.contains(&sprite) => false,
             _ => return None,
         };
-        let square = self.world.square(x, y, z)?;
-        // A stock room proves this square is not exterior. Other sites need
-        // stock roof flags to distinguish open air from a roofed square.
-        let room = square.room.as_deref()?;
-        let sprite = *square.sprites.get(usize::try_from(object).ok()?)?;
+        let room = square.room.as_deref();
         let at = [x, y, z];
         let legacy_grid_scope =
-            room == "kitchen" && self.food_appliances.get(&(at, object)) == Some(&sprite);
+            room == Some("kitchen") && self.food_appliances.get(&(at, object)) == Some(&sprite);
         Some(ColdAppliance {
             site: ApplianceSite {
                 at,
@@ -3153,8 +3266,7 @@ impl Inventory {
                 sprite,
             },
             freezer,
-            grid_eligible: !room.to_ascii_lowercase().contains("derelict")
-                && !self.food_power_regions.no_power(x, y),
+            grid_eligible: self.appliance_grid(at, sprite, room),
             legacy_grid_scope,
         })
     }
@@ -3163,20 +3275,20 @@ impl Inventory {
         self.ambient_container(key).is_some() || self.cold_appliance(key).is_some()
     }
 
-    fn built_appliance_index(&self, durable: i32) -> Option<(i32, i32, i32, i16)> {
-        let &((x, y, z), index) = self.built_appliances.get(&durable)?;
+    fn built_storage_index(&self, durable: i32) -> Option<(i32, i32, i32, i16)> {
+        let &((x, y, z), index) = self.built_storage.get(&durable)?;
         let base = self.world.square(x, y, z)?.sprites.len();
         Some((x, y, z, i16::try_from(base + index).ok()?))
     }
 
     fn map_cooking_container(&self, key: &TopKey) -> Option<((i32, i32, i32, i16), bool)> {
         if let TopKey::Built { durable } = key {
-            let &(at, index) = self.built_appliances.get(durable)?;
+            let &(at, index) = self.built_storage.get(durable)?;
             let kind = &self.built.get(&at)?.get(index)?.container.as_ref()?.0;
             if !matches!(kind.as_str(), "campfire" | "barbecue") {
                 return None;
             }
-            return Some((self.built_appliance_index(*durable)?, false));
+            return Some((self.built_storage_index(*durable)?, false));
         }
         let &TopKey::Object { x, y, z, object, container: 0 } = key else { return None };
         if self.burnt_map_objects.contains(&(x, y, z, object)) {
@@ -3210,25 +3322,16 @@ impl Inventory {
             .object_containers
             .get(&(x, y, z, object))?
             .get(usize::try_from(slot).ok()?)?;
-        let cooking = self.map_cooking_container(key).is_some();
-        if !cooking && !matches!(
-            kind.as_str(),
-            "counter"
-                | "crate"
-                | "cupboard"
-                | "shelves"
-                | "cabinet"
-                | "sidetable"
-                | "wardrobe"
-                | "dresser"
-        ) {
+        // IsoObject.addToWorld queues every ordinary container regardless
+        // of room. Cold appliances and compost have their own clocks.
+        if matches!(kind.as_str(), "fridge" | "freezer" | "composter") {
             return None;
         }
         let square = self.world.square(x, y, z)?;
-        if !cooking {
-            square.room.as_ref()?;
-        }
         let sprite = *square.sprites.get(usize::try_from(object).ok()?)?;
+        if self.fridge_sprites.contains(&sprite) {
+            return None;
+        }
         let at = [x, y, z];
         Some(ApplianceSite {
             at,
@@ -3260,7 +3363,7 @@ impl Inventory {
         if let Some((targets, _)) = change.plugs {
             for &site in targets {
                 sites.entry(site).or_insert_with(|| {
-                    GeneratorProof::first(self.generator_coverage.covers(site.at, false))
+                    GeneratorProof::first(self.cold_supply(&self.generator_coverage, site))
                 });
             }
         }
@@ -3298,8 +3401,9 @@ impl Inventory {
             let unplugged = change.plugs.filter(|(targets, _)| targets.contains(&site))
                 .map_or(previous.unplugged, |(_, state)| state);
             let switched = unplugged != previous.unplugged;
-            let powered = !unplugged && change.coverage.covers(site.at, false);
-            if !switched && previous.powered == powered && (powered || !grid_changed) {
+            let supply = if unplugged { (false, false) } else { self.cold_supply(change.coverage, site) };
+            let unchanged = !switched && (previous.powered, previous.local) == supply;
+            if unchanged && (supply.0 && supply.1 || !grid_changed) {
                 continue;
             }
             let [x, y, z] = site.at;
@@ -3329,23 +3433,20 @@ impl Inventory {
             else {
                 continue;
             };
-            if !switched && previous.powered == powered && !appliance.grid_eligible {
-                continue;
-            }
-            let mut next = if !switched && previous.powered == powered {
+            let mut next = if unchanged {
                 previous
             } else {
                 previous
-                    .switch(powered, unplugged)
+                    .switch(supply, unplugged)
                     .ok_or_else(|| Reject::Storage("food power revision exhausted".into()))?
             };
             let known_previous = change.settle_previous
-                && (previous.unplugged || self.generator_coverage.covers(site.at, false) == previous.powered)
+                && (previous.unplugged || self.cold_supply(&self.generator_coverage, site) == (previous.powered, previous.local))
                 && self
                     .store
                     .get(&site.key())
                     .is_none_or(|record| GeneratorProof::decode(&record) == Some(previous));
-            if known_previous && previous.powered && !powered {
+            if known_previous && previous.powered && !supply.0 {
                 let prior_off = self
                     .food_clock
                     .and_then(food_aging::Clock::steady_outage_epoch);
@@ -5251,9 +5352,22 @@ impl Inventory {
         &mut self,
         story: bool,
         edits: &[ItemEdit],
+        records: Vec<StoreWrite>,
+        power: Option<GeneratorPowerChange<'_>>,
+        explored: &[ContainerId],
+        floor_offset: impl Fn(i32) -> (f32, f32, f32),
+    ) -> Result<Vec<ItemEdit>, Reject> {
+        self.commit_storage_with_gloves(story, edits, records, power, explored, Vec::new(), floor_offset)
+    }
+
+    fn commit_storage_with_gloves(
+        &mut self,
+        story: bool,
+        edits: &[ItemEdit],
         mut records: Vec<StoreWrite>,
         power: Option<GeneratorPowerChange<'_>>,
         explored: &[ContainerId],
+        gloves: Vec<(TopKey, TopVal)>,
         floor_offset: impl Fn(i32) -> (f32, f32, f32),
     ) -> Result<Vec<ItemEdit>, Reject> {
         let mut work = Work::default();
@@ -5412,7 +5526,19 @@ impl Inventory {
             }
             food_aging::append_sample_writes(&mut records, aging.writes());
         }
+        // A reciprocal key changes no food state. Include its glovebox
+        // in the same commit, after aging the edited map containers.
+        changed.extend(gloves);
         self.write_tops_with(changed, records)?;
+        // An item that reached its previous temperature may have left the
+        // process list. Wake loaded food only after the power edit commits.
+        for key in transitions.keys() {
+            if let Some(items) = self.appliance_queue.get_mut(key) {
+                for state in items.values_mut().filter(|state| !state.queued) {
+                    *state = food_aging::ProcessHeat::default();
+                }
+            }
+        }
         for id in edits.iter().filter_map(|edit| edit.remove) {
             if self.item_runtime_weight.contains_key(&id)
                 && !edits
@@ -5510,6 +5636,16 @@ impl Inventory {
         outfits: Option<&crate::outfit_table::OutfitTable>,
         queue: bool,
     ) -> Result<ContainerOpen, Reject> {
+        self.begin_open_with_cars(id, outfits, queue, &mut |_, _| Ok(None))
+    }
+
+    pub fn begin_open_with_cars(
+        &mut self,
+        id: &ContainerId,
+        outfits: Option<&crate::outfit_table::OutfitTable>,
+        queue: bool,
+        pick: &mut CarPicker<'_>,
+    ) -> Result<ContainerOpen, Reject> {
         let loc = self.resolve(id)?;
         if let Loc::Container { top, path } = &loc {
             if let TopKey::Player(player) = top {
@@ -5525,6 +5661,13 @@ impl Inventory {
                                 .is_some_and(|b| b.scene_loot || b.container.as_ref()
                                     .is_some_and(|(kind, _)| matches!(kind.as_str(), "plankstash" | "freezer"))) =>
                             Some((*x, *y, i32::from(*z), *index, 0)),
+                        ContainerId::ObjectContainer { x, y, z, index, container_index: 0 } => {
+                            // Refresh saved food on open without rolling a loot
+                            // distribution for an ordinary player-built container.
+                            let items = self.object_containers(*x, *y, i32::from(*z), *index)?
+                                .pop().ok_or_else(|| Reject::NoSuchContainer("built storage".into()))?;
+                            return Ok(ContainerOpen::Ready(items.items));
+                        }
                         _ => None,
                     },
                     TopKey::Corpse(s) => Some((s.x, s.y, s.z, s.index, 0)),
@@ -5549,11 +5692,11 @@ impl Inventory {
                             };
                             let outfit = outfits.filter(|_| body.persistent_outfit_id != 0)
                                 .and_then(|t| t.name_at(crate::outfit_table::unpack(body.persistent_outfit_id).1 as usize));
-                            self.fill_corpse_bags(&mut data, outfit, [at.0 as f32, at.1 as f32, at.2 as f32], &mut batch)?;
-                            self.fill_from(&mut data, at, body.persistent_outfit_id, &mut batch, outfit)?;
+                            self.fill_corpse_bags(&mut data, outfit, [at.0 as f32, at.1 as f32, at.2 as f32], &mut batch, pick)?;
+                            self.fill_from(&mut data, at, body.persistent_outfit_id, &mut batch, outfit, pick)?;
                         } else {
                             let marker = self.refill_marker(top, &mut batch);
-                            self.fill(&mut data, at, marker, &mut batch)?;
+                            self.fill_from(&mut data, at, marker, &mut batch, None, pick)?;
                         }
                         Some(batch)
                     } else {
@@ -5568,7 +5711,12 @@ impl Inventory {
                         writes.append(&mut batch.keys.writes);
                         writes.append(&mut batch.maps);
                         writes.append(&mut batch.media);
-                        if queue && matches!(top, TopKey::Corpse(_)) {
+                        // Linked vehicle state must publish with this roll. Only
+                        // independent corpse fills use the deferred refresh path.
+                        let linked = !batch.car_writes.is_empty();
+                        writes.append(&mut batch.car_writes);
+                        changed.append(&mut batch.gloves);
+                        if queue && !linked && matches!(top, TopKey::Corpse(_)) {
                             let [(_, TopVal::Container(data))] = &rows else { unreachable!() };
                             let mut records = vec![self.container_write(top, store_key(top), data)];
                             records.extend(writes.iter().cloned());
@@ -5611,25 +5759,28 @@ impl Inventory {
 
     /// Roll loot into `data` (`ItemPickerJava.fillContainer`), seeded by the
     /// container's identity so the result does not depend on who opens it first.
+    #[cfg(test)]
     fn fill(
-        &self,
+        &mut self,
         data: &mut ItemContainerData,
         at: (i32, i32, i32, i16, i16),
         marker: i32,
         batch: &mut replenishment::LootBatch,
     ) -> Result<(), Reject> {
-        self.fill_from(data, at, marker, batch, None)
+        self.fill_from(data, at, marker, batch, None, &mut |_, _| Ok(None))
     }
 
     fn fill_from(
-        &self,
+        &mut self,
         data: &mut ItemContainerData,
         at: (i32, i32, i32, i16, i16),
         marker: i32,
         batch: &mut replenishment::LootBatch,
         table: Option<&str>,
+        pick: &mut CarPicker<'_>,
     ) -> Result<(), Reject> {
         let mut failure = None;
+        let mut reciprocal = None;
         let (x, y, z, object, container) = at;
         let square = self.world.square(x, y, z);
         let room = square.as_ref().and_then(|s| s.room.as_deref());
@@ -5652,6 +5803,13 @@ impl Inventory {
         };
         // Initial temperature is independent of the later food-history gate.
         let food_location = self.top_food_storage_with(&top, &self.generator_coverage, Some(0));
+        // Use the thermal classification only for aging. Loot still looks up
+        // the actual container name (for instance displaycasebutcher).
+        let age_kind = if matches!(food_location.at(0), Some(FoodStorage::Fridge(_))) {
+            "fridge"
+        } else {
+            &kind
+        };
         let mut used = self.catalog.contents_weight(&data.items);
         let world_seed = self.seed;
         {
@@ -5728,8 +5886,31 @@ impl Inventory {
                         let free = if corpse { f32::INFINITY } else { capacity - used - catalog.weight(&item) };
                         let repeat = self.loot.allows_stash(room, dist, corpse);
                         match self.fill_loot_bag(item, [x as f32, y as f32, z as f32], free,
-                            repeat, dist.bags.as_deref(), batch) {
+                            repeat, dist.bags.as_deref(), items, batch, pick) {
                             Ok(value) => value,
+                            Err(e) => {
+                                failure = Some(e);
+                                return Spawn::NoRoom;
+                            }
+                        }
+                    } else { item };
+                    // Stock removes a rejected key during this draw. Do not
+                    // let its weight crowd out later items in a full container.
+                    let item = if self.is_car_key(&item) {
+                        if self.contains_car_key(items) {
+                            return Spawn::Added;
+                        }
+                        let building = self.world.authored_map().and_then(|map| map.building_id_at(x,y,z));
+                        let result = pick(&mut batch.rng, building.is_some()).and_then(|choice| {
+                            let Some(car) = choice else { return Ok(None) };
+                            let key = self.label_loot_key(item, &car)?;
+                            reciprocal = car.glove.zip(building);
+                            batch.car_writes.push(car.record);
+                            Ok(Some(key))
+                        });
+                        match result {
+                            Ok(Some(key)) => key,
+                            Ok(None) => return Spawn::Added,
                             Err(e) => {
                                 failure = Some(e);
                                 return Spawn::NoRoom;
@@ -5753,7 +5934,7 @@ impl Inventory {
                         Some(clock) if info.script.kind == "food" && !dist.no_auto_age => clock
                             .auto_age_food(
                                 item,
-                                &kind,
+                                age_kind,
                                 food_location,
                                 !info.script.food.cant_be_frozen,
                             ),
@@ -5779,8 +5960,12 @@ impl Inventory {
                 batch.room_rolls.insert(id, counts);
             }
         }
+        if let Some(err) = failure { return Err(err); }
+        if let Some(((durable, ring), building)) = reciprocal {
+            self.stage_reciprocal_key(batch, durable, ring, building, (x, y, z))?;
+        }
         batch.stats.containers_filled += 1;
-        failure.map_or(Ok(()), Err)
+        Ok(())
     }
 
     // ---- resolving container ids ---------------------------------------
@@ -5825,6 +6010,9 @@ impl Inventory {
             })?;
         let mut specs = Vec::new();
         if let Some(tile) = self.world.tile_containers(*sprite) {
+            if tile.is_fridge {
+                self.fridge_sprites.insert(*sprite);
+            }
             if let Some(kind) = &tile.primary {
                 if !NOT_CONTAINERS.contains(&kind.as_str()) {
                     specs.push((
@@ -6026,10 +6214,9 @@ impl Inventory {
             }
             TopKey::Built { durable } => {
                 let (kind, capacity, scene_loot) = self
-                    .built
-                    .values()
-                    .flatten()
-                    .find(|row| row.durable == *durable)
+                    .built_storage
+                    .get(durable)
+                    .and_then(|(at, index)| self.built.get(at)?.get(*index))
                     .and_then(|row| row.container.as_ref().map(|(k, c)| (k, c, row.scene_loot)))
                     .ok_or_else(|| {
                         Reject::NoSuchContainer("constructed object container".into())

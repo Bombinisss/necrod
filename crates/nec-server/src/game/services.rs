@@ -13,6 +13,7 @@ mod identity;
 mod ingress;
 mod login_queue;
 mod options;
+mod sandbox;
 mod staff_modes;
 mod experience;
 mod player_traits;
@@ -27,6 +28,7 @@ mod moderation;
 mod hordes;
 mod trash;
 mod world_map;
+mod visited;
 mod worldgen;
 mod hidden_authors;
 mod map_symbols;
@@ -105,12 +107,15 @@ pub(super) struct Services {
     // SafetySystemManager retains choices across connections, not server restarts.
     saved_safety: std::collections::VecDeque<(String, bool, u64)>,
     map: world_map::WorldMap,
+    visited: BTreeMap<String, visited::Grid>,
     symbols: nec_proto::map_symbols::Symbols,
     options: options::Options,
     last_scheduled_save_ms: u64,
     generator: worldgen::Generator,
     media: Option<std::path::PathBuf>,
     map_scripts: nec_game::map_scripts::MapScripts,
+    sandbox_preset: String,
+    sandbox_file: BTreeMap<String, String>,
     sandbox_wire: Option<BTreeMap<String, String>>,
     chat: chat::Chats,
     help: help::Help,
@@ -134,12 +139,15 @@ impl Default for Services {
             queue: Default::default(),
             saved_safety: Default::default(),
             map: world_map::WorldMap::default(),
+            visited: BTreeMap::new(),
             symbols: Default::default(),
             options: options::Options::default(),
             last_scheduled_save_ms: 0,
             generator: Default::default(),
             media: None,
             map_scripts: Default::default(),
+            sandbox_preset: nec_game::population::DEFAULT_PRESET.to_owned(),
+            sandbox_file: BTreeMap::new(),
             sandbox_wire: None,
             chat: chat::Chats::default(),
             help: Default::default(),
@@ -154,7 +162,7 @@ impl Default for Services {
     }
 }
 
-pub(super) struct DeathWhitelist(Accounts);
+pub(super) struct DeathWhitelist(Accounts, String);
 
 struct Online {
     validation: validation::State,
@@ -306,21 +314,24 @@ impl Game {
         Some(())
     }
 
-    pub(super) fn account_command(
-        &mut self,
-        line: &str,
-    ) -> Option<Result<&'static str, &'static str>> {
+    pub(super) fn account_command(&mut self, line: &str) -> Option<String> {
         let (verb, _) = line
             .trim_start_matches('/')
             .split_once(char::is_whitespace)
             .unwrap_or((line, ""));
-        if !matches!(
-            verb.to_ascii_lowercase().as_str(),
-            "adduser" | "setpassword" | "setrole"
-        ) {
+        if verb.eq_ignore_ascii_case("adduser") {
+            let args = nec_game::commands::split_words(line.trim_start_matches('/'));
+            if line.matches('"').count() % 2 != 0 || !(2..=3).contains(&args.len()) {
+                return Some(self.services.help.description("AddUser"));
+            }
+            let password = args.get(2).map(String::as_str).filter(|s| !s.is_empty());
+            return Some(self.create_command_user(None, args[1].trim(), password)
+                .unwrap_or_else(str::to_owned));
+        }
+        if !matches!(verb.to_ascii_lowercase().as_str(), "setpassword" | "setrole") {
             return None;
         }
-        Some(self.do_account_command(verb, line))
+        Some(self.do_account_command(verb, line).unwrap_or_else(|e| e).to_owned())
     }
 
     fn do_account_command(&mut self, verb: &str, line: &str) -> Result<&'static str, &'static str> {
@@ -333,7 +344,6 @@ impl Game {
         let mut next = previous.clone();
         let change = verb.to_ascii_lowercase();
         match change.as_str() {
-            "adduser" => next.add_account(name, Some(&accounts::stock_token(argument)?))?,
             "setpassword" => next
                 .users
                 .get_mut(&key)
@@ -378,8 +388,8 @@ impl Game {
                 io::Error::new(io::ErrorKind::InvalidData, "invalid saved sandbox snapshot")
             })?;
             let sandbox = self.sandbox.clone().with_options(&wire);
-            self.services.sandbox_wire = Some(wire);
-            Some(sandbox)
+            self.experience.apply_sandbox_options(&wire);
+            Some((sandbox, wire))
         } else {
             None
         };
@@ -389,7 +399,9 @@ impl Game {
                 .ok_or_else(|| io::Error::other("invalid shared map symbols"))?;
         }
         self.services.tickets = load(store, admin::TICKETS_KEY)?.unwrap_or_default();
-        if let Some(sandbox) = sandbox {
+        if let Some((sandbox, wire)) = sandbox {
+            self.apply_vehicle_options(&wire);
+            self.services.sandbox_wire = Some(wire);
             self.set_sandbox(sandbox);
         }
         self.inventory
@@ -457,8 +469,12 @@ impl Game {
         if login.auth_type != 1 {
             return Err("WrongAuthenticationMethod".to_owned());
         }
-        if !self.services.options.flag("AllowNonAsciiUsername") && !login.username.is_ascii() {
+        let username = login.username.trim();
+        if !self.services.options.flag("AllowNonAsciiUsername") && !username.is_ascii() {
             return Err("NonAsciiCharacters".to_owned());
+        }
+        if !self.valid_account_name(username) {
+            return Err("InvalidUsername".to_owned());
         }
         let key = canonical(&login.username);
         if self
@@ -583,6 +599,7 @@ impl Game {
             saved.push_front((name, enabled, cooldown));
             saved.truncate(limit);
         }
+        self.unload_visited(id);
         self.services.map.forget(id);
         self.flush_packet_rates(id, true);
         self.services.ingress.forget(id);
@@ -624,11 +641,14 @@ impl Game {
         // compare names case-insensitively. Missing rows also report success.
         if self.services.accounts.users.get(&key).is_some_and(|user| user.username == *name) {
             let previous = self.services.accounts.clone();
-            if self.commit_accounts(previous.without_whitelist_entry(key)).is_err() {
+            if self.commit_account_removal(previous.without_whitelist_entry(key), name).is_err() {
                 return Some("Account change failed.".into());
             }
             self.role_updates(&previous);
         }
+        let actor = caller.and_then(|id| self.services.online.get(&id))
+            .map_or("System", |player| player.username.as_str());
+        self.append_server_log("admin.log", &format!("{actor} removed user {name} from whitelist"));
         Some(format!("User {name} removed from white list"))
     }
 
@@ -647,10 +667,12 @@ impl Game {
         let accounts = current.without_whitelist_entry(key);
         let data = serde_json::to_vec(&accounts).map_err(io::Error::other)?;
         writes.push(StoreWrite::put(Key::Meta(ACCOUNTS_KEY.to_owned()), data));
-        Ok(Some(DeathWhitelist(accounts)))
+        writes.push(visited::delete(name));
+        Ok(Some(DeathWhitelist(accounts, name.clone())))
     }
 
     pub(super) fn apply_whitelist_death(&mut self, change: DeathWhitelist) {
+        self.services.visited.remove(&change.1);
         self.services.accounts = change.0;
         self.services.motion_ranks.take();
     }

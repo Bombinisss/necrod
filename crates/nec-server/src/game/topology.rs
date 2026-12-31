@@ -1302,6 +1302,7 @@ pub(super) struct StagedTopology {
     removed_containers: Vec<i32>,
     removed_laundry: Vec<super::laundry::Machine>,
     generator_changes: Vec<(At, bool)>,
+    refresh_range: bool,
     trap_changes: Vec<(At, bool)>,
     pump_reserves: Vec<generators::PumpReserve>,
     coverage: Option<nec_game::electricity::Coverage>,
@@ -1329,6 +1330,8 @@ pub(super) struct Topology {
     squares: BTreeMap<At, Vec<Object>>,
     hanging_sites: BTreeSet<At>,
     pub(super) generator_sites: BTreeSet<At>,
+    pub(super) loaded_generator_range: Option<(u8, u8)>,
+    pub(super) retry_generator_range: bool,
     pillar_sites: BTreeSet<At>,
     pillar_minute: Option<i32>,
     pub(super) charger_sites: BTreeSet<At>,
@@ -1348,7 +1351,7 @@ pub(super) struct Topology {
     rain_at_drop: HashMap<(At, i32), f32>,
 }
 
-fn square_key(at: At) -> Key {
+pub(super) fn square_key(at: At) -> Key {
     Key::Meta(format!("{PREFIX}{}:{}:{}", at.0, at.1, at.2))
 }
 
@@ -2038,6 +2041,23 @@ impl Game {
         )
     }
 
+    pub(super) fn commit_cache_topology<T>(
+        &mut self,
+        squares: Vec<(At, Vec<Object>)>,
+        extra: Vec<StoreWrite>,
+        commit: impl FnOnce(
+            &mut Inventory,
+            Vec<StoreWrite>,
+            &mut nec_game::inventory::CarPicker<'_>,
+        ) -> Result<T, Reject>,
+    ) -> Result<T, &'static str> {
+        let (records, staged) = self.stage_topology_records(squares, &[], extra, None)?;
+        let result = self.commit_cache_with_cars(records, commit)
+            .map_err(|_| "cache square/item commit failed")?;
+        self.publish_topology(staged);
+        Ok(result)
+    }
+
     pub(super) fn commit_topology_records<T>(
         &mut self,
         squares: Vec<(At, Vec<Object>)>,
@@ -2090,6 +2110,7 @@ impl Game {
         let mut removed_containers = Vec::new();
         let mut removed_laundry = Vec::new();
         let mut generator_changes = Vec::new();
+        let mut refresh_range = false;
         let mut trap_changes = Vec::new();
         for (at, rows) in &squares {
             if rows.len() > MAX_DYNAMIC_OBJECTS {
@@ -2100,6 +2121,10 @@ impl Game {
             let trap_placed = has_trap(rows);
             if trap_placed != has_trap(&old) {
                 trap_changes.push((*at, trap_placed));
+            }
+            if self.topology.loaded_generator_range.is_some() {
+                refresh_range |= rows.iter().any(|row| matches!(row.form, Form::Generator(_))
+                    && !old.iter().any(|prev| prev.id == row.id && matches!(prev.form, Form::Generator(_))));
             }
             let active = generators::has_active_generator(rows);
             if active != generators::has_active_generator(&old) {
@@ -2170,7 +2195,7 @@ impl Game {
             ));
         }
         let mut pump_reserves = Vec::new();
-        let coverage = if generator_changes.is_empty() {
+        let coverage = if generator_changes.is_empty() && !refresh_range {
             None
         } else {
             let mut active = self.active_generator_sites();
@@ -2181,19 +2206,22 @@ impl Game {
                     active.remove(&at);
                 }
             }
-            let coverage = self.generator_coverage(active);
+            let rules = if refresh_range { self.sandbox.generator } else { self.generator_rules() };
             generators::ensure_clock_write(self, &mut extra);
-            pump_reserves = self.stage_new_generator_pumps(
-                generator_changes
-                    .iter()
-                    .filter_map(|&(at, live)| live.then_some(at)),
-                &mut extra,
-            );
+            pump_reserves = if refresh_range {
+                self.stage_new_generator_pumps(active.iter().copied(), rules, &mut extra)
+            } else {
+                self.stage_new_generator_pumps(
+                    generator_changes.iter().filter_map(|&(at, live)| live.then_some(at)),
+                    rules, &mut extra,
+                )
+            };
+            let coverage = generators::generator_coverage(rules, active);
             Some(coverage)
         };
         Ok((extra, StagedTopology {
             squares, next, region_changes, removed_containers, removed_laundry,
-            generator_changes, trap_changes, pump_reserves, coverage,
+            generator_changes, refresh_range, trap_changes, pump_reserves, coverage,
             publish_regions: fire_losses.is_none(),
         }))
     }
@@ -2201,12 +2229,15 @@ impl Game {
     pub(super) fn publish_topology(&mut self, staged: StagedTopology) {
         let StagedTopology {
             squares, next, region_changes, removed_containers, removed_laundry,
-            generator_changes, trap_changes, pump_reserves, coverage, publish_regions,
+            generator_changes, refresh_range, trap_changes, pump_reserves, coverage, publish_regions,
         } = staged;
         self.topology.next = next;
         for (at, rows) in squares {
             self.register_topology(at, rows);
             self.clear_changed_craft_bench_claims(at);
+        }
+        if refresh_range {
+            self.publish_generator_range();
         }
         for (at, active) in generator_changes {
             self.update_generator_exhaust(at, active);

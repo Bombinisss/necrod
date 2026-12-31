@@ -19,6 +19,7 @@ BackupsCount
 BackupsOnStart
 BackupsOnVersionChange
 BackupsPeriod
+BadWordListFile
 BadWordPolicy
 BadWordReplacement
 BanKickGlobalSound
@@ -29,6 +30,7 @@ ChatMessageSlowModeTime
 ChatStreams
 ClientActionLogs
 ClientCommandFilter
+DefaultPort
 DenyLoginOnOverloadedServer
 DisableBurntTowing
 DisableRadioAdmin
@@ -50,6 +52,7 @@ FactionDaySurvivedToCreate
 FactionPlayersRequiredForTag
 FastForwardMultiplier
 GlobalChat
+GoodWordListFile
 HideAdminsInPlayerList
 HideDisguisedUserName
 HidePlayersBehindYou
@@ -116,6 +119,7 @@ SteamScoreboard
 SteamVAC
 SwitchZombiesOwnershipEachUpdate
 TrashDeleteAll
+UDPPort
 UltraSpeedDoesnotAffectToAnimals
 UPnP
 UsePhysicsHitReaction
@@ -129,3 +133,4 @@ WarDuration
 WarSafehouseHitPoints
 WarStartDelay
 WorkshopItems
+server_browser_announced_ip

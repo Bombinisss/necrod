@@ -68,13 +68,11 @@ impl Game {
         }
         let edits = self
             .commit_population_with(packets, writes, |game, writes| {
-                game.commit_topology_records(
+                game.commit_cache_topology(
                     placed.squares.into_iter().collect(),
-                    &[],
                     writes,
-                    None,
-                    |inventory, records, _| {
-                        inventory.commit_safehouse_storage(&sites, table, records)
+                    |inventory, records, pick| {
+                        inventory.commit_safehouse_storage(&sites, table, records, pick)
                     },
                 )
             })

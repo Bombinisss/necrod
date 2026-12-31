@@ -185,7 +185,7 @@ impl Game {
                     // Food.updateInHutch runs on ordinary eggs too. Only the
                     // owner removes them, strictly after the sandbox delay.
                     let delay = self.sandbox.rotten_food_removal_days;
-                    if let Some(limit) = food.off_age_max.filter(|v| delay >= 0 && *v != 1_000_000_000) {
+                    if delay >= 0 && food.off_age_max.is_some_and(|v| v != 1_000_000_000) {
                         let hours = age as f32;
                         let elapsed = if (0.0..hours).contains(&food.last_aged) {
                             hours - food.last_aged
@@ -196,7 +196,7 @@ impl Game {
                             food.age = (f64::from(food.age)
                                 + f64::from(elapsed) * f64::from(nec_game::inventory::food_rot_multiplier(self.sandbox.food_rot_speed)) / 24.) as f32;
                         }
-                        if food.age > limit as f32 + delay as f32 {
+                        if nec_game::inventory::rotten_food_due(&food, delay) {
                             changed = true;
                             continue;
                         }

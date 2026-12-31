@@ -245,7 +245,7 @@ impl Game {
         wy: i32,
         chunk: &Chunk,
     ) -> io::Result<()> {
-        let Some(world) = &self.map else {
+        let Some(world) = &self.map.clone() else {
             return Ok(());
         };
         if self.clutter.dorm.is_empty() {
@@ -304,6 +304,7 @@ impl Game {
             }
             let mut edits = Vec::new();
             let mut offsets = HashMap::new();
+            let mut fills = HashMap::new();
             for (wx, wy) in chunks {
                 let Some(chunk) = world.chunk(wx, wy) else {
                     continue;
@@ -364,9 +365,10 @@ impl Game {
                         let Some(item) = self.inventory.build_table_item(reg, id) else {
                             continue;
                         };
-                        let mut item = self
-                            .inventory
-                            .fill_story_bag(item, [x as f32, y as f32, z as f32]);
+                        if item.bag().is_some() {
+                            fills.insert(id, nec_game::inventory::SceneBag::Ground([x as f32, y as f32, z as f32]));
+                        }
+                        let mut item = item;
                         if pass == Pass::Farm {
                             if let Some(mut bag) = item.bag() {
                                 bag.contents.explored = true;
@@ -407,8 +409,8 @@ impl Game {
                     }
                 }
             }
-            self.inventory
-                .commit_story_items(&edits, StoreWrite::put(Key::Meta(key), vec![1]), &offsets)
+            let records = vec![StoreWrite::put(Key::Meta(key), vec![1])];
+            self.commit_clutter(&mut edits, &fills, records, &offsets)
                 .map_err(|e| io::Error::other(format!("building items: {e:?}")))?;
         }
         Ok(())
@@ -439,13 +441,13 @@ fn campus_items_use_map_zones_and_fill_schoolbags_once() {
         building.cell.0, building.cell.1, building.index
     );
     assert_eq!(game.inventory.store().meta(&key), None);
-    game.observe_rooms(1, (12382., 2203., 0.), None).unwrap();
+    game.observe_rooms(1, (12382., 2203., 0.)).unwrap();
     game.positions.insert(1, (12385., 2260., 0.));
     game.prepare_building_items(wx, wy, &chunk).unwrap();
     assert_eq!(game.inventory.store().meta(&key), Some(vec![2]));
     assert!(game.inventory.floor_items_in_chunk(wx, wy).is_empty());
     game.positions.insert(1, (12332., 2271., 0.));
-    game.observe_rooms(1, (12334., 2274., 0.), None).unwrap();
+    game.observe_rooms(1, (12334., 2274., 0.)).unwrap();
     let mut counts = [0; 2];
     for (group, x, y) in [(0, 10645, 9905), (1, 12332, 2271), (2, 10744, 9410)] {
         game.positions.insert(1, (x as f32, y as f32, 0.));

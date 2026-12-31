@@ -229,11 +229,20 @@ pub(super) fn timestamp() -> u64 {
 }
 
 pub(super) fn valid_username(name: &str) -> bool {
-    (1..=48).contains(&name.len())
-        && name == name.trim()
-        && name
-            .chars()
-            .all(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '.' | ' '))
+    // Keep historical Necrod names addressable for moderation and migration.
+    // Stock's command and login checks are narrower than account lookup.
+    name == name.trim() && !name.is_empty() && !name.chars().any(char::is_control)
+        && (stock_name(name) || (name.len() <= 48 && name.chars()
+            .all(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '.' | ' '))))
+}
+
+// ServerWorldDatabase.isValidUserName counts Java UTF-16 code units.
+// AllowNonAsciiUsername belongs to authClient, not GameServer.addUser.
+pub(super) fn stock_name(name: &str) -> bool {
+    name == name.trim()
+        && (2..=32).contains(&name.encode_utf16().count())
+        && !name.chars().any(|c| c.is_control() || ";@$,\\/.'?\"".contains(c))
+        && (name == "admin" || !name.to_ascii_lowercase().starts_with("admin"))
 }
 
 pub(super) fn valid_text(value: &str, max: usize) -> bool {
@@ -746,7 +755,7 @@ impl super::Game {
             _ => return Some(self.services.help.description(usage)),
         };
         let result = if verb == "adduser" {
-            self.create_remote_user(&actor, name, value)
+            self.create_command_user(Some(&actor), name, value)
         } else {
             let previous = own.then(|| words[1].trim());
             self.change_remote_password(id, &actor, name, previous, value?)
@@ -754,19 +763,18 @@ impl super::Game {
         Some(result.unwrap_or_else(|e| e.to_owned()))
     }
 
-    fn create_remote_user(
+    pub(super) fn valid_account_name(&self, name: &str) -> bool {
+        stock_name(name) && (name == "admin" || !self.services.options.words.detect(name))
+    }
+
+    pub(super) fn create_command_user(
         &mut self,
-        actor: &str,
+        caller: Option<&str>,
         name: &str,
         password: Option<&str>,
     ) -> Result<String, &'static str> {
-        if !valid_username(name)
-            || !(2..=32).contains(&name.encode_utf16().count())
-            || name.contains('.')
-            || (name != "admin" && canonical(name).starts_with("admin"))
-            || (!self.services.options.flag("AllowNonAsciiUsername") && !name.is_ascii())
-        {
-            return Ok(if valid_text(name, 48) {
+        if !self.valid_account_name(name) {
+            return Ok(if valid_text(name, 128) {
                 format!("Invalid username \"{name}\"")
             } else {
                 "Invalid username".into()
@@ -777,7 +785,12 @@ impl super::Game {
         }
         let mut next = self.services.accounts.clone();
         let token = password.map(stock_token).transpose()?;
-        next.add_remote_account(name, token.as_deref())?;
+        if caller.is_none() && token.is_some() {
+            // Only explicit local provisioning may reclaim a retired identity.
+            next.add_account(name, token.as_deref())?;
+        } else {
+            next.add_remote_account(name, token.as_deref())?;
+        }
         self.commit_accounts(next)
             .map_err(|_| "Account change failed.")?;
         let how = if password.is_some() {
@@ -785,11 +798,17 @@ impl super::Game {
         } else {
             "without"
         };
+        let actor = caller.unwrap_or("System");
         self.append_server_log(
             "admin.log",
             &format!("{actor} created user {name} {how} password"),
         );
-        Ok(format!("User {name} created {how} password"))
+        if caller.is_none() && password.is_some() {
+            // Preserve the local provisioner's established acknowledgement.
+            Ok("Account updated.".into())
+        } else {
+            Ok(format!("User {name} created {how} password"))
+        }
     }
 
     fn change_remote_password(

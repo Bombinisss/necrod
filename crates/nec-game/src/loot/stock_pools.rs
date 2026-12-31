@@ -286,3 +286,135 @@ fn changed_4223_containers_resolve_and_can_produce_stock_items() {
         }
     }
 }
+
+fn car_key_paths<'a>(
+    tables: &'a LootTables,
+    mut pending: Vec<(String, &'a Distribution)>,
+) -> (std::collections::BTreeSet<String>, usize) {
+    use std::collections::{BTreeSet, HashSet};
+    let mut seen = HashSet::new();
+    let mut keys = BTreeSet::new();
+    while let Some((path, dist)) = pending.pop() {
+        let root = path.split('/').next().unwrap().to_owned();
+        if !seen.insert((root.clone(), std::ptr::from_ref(dist))) {
+            continue;
+        }
+        for (item, _) in &dist.items {
+            let name = item.strip_prefix("Base.").unwrap_or(item);
+            if name == "CarKey" {
+                if keys.insert(root.clone()) {
+                    eprintln!("car key reachable via {path}");
+                }
+            }
+            if let Some(nested) = tables.story_bags.get(name) {
+                pending.push((format!("{path}/{name}"), nested));
+            }
+        }
+        for list in &dist.procedural_lists {
+            pending.push((
+                format!("{path}/{}", list.name),
+                &tables.procedural[&list.name],
+            ));
+        }
+        for nested in [dist.junk.as_deref(), dist.bags.as_deref()]
+            .into_iter()
+            .flatten()
+        {
+            pending.push((path.clone(), nested));
+        }
+    }
+    (keys, seen.len())
+}
+
+#[test]
+fn installed_story_bag_vehicle_key_paths() {
+    let data = crate::GameData::load(&crate::find_media_dir().unwrap(), "Muldraugh, KY").unwrap();
+    let tables = &data.loot;
+    let (keys, count) = car_key_paths(
+        tables,
+        tables
+            .story_bags
+            .iter()
+            .map(|(name, d)| (name.clone(), d))
+            .collect(),
+    );
+    eprintln!(
+        "bags={} lists={count} keys={keys:?}",
+        tables.story_bags.len()
+    );
+    for name in [
+        "Bag_FannyPackFront",
+        "Tacklebox",
+        "Briefcase",
+        "Bag_Satchel_Leather",
+        "Handbag",
+        "Purse",
+    ] {
+        assert!(keys.contains(name), "{name}");
+    }
+    // Explicit prefills that still use the no-picker helper must not be
+    // allowed to mint an unbound key after a change to the installed tables.
+    for name in [
+        "Bag_BurglarBag",
+        "Bag_MoneyBag",
+        "Bag_WeaponBag",
+        "Bag_SurvivorBag",
+        "Bag_FoodCanned",
+        "Bag_MedicalBag",
+        "Bag_ProtectiveCaseBulkyAmmo",
+    ] {
+        assert!(tables.story_bags.contains_key(name), "{name}");
+        assert!(!keys.contains(name), "requires vehicle picker: {name}");
+    }
+}
+
+#[test]
+fn installed_stash_vehicle_key_paths() {
+    use std::collections::BTreeSet;
+    let data = crate::GameData::load(&crate::find_media_dir().unwrap(), "Muldraugh, KY").unwrap();
+    let tables = &data.loot;
+    let mut roots = BTreeSet::new();
+    let mut bags = BTreeSet::new();
+    let mut pending = Vec::new();
+    for stash in data.world.stashes().values() {
+        let Some(table) = stash.spawn_table.as_deref() else {
+            continue;
+        };
+        if roots.insert(table) {
+            let room = &tables.rooms[table];
+            for (name, dist) in &room.containers {
+                pending.push((format!("{table}/{name}"), dist));
+            }
+        }
+        // ItemSpawner runs the bag's own list after the cache-specific draw.
+        for container in &stash.containers {
+            let Some(item) = container.item.as_deref() else {
+                continue;
+            };
+            let name = item.strip_prefix("Base.").unwrap_or(item);
+            bags.insert(name);
+            if let Some(dist) = tables.stash_bag(table, name, container.kind.as_deref()) {
+                pending.push((format!("standalone {name}/{table}"), dist));
+            }
+            if let Some(dist) = tables.story_bags.get(name) {
+                pending.push((format!("standalone {name}"), dist));
+            }
+        }
+    }
+    let (keys, count) = car_key_paths(tables, pending);
+    eprintln!(
+        "stashes={} tables={roots:?} bags={bags:?} lists={} keys={keys:?}",
+        data.world.stashes().len(),
+        count
+    );
+    assert_eq!(
+        (data.world.stashes().len(), roots.len(), bags.len()),
+        (125, 11, 4)
+    );
+    assert_eq!(
+        keys,
+        BTreeSet::from(
+            ["GunCache1", "ShotgunCache1", "SurvivorCacheBigBuilding"].map(str::to_owned)
+        )
+    );
+}

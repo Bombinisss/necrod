@@ -115,13 +115,37 @@ impl Rules {
             let lua_table::Value::Number(value) = value else {
                 continue;
             };
-            if !(0.0..=1000.0).contains(value) {
+            self.set_rate(key, *value);
+        }
+    }
+
+    fn set_rate(&mut self, key: &str, value: f64) {
+        if !(0.0..=1000.0).contains(&value) {
+            return;
+        }
+        if key == "Global" {
+            self.global = value as f32;
+        } else {
+            self.rates.insert(key.to_owned(), value as f32);
+        }
+    }
+
+    /// Apply only the supplied fields, preserving inactive per-skill rates when
+    /// switching to the global multiplier and the file defaults on partial edits.
+    pub fn apply_sandbox_options(&mut self, options: &BTreeMap<String, String>) {
+        if let Some(level) = options.get("LevelForMediaXPCutoff").and_then(|v| v.parse::<u8>().ok()) {
+            self.media_cutoff = level.min(10);
+        }
+        for (name, value) in options {
+            let Some(key) = name.strip_prefix("MultiplierConfig.") else {
                 continue;
-            }
-            if key == "Global" {
-                self.global = *value as f32;
-            } else {
-                self.rates.insert(key.clone(), *value as f32);
+            };
+            if key == "GlobalToggle" {
+                if let Ok(enabled) = value.parse() {
+                    self.use_global = enabled;
+                }
+            } else if let Ok(rate) = value.parse() {
+                self.set_rate(key, rate);
             }
         }
     }

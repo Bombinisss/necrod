@@ -41,6 +41,8 @@ pub struct ItemScript {
     pub max_ammo: Option<i32>,
     /// `ConditionMax`, the upper end of the wear roll for a zombie's attached item.
     pub condition_max: u8,
+    pub engine_loudness: f32,
+    pub chance_to_spawn_damaged: u32,
     pub condition_lower_chance: u32,
     pub condition_lower_standard: u32,
     pub remove_on_broken: bool,
@@ -504,6 +506,8 @@ impl Default for ItemScript {
             ammo_type: None,
             max_ammo: None,
             condition_max: 10,
+            engine_loudness: 0.,
+            chance_to_spawn_damaged: 0,
             condition_lower_chance: 10,
             condition_lower_standard: 0,
             remove_on_broken: true,
@@ -1048,6 +1052,8 @@ fn apply_item_property(script: &mut ItemScript, line: &str) {
         "ConditionLowerStandard" => {
             script.condition_lower_standard = value.parse::<f32>().unwrap_or_default() as u32;
         }
+        "engineLoudness" => script.engine_loudness = float(value).unwrap_or_default(),
+        "ChanceToSpawnDamaged" => script.chance_to_spawn_damaged = value.parse().unwrap_or_default(),
         "ConditionLowerChanceOneIn" => {
             if let Ok(chance) = value.parse::<u32>() {
                 script.condition_lower_chance = chance.max(1);

@@ -14,6 +14,8 @@ pub(super) struct LootBatch {
     pub(super) keys: KeyBatch,
     pub(super) maps: Vec<StoreWrite>,
     pub(super) media: Vec<StoreWrite>,
+    pub(super) car_writes: Vec<StoreWrite>,
+    pub(super) gloves: Vec<(TopKey, TopVal)>,
 }
 
 #[derive(Default)]
@@ -77,27 +79,37 @@ impl KeyBatch {
         id: i32,
         room: Option<&str>,
     ) -> Result<Option<ItemRecord>, Reject> {
+        if Self::has_house_key(inv, items) {
+            return Ok(None);
+        }
+        self.issue(inv, pos, registry, id, room, false)
+    }
+
+    pub(super) fn has_house_key(inv: &Inventory, items: &[ItemRecord]) -> bool {
+        items.iter().any(|item| {
+            inv.catalog
+                .info(item.registry_id())
+                .is_some_and(|info| info.script.tags.iter().any(|t| t == "base:buildingkey"))
+                || (inv.catalog.is_bag(item)
+                    && item.bag().is_some_and(|bag| Self::has_house_key(inv, &bag.contents.items)))
+        })
+    }
+
+    pub(super) fn issue(
+        &mut self,
+        inv: &Inventory,
+        pos: (i32, i32, i32),
+        registry: i16,
+        id: i32,
+        room: Option<&str>,
+        in_bag: bool,
+    ) -> Result<Option<ItemRecord>, Reject> {
         let Some(map) = inv.world.authored_map() else {
             return Ok(None);
         };
         let Some(building) = map.building_id_at(pos.0, pos.1, pos.2) else {
             return Ok(None);
         };
-        let mut pending = items.to_vec();
-        while let Some(item) = pending.pop() {
-            if inv
-                .catalog
-                .info(item.registry_id())
-                .is_some_and(|info| info.script.tags.iter().any(|t| t == "base:buildingkey"))
-            {
-                return Ok(None);
-            }
-            if inv.catalog.is_bag(&item) {
-                if let Some(bag) = item.bag() {
-                    pending.extend(bag.contents.items);
-                }
-            }
-        }
         let rooms = map.building_rooms(building);
         let names: Vec<_> = rooms
             .iter()
@@ -109,7 +121,8 @@ impl KeyBatch {
             .entry(building)
             .or_insert_with(|| inv.spawned_keys.get(&building).copied().unwrap_or_default());
         // ItemPickerJava admits the roll at equality, then increments.
-        if *count > (names.len() / 10 + 1).max(2) {
+        let divisor = if in_bag { 5 } else { 10 };
+        if *count > (names.len() / divisor + 1).max(2) {
             return Ok(None);
         }
         let lock = match self.locks.entry(building) {
@@ -300,6 +313,14 @@ impl Inventory {
         &mut self,
         sites: &[ObjectAt],
     ) -> Result<Vec<(ObjectAt, Vec<ItemContainerData>)>, Reject> {
+        self.explore_with_cars(sites, &mut |_, _| Ok(None))
+    }
+
+    pub fn explore_with_cars(
+        &mut self,
+        sites: &[ObjectAt],
+        pick: &mut CarPicker<'_>,
+    ) -> Result<Vec<(ObjectAt, Vec<ItemContainerData>)>, Reject> {
         if sites.is_empty() {
             return Ok(Vec::new());
         }
@@ -335,7 +356,7 @@ impl Inventory {
                 if container == 0 && !data.explored {
                     data.explored = true;
                     let marker = self.refill_marker(&key, &mut batch);
-                    self.fill(data, (x, y, z, object, container), marker, &mut batch)?;
+                    self.fill_from(data, (x, y, z, object, container), marker, &mut batch, None, pick)?;
                     fills.insert(key.clone());
                 }
                 rows.push((key, value));
@@ -349,6 +370,8 @@ impl Inventory {
             fills.remove(key);
         }
         changed.extend(rows.iter().filter(|(key, _)| fills.contains(key)).cloned());
+        changed.extend(batch.gloves);
+        writes.extend(batch.car_writes);
         let previous = std::mem::replace(&mut self.id_rng, batch.rng);
         if let Err(e) = self.write_tops_with(changed, writes) {
             self.id_rng = previous;
@@ -396,6 +419,8 @@ impl Inventory {
             keys: KeyBatch::default(),
             maps: Vec::new(),
             media: Vec::new(),
+            car_writes: Vec::new(),
+            gloves: Vec::new(),
         }
     }
 
@@ -422,7 +447,20 @@ impl Inventory {
         marker: i32,
         max_items: i32,
         (world_hour, rooms): (i32, &[(i32, i32)]),
+        eligible: impl FnMut(i32, i32) -> bool,
+    ) -> Result<Vec<(ContainerId, Vec<ItemRecord>)>, Reject> {
+        self.replenish_with_cars(wx, wy, marker, max_items, (world_hour, rooms), eligible, &mut |_, _| Ok(None))
+    }
+
+    pub fn replenish_with_cars(
+        &mut self,
+        wx: i32,
+        wy: i32,
+        marker: i32,
+        max_items: i32,
+        (world_hour, rooms): (i32, &[(i32, i32)]),
         mut eligible: impl FnMut(i32, i32) -> bool,
+        pick: &mut CarPicker<'_>,
     ) -> Result<Vec<(ContainerId, Vec<ItemRecord>)>, Reject> {
         let previous = self.loot_respawn_hour(wx, wy)?;
         if marker <= 0 || previous == marker {
@@ -502,7 +540,7 @@ impl Inventory {
                 {
                     continue;
                 }
-                self.fill(&mut data, (x, y, z, object, container), marker, &mut batch)?;
+                self.fill_from(&mut data, (x, y, z, object, container), marker, &mut batch, None, pick)?;
                 if data.items.len() == count {
                     continue;
                 }
@@ -546,6 +584,8 @@ impl Inventory {
                 (id, data.items[count..].to_vec())
             })
             .collect();
+        rows.extend(batch.gloves);
+        writes.extend(batch.car_writes);
         let rng = std::mem::replace(&mut self.id_rng, batch.rng);
         if let Err(e) = self.write_tops_with(rows, writes) {
             self.id_rng = rng;

@@ -28,13 +28,17 @@ struct Tile {
     walls: [bool; 2],
 }
 
-struct Floor<'a> {
+pub(in crate::game) struct Floor<'a> {
     game: &'a Game,
     world: &'a WorldMap,
     cache: HashMap<At, Option<Tile>>,
 }
 
-impl Floor<'_> {
+impl<'a> Floor<'a> {
+    pub(in crate::game) fn new(game: &'a Game, world: &'a WorldMap) -> Self {
+        Self { game, world, cache: HashMap::new() }
+    }
+
     fn tile(&mut self, at @ (x, y, z): At) -> Option<Tile> {
         let world = self.world;
         let game = self.game;
@@ -99,7 +103,7 @@ impl Floor<'_> {
         self.eligible(at) && self.tile(at).is_some_and(|tile| !tile.stairs)
     }
 
-    fn eligible(&mut self, at: At) -> bool {
+    pub(in crate::game) fn eligible(&mut self, at: At) -> bool {
         self.tile(at).is_some_and(|t| t.free)
             && !(0..2).any(|axis| self.closed_end(at, axis, -1) && self.closed_end(at, axis, 1))
     }
@@ -114,17 +118,13 @@ fn shift((x, y, z): At, axis: usize, step: i32) -> At {
 }
 
 pub(in crate::game) fn eating_site(game: &Game, world: &WorldMap, body: At, actor: At) -> bool {
-    let mut floor = Floor { game, world, cache: HashMap::new() };
+    let mut floor = Floor::new(game, world);
     floor.spawn_site(actor)
         && (body == actor || game.eating_edge_open(body, actor))
 }
 
 pub(in crate::game) fn actor_sites(game: &Game, world: &WorldMap, room: &Room) -> (Vec<At>, Vec<At>) {
-    let mut floor = Floor {
-        game,
-        world,
-        cache: HashMap::new(),
-    };
+    let mut floor = Floor::new(game, world);
     let mut sites = Vec::new();
     let mut free = Vec::new();
     for &(a, b, w, h) in &room.rectangles {
@@ -157,11 +157,7 @@ impl Game {
         if selection == 6 {
             return (packets, cursor);
         }
-        let mut floor = Floor {
-            game: self,
-            world,
-            cache: HashMap::new(),
-        };
+        let mut floor = Floor::new(self, world);
         for name in names {
             let stash = &world.stashes()[name];
             if stash.zombies == 0 {

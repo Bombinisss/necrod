@@ -19,6 +19,9 @@ pub struct Part {
     pub container_seat: Option<String>,
     pub door: bool,
     pub door_creation: Option<DoorCreation>,
+    pub empty_on_create: bool,
+    #[cfg(test)]
+    pub create_callback: Option<String>,
     pub window: bool,
     pub parent: Option<String>,
     pub light: bool,
@@ -94,6 +97,7 @@ pub struct Script {
     pub name: String,
     pub car_model_name: Option<String>,
     pub never_spawn_key: bool,
+    pub forced_color: Option<[f32; 3]>,
     pub special_loot_chance: u32,
     pub special_key_rings: Vec<String>,
     pub zombie_types: Vec<String>,
@@ -114,6 +118,7 @@ pub struct Script {
     pub trailer_hitch: Option<[f32; 3]>,
     pub durability: [i32; 2],
     pub power: i32,
+    pub engine_loudness: i32,
     pub engine_quality: i32,
     pub engine_idle_speed: f32,
     pub engine_repair_level: u8,
@@ -472,6 +477,11 @@ fn update_part(part: &mut Part, properties: &[Node]) {
         };
         if kind == "lua" {
             if let Some(create) = attribute(content, "create") {
+                #[cfg(test)]
+                { part.create_callback = Some(create.to_owned()); }
+                part.empty_on_create = matches!(create,
+                    "Vehicles.Create.Headlight_Racecar" | "Vehicles.Create.Radio_Racecar"
+                    | "Vehicles.Create.Seat_Racecar");
                 part.door_creation = match create {
                     "Vehicles.Create.Door" => Some(DoorCreation::Side),
                     "Vehicles.Create.TrunkDoor" => Some(DoorCreation::Trunk),
@@ -607,6 +617,11 @@ fn compile(name: String, nodes: &[Node], templates: &BTreeMap<String, Vec<Node>>
     let mut script = Script {
         name,
         car_model_name: attribute(&resolved, "carModelName").map(str::to_owned),
+        forced_color: attribute(&resolved, "forcedColor").and_then(|v| {
+            let mut fields = v.split_whitespace().map(str::parse::<f32>);
+            let hsv = [fields.next()?.ok()?, fields.next()?.ok()?, fields.next()?.ok()?];
+            hsv.into_iter().all(f32::is_finite).then_some(hsv)
+        }),
         never_spawn_key: attribute(&resolved, "neverSpawnKey")
             .is_some_and(|v| v.eq_ignore_ascii_case("true")),
         special_loot_chance: number("specialLootChance", 0).max(0) as u32,
@@ -616,7 +631,8 @@ fn compile(name: String, nodes: &[Node], templates: &BTreeMap<String, Vec<Node>>
             .split(';').map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned).collect(),
         special_key_ring_chance: number("specialKeyRingChance", 0).clamp(0, 100) as u32,
         durability: [number("frontEndHealth", 100), number("rearEndHealth", 100)],
-        power: number("engineForce", 4500),
+        power: number("engineForce", 3000),
+        engine_loudness: number("engineLoudness", 100),
         engine_quality: number("engineQuality", 100),
         engine_idle_speed: scalar(&resolved, "engineIdleSpeed").unwrap_or(750.0),
         engine_repair_level: number("engineRepairLevel", 0).clamp(0, 10) as u8,
@@ -667,6 +683,9 @@ fn compile(name: String, nodes: &[Node], templates: &BTreeMap<String, Vec<Node>>
                     None => {
                         script.parts.push(Part {
                             name: id,
+                            // VehicleParts.createParts sets condition only
+                            // unless a Lua create callback installs the item.
+                            empty_on_create: true,
                             ..Part::default()
                         });
                         script.parts.len() - 1
@@ -730,7 +749,9 @@ fn compile(name: String, nodes: &[Node], templates: &BTreeMap<String, Vec<Node>>
                 *radius = scalar(&properties, "radius").unwrap_or(*radius);
                 *offset = vertical(&properties, "offset").unwrap_or(*offset);
             }
-            "skin" => script.skins += 1,
+            "skin" if attribute(&properties, "texture").is_some_and(|s| !s.trim().is_empty()) => {
+                script.skins += 1;
+            }
             "attachment" => {
                 if id == "trailer" {
                     let local = attribute(&properties, "offset").and_then(parse_offset).unwrap_or_default();
@@ -742,6 +763,13 @@ fn compile(name: String, nodes: &[Node], templates: &BTreeMap<String, Vec<Node>>
         }
     }
     for part in &mut script.parts {
+        // Vehicles.Create.Seat_Racecar installs only the driver's seat.
+        if part.items.is_empty() || (part.empty_on_create && part.container_seat.as_ref()
+            .and_then(|id| script.passenger_access.get(id))
+            .and_then(|seat| seat.area.as_deref()) == Some("SeatFrontLeft"))
+        {
+            part.empty_on_create = false;
+        }
         if part.specific_item.unwrap_or(true) {
             for name in &mut part.items {
                 name.push_str(&mechanic_type.to_string());
@@ -984,6 +1012,37 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn installed_vehicle_creation_callbacks_cover_typed_parts() {
+        let media = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets");
+        let content = VehicleContent::load(&media, "Muldraugh, KY");
+        assert!(content.scripts.len() > 120);
+        let mut callbacks = BTreeMap::new();
+        let mut missing = BTreeMap::new();
+        let mut empty = 0;
+        for script in content.scripts.values() {
+            for part in &script.parts {
+                let Some(callback) = part.create_callback.as_deref() else {
+                    if !part.items.is_empty() {
+                        assert!(part.empty_on_create);
+                        missing.entry(part.name.as_str()).or_insert_with(Vec::new).push(script.name.as_str());
+                    }
+                    continue;
+                };
+                *callbacks.entry(callback).or_insert(0) += 1;
+                let exceptional = matches!(callback, "Vehicles.Create.Headlight_Racecar"
+                    | "Vehicles.Create.Radio_Racecar") ||
+                    (callback == "Vehicles.Create.Seat_Racecar" && part.name != "SeatFrontLeft");
+                assert_eq!(part.empty_on_create, exceptional, "{} {}", script.name, part.name);
+                empty += usize::from(exceptional);
+            }
+        }
+        eprintln!("{} vehicle scripts, {empty} exceptions, callbacks {callbacks:?}", content.scripts.len());
+        assert_eq!(missing, BTreeMap::from([("HoodOrnament", vec!["Base.ModernCar_Martin"])]));
+        assert_eq!(callbacks.len(), 16);
+        assert_eq!(empty, 18);
+    }
 
     #[test]
     fn stock_generated_vehicle_content_loads_part_and_attachment_order() {

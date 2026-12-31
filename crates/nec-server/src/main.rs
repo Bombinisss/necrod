@@ -228,11 +228,9 @@ fn server_nanos() -> i64 {
 }
 
 fn main() {
-    let bind_address: SocketAddr = std::env::args()
-        .nth(1)
-        .unwrap_or_else(|| "127.0.0.1:16261".to_owned())
-        .parse()
-        .expect("bind address must be a socket address");
+    let explicit_bind = std::env::args().nth(1).map(|arg| {
+        arg.parse::<SocketAddr>().expect("bind address must be a socket address")
+    });
     let Some(media) = find_media_dir() else {
         eprintln!(
             "necrod: cannot find the game's media; set NECROD_MEDIA or run from a tree containing assets or Client/media"
@@ -256,10 +254,12 @@ fn main() {
             std::process::exit(1);
         }
     };
-    let policy = game::Game::backup_policy(&options, &options_path, &media).unwrap_or_else(|error| {
-        eprintln!("necrod: reading backup options: {error}");
-        std::process::exit(1);
-    });
+    let (port, policy) = game::Game::startup_settings(&options, &options_path, &media)
+        .unwrap_or_else(|error| {
+            eprintln!("necrod: reading startup options: {error}");
+            std::process::exit(1);
+        });
+    let bind_address = explicit_bind.unwrap_or_else(|| SocketAddr::from(([127, 0, 0, 1], port)));
     let mut backups = backups::Backups::new(path.clone());
     let existing = path.metadata().is_ok_and(|info| info.len() > 0);
     if existing {
@@ -316,7 +316,7 @@ fn main() {
     }
     data.condition.apply_server_options(&options);
     let result = UdpSocket::bind(bind_address).and_then(|socket| {
-        eprintln!("necrod listening on {bind_address}");
+        eprintln!("necrod listening on {}", socket.local_addr()?);
         serve_world(
             socket,
             ServerConfig::default(),
@@ -503,6 +503,7 @@ fn serve_world(
     }
     game.set_health_rules(data.condition.clone());
     game.setup_m7_options(options, options_path, media)?;
+    game.publish_bound_port(socket.local_addr()?.port());
     game.publish_loaded_map(&data.game_map);
     if let Some(media) = media {
         install_basements(media, &data.world, &mut game)?;
@@ -564,6 +565,7 @@ fn serve_world(
     game.load_foraging(media, &data.game_map, sandbox_file.as_deref().unwrap_or(""), seed)?;
     if let Some(lua) = &sandbox_file {
         game.configure_fishing(lua);
+        game.load_sandbox_fields(lua);
     }
     game.load_fires(sandbox_file.as_deref().unwrap_or(""))?;
     game.key_names = data.key_names.clone();
@@ -667,18 +669,17 @@ fn serve_world(
         let busy = ready.len() >= RECEIVE_BATCH && !admin_work;
         // A full reader batch can arrive many times within TICK. Share
         // the previous tick's sample until the next boundary under load.
-        let mut next_clock = busy.then_some(world_due);
+        let mut sample_conditions = !busy || cycle >= world_due;
         for ingress::Datagram { peer, datagram, arrival, receipt, .. } in ready {
             // Transport acknowledgements do not change a gameplay source.
             // Drain the bounded ready batch before the next full simulation pass.
             if !matches!(datagram.first(),Some(0xc0 | 0xa0)) {
                 controls_only = false;
-                // Service the writer for each packet, but share one world
-                // condition sample across ready input. A long batch refreshes
-                // at the server tick interval. The full tick below settles
-                // the remaining elapsed time before timed gameplay actions.
-                let pending = game.write_pending();
-                if !pending && input_clock_due(&mut next_clock, Instant::now()) {
+                // A slow body/visibility pass can itself exceed TICK. Rechecking
+                // wall time after every fragment would trigger another pass
+                // before the next fragment can even reach reassembly. Service
+                // writes per packet, then settle elapsed time at the full tick.
+                if take_input_sample(&mut sample_conditions, game.write_pending()) {
                     game.advance_received_clock();
                 }
                 if game.contact_needs_flush() {
@@ -785,12 +786,8 @@ fn world_pass_due(deadline: &mut Instant, now: Instant, busy: bool) -> bool {
     true
 }
 
-fn input_clock_due(next: &mut Option<Instant>, now: Instant) -> bool {
-    if next.is_some_and(|deadline| now < deadline) {
-        return false;
-    }
-    *next = Some(now + TICK);
-    true
+fn take_input_sample(due: &mut bool, pending: bool) -> bool {
+    !pending && std::mem::take(due)
 }
 
 fn control_wait(deadline: Option<Instant>, now: Instant) -> Option<Duration> {
@@ -1853,7 +1850,7 @@ fn handle_connected(
                         "m2: request #{} from the client: {:?}",
                         session.requests_seen, request.id
                     );
-                    match world_data_body(request.id, game) {
+                    match world_data_body(request.id, session.online_id, game) {
                         Some(body) => {
                             send_request_data(socket, session, request.id, &body)?;
                             eprintln!("m2: answered {:?} with {} bytes", request.id, body.len());
@@ -2908,6 +2905,11 @@ fn send_login_bootstrap(
     sandbox.extend(loot_rates.iter().map(|(key, value)| (*key, value.as_str())));
     let vehicles = game.vehicle_sandbox_options();
     sandbox.extend(vehicles.iter().map(|(key, value)| (*key, value.as_str())));
+    // Computed values (including legacy population conversion) take precedence.
+    // Forward remaining stock settings so a full admin form preserves the file.
+    for (name, value) in game.sandbox_file_fields() {
+        sandbox.entry(name).or_insert(value);
+    }
     if let Some(saved) = game.sandbox_wire() {
         sandbox.extend(
             saved.into_iter().filter(|(name, _)| {
@@ -2929,7 +2931,7 @@ fn send_login_bootstrap(
         role_name: role.name.clone(),
         role_description: role.description.clone(),
     }
-    .encode_with_season(
+    .encode_with_season_and_preset(
         &game.client_options(),
         &sandbox,
         role.wire(&role.ordinals()),
@@ -2938,6 +2940,7 @@ fn send_login_bootstrap(
         game.erosion_season(),
         game.erosion_time(),
         game.clock(),
+        game.sandbox_preset(),
     );
     send_request_data(socket, session, RequestId::ConnectionDetails, &details)?;
     game.trough_baseline_sent(session.online_id);
@@ -2945,14 +2948,17 @@ fn send_login_bootstrap(
     Ok(())
 }
 
-fn world_data_body(id: RequestId, game: &game::Game) -> Option<Vec<u8>> {
+fn world_data_body(id: RequestId, owner: i16, game: &mut game::Game) -> Option<Vec<u8>> {
     match id {
         RequestId::ZombieOutfitDescriptors => {
             Some(world_data::persistent_outfits_from(&game.outfit_seeds.0))
         }
         RequestId::PlayerZombieDescriptors => Some(game.player_zombie_descriptors()),
         RequestId::RadioData => Some(game.radio.index()),
-        RequestId::PlayerVisited => Some(world_data::player_visited()),
+        RequestId::PlayerVisited => game.player_visited(owner).unwrap_or_else(|error| {
+            eprintln!("world map: cannot load exploration for connection {owner}: {error}");
+            None
+        }),
         RequestId::WorldMap => Some(game.map_symbol_snapshot()),
         // `ConnectionDetails` is never requested by the client.
         _ => None,
@@ -3621,7 +3627,7 @@ mod tests {
     }
 
     #[test]
-    fn stock_none_stops_new_chunk_spawns_and_survives_restart_and_late_join() {
+    fn legacy_population_switch_to_none_survives_restart_and_late_join() {
         let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
         let client = UdpSocket::bind("127.0.0.1:0").unwrap();
         client
@@ -3670,9 +3676,14 @@ mod tests {
                 ("Zombies", "6"),
                 ("ZombieConfig.PopulationMultiplier", "0.0"),
             ],
-            "Apocalypse",
+            "Extinction",
         );
+        // A custom selector edit retains the last selected preset label.
+        assert_eq!(game.sandbox_preset(), "Apocalypse");
         assert!(game.on_sandbox_options(1, &options).is_some());
+        assert_eq!(game.sandbox_preset(), "Extinction");
+        let joining = read_login_sandbox(&socket, &client, &data, &mut game);
+        assert_eq!(joining["Zombies"], "6");
         assert_eq!(game.spawn_chunk_zombies(&data.population, 2, 0, &chunk), 0);
         assert_eq!(
             game.zombies.len(),
@@ -3766,6 +3777,7 @@ mod tests {
         for _ in 0..count {
             sandbox.insert(read.utf().unwrap(), read.utf().unwrap());
         }
+        assert_eq!(read.utf().unwrap(), game.sandbox_preset());
         sandbox
     }
 
@@ -3949,18 +3961,19 @@ mod tests {
     }
 
     #[test]
-    fn input_clock_shares_one_boundary_and_long_drains_do_not_starve_time() {
-        let start = Instant::now();
-        let mut next = None;
-        assert!(input_clock_due(&mut next, start));
-        for n in 0..256 {
-            assert!(!input_clock_due(&mut next, start + TICK * n / 256));
+    fn input_clock_samples_once_even_when_the_sample_itself_overruns_a_tick() {
+        let mut due = true;
+        assert!(!take_input_sample(&mut due, true));
+        assert!(take_input_sample(&mut due, false));
+        // A ready batch is already bounded. Neither elapsed wall time
+        // nor completing another pending write inside it rearms this sample.
+        for n in 0..4 * RECEIVE_BATCH {
+            assert!(!take_input_sample(&mut due, n % 7 == 0));
         }
-        assert!(input_clock_due(&mut next, start + TICK));
-        assert!(input_clock_due(&mut next, start + TICK * 5));
-        assert!(!input_clock_due(&mut next, start + TICK * 5));
-        // A new ready batch starts at the current time, even within TICK.
-        assert!(input_clock_due(&mut None, start + TICK * 5));
+        let mut early = false;
+        assert!(!take_input_sample(&mut early, false));
+        let mut next = true;
+        assert!(take_input_sample(&mut next, false));
     }
 
     #[test]

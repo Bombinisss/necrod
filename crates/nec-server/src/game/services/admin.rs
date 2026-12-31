@@ -558,7 +558,11 @@ impl Game {
             }
             _ => return None,
         };
-        self.commit_accounts(next).ok()?;
+        if action == 1 {
+            self.commit_account_removal(next, &previous.users.get(&key)?.username).ok()?;
+        } else {
+            self.commit_accounts(next).ok()?;
+        }
         // NetworkUserActionPacket does not add incidents to the user's
         // history. Audit the operation separately, never its credential.
         if let Some(operation) = [

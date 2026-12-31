@@ -70,8 +70,8 @@ impl Storage {
         match bytes.split_first()? {
             (1, []) => Some(Self::Carried),
             (2, epoch) => Some(Self::Floor(u64::from_be_bytes(epoch.try_into().ok()?))),
-            (3, appliance) => Some(Self::Fridge(Appliance::decode(appliance)?)),
-            (4, appliance) => Some(Self::Freezer(Appliance::decode(appliance)?)),
+            (tag @ (3 | 7), appliance) => Some(Self::Fridge(Appliance::decode(appliance, *tag == 3)?)),
+            (tag @ (4 | 8), appliance) => Some(Self::Freezer(Appliance::decode(appliance, *tag == 4)?)),
             (5, container) => Some(Self::AmbientContainer(ContainerSite::decode(container)?)),
             (6, container) if container.len() == 12 => Some(Self::BuiltContainer {
                 durable: i32::from_be_bytes(container[..4].try_into().ok()?),
@@ -85,8 +85,10 @@ impl Storage {
         match self {
             Self::Carried => vec![1],
             Self::Floor(epoch) => [vec![2], epoch.to_be_bytes().to_vec()].concat(),
-            Self::Fridge(appliance) => appliance.encode(3),
-            Self::Freezer(appliance) => appliance.encode(4),
+            // Preserve existing grid-capable saves. Off-grid appliances still
+            // need an interval for thawing, age, and generator transitions.
+            Self::Fridge(appliance) => appliance.encode(if appliance.grid_eligible { 3 } else { 7 }),
+            Self::Freezer(appliance) => appliance.encode(if appliance.grid_eligible { 4 } else { 8 }),
             Self::AmbientContainer(container) => container.encode(5),
             Self::BuiltContainer { durable, food_epoch } => {
                 let mut bytes = vec![6];
@@ -318,13 +320,14 @@ impl ContainerSite {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct Appliance {
+    pub(super) grid_eligible: bool,
     pub(super) site: ApplianceSite,
     pub(super) food_epoch: u64,
     pub(super) generator: GeneratorProof,
 }
 
 impl Appliance {
-    fn decode(bytes: &[u8]) -> Option<Self> {
+    fn decode(bytes: &[u8], grid_eligible: bool) -> Option<Self> {
         let (basic, generator) = bytes.split_at_checked(28)?;
         let generator = if generator.is_empty() {
             GeneratorProof::default()
@@ -334,6 +337,7 @@ impl Appliance {
         let container = ContainerSite::decode(basic)?;
         Some(Self {
             site: container.site,
+            grid_eligible,
             food_epoch: container.food_epoch,
             generator,
         })
@@ -581,6 +585,16 @@ impl FridgeRules {
     }
 }
 
+/// Food.updateRotting checks isRotten before adding the signed Java delay.
+/// Even when that sum wraps, fresh food must stay in the container.
+pub fn rotten_food_due(food: &FoodTail, days: i32) -> bool {
+    days >= 0 && food.fertilized.is_none() && food.off_age_max.is_some_and(|limit| {
+        limit != 1_000_000_000
+            && food.age >= limit as f32
+            && food.age > limit.wrapping_add(days) as f32
+    })
+}
+
 /// Stock Food.getFoodRotSpeed, shared by container and hutch ageing.
 pub fn food_rot_multiplier(selector: u8) -> f32 {
     match selector {
@@ -627,7 +641,7 @@ impl Clock {
             }
             Storage::Fridge(appliance) => {
                 let (epoch, powered) = self.grid.at(self.world_age as f32)?;
-                let powered = powered && !appliance.generator.unplugged;
+                let powered = appliance.grid_eligible && powered && !appliance.generator.unplugged;
                 Some(if powered {
                     Thermal::PoweredFridge(epoch)
                 } else {
@@ -636,7 +650,7 @@ impl Clock {
             }
             Storage::Freezer(appliance) => {
                 let (epoch, powered) = self.grid.at(self.world_age as f32)?;
-                let powered = powered && !appliance.generator.unplugged;
+                let powered = appliance.grid_eligible && powered && !appliance.generator.unplugged;
                 // A grid setting epoch and two off observations prove a wholly
                 // off interval in the admitted generator-free static model.
                 Some(if powered {
@@ -925,12 +939,7 @@ impl<'a> Batch<'a> {
 
     pub(super) fn should_remove_rotten(&self, item: &ItemRecord) -> bool {
         self.removal_days.is_some_and(|days| {
-            item.food().is_some_and(|food| {
-                let Some(off_age) = food.off_age_max.filter(|age| *age != 1_000_000_000) else {
-                    return false;
-                };
-                food.fertilized.is_none() && food.age > off_age.wrapping_add(days) as f32
-            })
+            item.food().is_some_and(|food| rotten_food_due(&food, days))
         })
     }
 
@@ -1487,7 +1496,7 @@ impl<'a> Batch<'a> {
                     .filter(|a| !a.generator.unplugged) {
                     self.clock
                         .fridge
-                        .age_hours(food.last_aged, hour, appliance.generator.powered)
+                        .age_hours(food.last_aged, hour, appliance.generator.local)
                 } else {
                     f64::from(hour - food.last_aged)
                 };

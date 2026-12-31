@@ -5,11 +5,14 @@ use nec_persist::{Key, StoreWrite};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io;
 
+mod spawns;
+
 type Chunk = (i32, i32);
-type Sight = (i32, i32, i32, Option<u32>);
+type Sight = (i32, i32, i32);
 
 #[derive(Default)]
 pub(super) struct Discovery {
+    retry: HashSet<Chunk>,
     prejoin_cells: HashSet<(i32, i32)>,
     load_generation: u64,
     arrival: HashMap<(i32, i32), u64>,
@@ -105,12 +108,20 @@ impl Game {
         let mut writes = Vec::new();
         self.stage_story_discovery(building, &rooms, &mut writes)?;
         let (cx, cy) = building.cell;
-        for (index, room) in rooms {
-            if room.level.abs_diff(level) > 1 {
+        let mut new = HashSet::new();
+        for (index, room) in &rooms {
+            // Dedicated shouldSpawnZombiesOnLevel checks all connected players.
+            if room.level.abs_diff(level) > 1
+                && !self.positions.values().any(|pos| room.level.abs_diff(pos.2.floor() as i32) <= 1)
+            {
                 continue;
             }
+            let index = *index;
+            if self.inventory.store().try_meta(&room_visit(building.cell, index))?.is_none() {
+                new.insert(index);
+            }
             let id = (i64::from((cy << 16) | cx) << 32) | index as i64;
-            for (x, y, w, h) in room.rectangles {
+            for &(x, y, w, h) in &room.rectangles {
                 if w <= 0 || h <= 0 {
                     continue;
                 }
@@ -140,7 +151,7 @@ impl Game {
                 ids.into_iter().flat_map(i64::to_be_bytes).collect(),
             ));
         }
-        self.inventory.store_mut().commit(&writes)?;
+        self.populate_discovered_rooms(building, &rooms, &new, writes)?;
         self.discovery.checked.insert((building, level));
         Ok(())
     }
@@ -149,51 +160,40 @@ impl Game {
         &mut self,
         player: i16,
         position: (f32, f32, f32),
-        facing: Option<f32>,
     ) -> io::Result<()> {
-        if self.player_invisible(player) || self.dead.contains(&player) {
+        if self.dead.contains(&player) {
             return Ok(());
         }
         let (x, y, z) = position;
         let (px, py, level) = (x.floor() as i32, y.floor() as i32, z.floor() as i32);
-        let sample = (px, py, level, facing.map(f32::to_bits));
+        let sample = (px, py, level);
         if self.discovery.last.get(&player) == Some(&sample) {
             return Ok(());
         }
         let Some(world) = self.map.as_ref() else {
             return Ok(());
         };
-        let mut visible = HashMap::new();
-        let direction = facing.map(f32::sin_cos);
-        let dot = self.loot_min_dot(player);
-        {
-            let mut clear = self.zombie_sight_checker((px, py, level));
-            // An interior square identifies the entire building, so only
-            // other buildings need the shorter outdoor visibility search.
-            if let (Some(b), Some((_, index))) = (
-                world.building_id_at(px, py, level),
-                world.room_id_at(px, py, level),
-            ) {
-                visible.insert(b, index);
+        // ServerLOS.calcLOS calls checkRoomSeen even when CalcVisibility
+        // rejects a ghost or a wall blocks sight. A player's own building is
+        // discovered together. Other buildings require a center within 10 tiles.
+        let mut visible = Vec::new();
+        if let (Some(b), Some((_, index))) = (
+            world.building_id_at(px, py, level),
+            world.room_id_at(px, py, level),
+        ) {
+            visible.push((b, index));
+        }
+        for (tx, ty) in world.room_tiles_in([px - 10, py - 10, px + 11, py + 11], level) {
+            let (dx, dy) = (tx as f32 + 0.5 - x, ty as f32 + 0.5 - y);
+            if dx * dx + dy * dy >= 100.0 {
+                continue;
             }
-            if let Some((sin, cos)) = direction {
-                for (tx, ty) in world.room_tiles_in([px - 10, py - 10, px + 11, py + 11], level) {
-                    let (dx, dy) = (tx as f32 + 0.5 - x, ty as f32 + 0.5 - y);
-                    if dx.abs() + dy.abs() >= 10.0 || dx * cos + dy * sin < dot * dx.hypot(dy) {
-                        continue;
-                    }
-                    let Some(b) = world.building_id_at(tx, ty, level) else {
-                        continue;
-                    };
-                    if visible.contains_key(&b) || self.discovery.checked.contains(&(b, level)) {
-                        continue;
-                    }
-                    if let Some((_, index)) = world.room_id_at(tx, ty, level) {
-                        if clear((tx, ty, level)) {
-                            visible.insert(b, index);
-                        }
-                    }
-                }
+            let Some(b) = world.building_id_at(tx, ty, level) else { continue };
+            if self.discovery.checked.contains(&(b, level)) || visible.iter().any(|(id, _)| *id == b) {
+                continue;
+            }
+            if let Some((_, index)) = world.room_id_at(tx, ty, level) {
+                visible.push((b, index));
             }
         }
         for (building, index) in visible {
@@ -216,15 +216,15 @@ fn spotted_kitchen_matches_stock_room_ids_and_explored_spawn_stays_empty() {
     let mut writes = vec![];
     game.stage_spawn_building_exploration(1, &mut writes);
     game.inventory.store_mut().commit(&writes).unwrap();
-    game.observe_rooms(1, (10779.5, 9424.5, 0.), None).unwrap();
+    game.observe_rooms(1, (10779.5, 9424.5, 0.)).unwrap();
     assert!(game.spawned_rooms(1347, 1178).unwrap().is_empty());
     let at = (10744.5, 9410.5, 0.);
     fail();
-    assert!(game.observe_rooms(1, at, None).is_err());
+    assert!(game.observe_rooms(1, at).is_err());
     assert!(game.spawned_rooms(1343, 1176).unwrap().is_empty());
-    game.observe_rooms(1, at, None).unwrap();
+    game.observe_rooms(1, at).unwrap();
     game.discovery = Discovery::default();
-    game.observe_rooms(2, at, None).unwrap();
+    game.observe_rooms(2, at).unwrap();
     for (x, y, expected) in [
         (
             1343,

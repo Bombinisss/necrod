@@ -290,7 +290,7 @@ impl Game {
                     writes,
                     None,
                     |inventory, records, _| {
-                        inventory.commit_stash_storage(&[], &[], &[], edits, records, &offsets)
+                        inventory.commit_stash_storage(&[], &[], &[], edits, records, &offsets, &mut |_, _| Ok(None))
                     },
                 )
             })

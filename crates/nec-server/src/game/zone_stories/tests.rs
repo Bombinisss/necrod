@@ -804,6 +804,10 @@ fn sad_camp_floor_bags_use_their_own_stock_distributions() {
         for _ in 0..64 {
             out.item(&mut game, [3556.5, 6702.5], name);
         }
+        // Floor bags are resolved together after layout, before the scene commit.
+        assert_eq!(out.bag_fills.len(), 64);
+        let claims = game.stage_scene_bags(&mut out.edits, &out.bag_fills, &mut vec![]).unwrap();
+        assert!(claims.is_empty());
         let filled = out.edits.iter().filter(|e| !e.insert.as_ref().unwrap()
             .bag().unwrap().contents.items.is_empty()).count();
         // The plain Cooler has empty main and junk lists. Cooler_Beer is a different item.

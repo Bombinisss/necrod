@@ -12,6 +12,10 @@ mod editor_alarms;
 mod clocks;
 pub(super) use clocks::StopAlarm;
 
+// BuildingDef starts with this offset. Only an initial positive alarm roll
+// replaces it. Explicitly arming a building changes the flag, not its battery.
+const DEFAULT_ALARM_DECAY: i32 = 10_000_000;
+
 #[derive(Clone, Copy)]
 struct Clip {
     radius: f32,
@@ -952,7 +956,7 @@ impl Game {
         let Some(building) = map.building_id_at(x, y, z) else { return "Not in a room" };
         // Stock arms even an already explored building, then consumes the alarm
         // and explores every room whether or not the grid still supplies power.
-        let decay = self.sounds.initial_alarms.get(&building).copied().unwrap_or(0);
+        let decay = self.sounds.initial_alarms.get(&building).copied().unwrap_or(DEFAULT_ALARM_DECAY);
         let center = self.alarm_center(building, room, decay);
         let mut writes = vec![StoreWrite::put(Self::building_alarm_key(building), vec![1])];
         self.stage_spawn_building_exploration(actor, &mut writes);
@@ -1265,7 +1269,7 @@ mod tests {
     }
 
     #[test]
-    fn command_alarm_rearms_explored_rooms_but_requires_power_and_a_committed_save() {
+    fn command_alarm_rearms_with_the_original_battery_after_a_committed_save() {
         let media = nec_game::find_media_dir().unwrap();
         let data = nec_game::GameData::load(&media, "Muldraugh, KY").unwrap();
         let (store, fail) = nec_game::fixtures::store_with_failure_injection(Box::new(nec_persist::MemoryStore::new()));
@@ -1290,7 +1294,18 @@ mod tests {
             assert!(game.inventory.store().meta(&key).is_some());
         }
         game.outbox.clear();
+        game.world_age = 75.0 * 24.0;
+        assert!(!game.sounds.initial_alarms.contains_key(&id));
+        assert_eq!(game.command_alarm(Some(1)), "Alarm sounded");
+        assert!(game.outbox.iter().any(|m| m.kind == PacketType::AddAlarm));
+        game.outbox.clear();
+        game.sandbox.pump.electricity_shut = i32::MAX;
+        assert_eq!(game.command_alarm(Some(1)), "Alarm sounded");
+        assert!(!game.outbox.iter().any(|m| m.kind == PacketType::AddAlarm));
+
         game.world_age = 15.0 * 24.0;
+        game.sandbox.pump.electricity_shut = 14;
+        game.sounds.initial_alarms.insert(id, 0);
         assert_eq!(game.command_alarm(Some(1)), "Alarm sounded");
         assert!(!game.outbox.iter().any(|m| m.kind == PacketType::AddAlarm));
         game.sounds.initial_alarms.insert(id, 2);

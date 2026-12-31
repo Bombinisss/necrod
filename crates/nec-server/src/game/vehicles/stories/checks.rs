@@ -64,6 +64,7 @@ fn road_story_all_registered_scenes_publish_with_completed_markers() {
             let open = || {
                 let store = nec_persist::SqliteStore::open(&path).unwrap();
                 let mut game = Game::new(data.inventory(Box::new(store), 523));
+                game.key_names = data.key_names.clone();
                 game.set_world(data.world.clone());
                 game.set_outfits(data.outfit_items.clone(), data.population.table.clone());
                 game.live_population = Arc::new(data.population.clone());
@@ -401,9 +402,17 @@ fn road_story_all_registered_scenes_publish_with_completed_markers() {
                     .iter()
                     .flat_map(|(_, _, b)| b.iter())
                     .flat_map(|(_, _, bytes)| ItemContainerData::decode(bytes).unwrap().items)
-                    .filter_map(|i| i.key().map(|k| k.key_id))
-                    .filter(|&k| k == vehicle.key_id)
+                    .filter(|item| item.key().is_some_and(|k| k.key_id == vehicle.key_id))
                     .collect();
+                for key in &keys {
+                    let script = &content.scripts[&vehicle.script];
+                    let model = script.car_model_name.as_deref()
+                        .unwrap_or_else(|| vehicle.script.rsplit('.').next().unwrap());
+                    let label = format!("Vehicle Key - {}", data.key_names.vehicle_name(model).unwrap_or(model));
+                    assert_eq!(key.saved_display_name(), Some(label.as_str()));
+                    assert_eq!(key.packed_rgb(), Some(super::super::editor::key_tint(vehicle.color())));
+                    eprintln!("{kind:?} {label}");
+                }
                 assert!(game.story_keys.is_empty());
                 assert_eq!(
                     keys.len(),
@@ -675,9 +684,90 @@ fn road_story_all_registered_scenes_publish_with_completed_markers() {
                 cold = open();
                 assert_eq!(counts(&cold), after);
             }
+            if kind == FlippedCrash {
+                let legacy: Resident = serde_json::from_str(
+                    r#"{"CrashVictim":{"at":[11524,9606,0],"seed":729,"outfit":null,"key":123}}"#
+                ).unwrap();
+                assert!(matches!(legacy, Resident::CrashVictim { key: Some(123), style: None, .. }));
+                let car = &cold.vehicles.live[&1].saved;
+                let wanted = cold.vehicle_key_style(car);
+                let key = cold.styled_vehicle_key(car.key_id, None).unwrap();
+                assert_eq!(key.saved_display_name(), Some(wanted.name.as_str()));
+                assert_eq!(key.packed_rgb(), Some(wanted.tint));
+
+                // Simulate an interrupted queue with a key whose car is gone.
+                let mut pending = Outdoor::default();
+                let id = 987654321;
+                assert!(!cold.vehicles.live.values().any(|c| c.saved.key_id == id));
+                pending.residents.push(Resident::CrashVictim {
+                    at: (11524, 9606, 0),
+                    offset: [0.5; 2],
+                    seed: 729,
+                    outfit: None,
+                    key: Some(id),
+                    style: Some(crate::game::outdoor::CrashKeyStyle {
+                        name: "Vehicle Key - Original".into(),
+                        tint: [33, 75, 120],
+                    }),
+                });
+                pending.publish(&mut cold, "test:pending-key", vec![]).unwrap();
+                drop(cold);
+                cold = open();
+                assert!(cold.resume_outdoor("test:pending-key").unwrap());
+                let restored = snapshot(&cold);
+                let keys: Vec<_> = restored.iter()
+                    .flat_map(|(_, _, bodies)| bodies)
+                    .flat_map(|(_, _, raw)| ItemContainerData::decode(raw).unwrap().items)
+                    .filter(|item| item.key().is_some_and(|k| k.key_id == id))
+                    .collect();
+                assert_eq!(keys.len(), 1);
+                assert_eq!(keys[0].saved_display_name(), Some("Vehicle Key - Original"));
+                assert_eq!(keys[0].packed_rgb(), Some([33, 75, 120]));
+                drop(cold);
+                cold = open();
+                assert!(cold.resume_outdoor("test:pending-key").unwrap());
+                assert_eq!(snapshot(&cold), restored);
+            }
             drop(cold);
             std::fs::remove_file(path).unwrap();
         }
     }
     assert_eq!(kinds.len(), 23);
+}
+
+#[test]
+fn road_story_resolves_region_before_damage_and_claims_once_per_batch() {
+    let media = nec_game::find_media_dir().unwrap();
+    let content = VehicleContent::load(&media, "Muldraugh, KY");
+    let game = super::super::tests::stock_vehicle_game();
+    let chunk = (11525 / 8, 9606 / 8);
+    let road = content.roads(chunk).iter().find(|r| r.bounds == [11512, 9603, 195, 6]).unwrap();
+    let mut rng = Rng::new(5143);
+    let mut layout = content.road_layout(CarCrash, road, chunk, &mut rng).unwrap();
+    for (i, car) in layout.cars.iter_mut().enumerate() {
+        car.smashed = false;
+        car.spawn.script = "Base.PickUpTruck_Camo".into();
+        car.spawn.position = if i == 0 { [13252., 3084., 0.] } else { [10643., 9462., 0.] };
+        car.pending_face = Some(0);
+    }
+    let mut writes = vec![];
+    assert!(game.resolve_road_models(&content, &mut layout, &mut rng, &mut writes));
+    assert_eq!(layout.cars[0].spawn.script, "Base.PickUpTruckSmashedFront");
+    assert!(layout.cars[0].smashed);
+    assert_eq!(layout.cars[1].spawn.script, "Base.PickUpTruck_Camo");
+    assert!(!layout.cars[1].smashed);
+    assert!(writes.is_empty());
+    let seed = (1..200).find(|&seed| {
+        let mut r = Rng::new(seed);
+        let first = r.below(4);
+        first != 0 && first == r.below(4)
+    }).unwrap();
+    for car in &mut layout.cars {
+        car.spawn.script = "Base.RaceCarBurnt".into();
+        car.smashed = false;
+    }
+    assert!(game.resolve_road_models(&content, &mut layout, &mut Rng::new(seed), &mut writes));
+    assert_eq!(writes.len(), 1);
+    assert_ne!(layout.cars[0].spawn.script, "Base.RaceCarBurnt");
+    assert_eq!(layout.cars[1].spawn.script, "Base.RaceCarBurnt");
 }

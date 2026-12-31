@@ -480,6 +480,7 @@ impl Game {
         let mut rng = Rng::new(self.zombie_seed ^ 0x686f757365 ^ ((wx as u64) << 32) ^ wy as u64);
         let mut edits = Vec::new();
         let mut positions = HashMap::new();
+        let mut fills = HashMap::new();
         let mut houses = HashMap::new();
         let mut children = HashMap::new();
         let mut selected = std::collections::HashSet::new();
@@ -538,12 +539,10 @@ impl Game {
                 let Some(item) = story_item(&self.inventory, name, id, cooked) else {
                     continue;
                 };
-                let mut item = if fill {
-                    self.inventory
-                        .fill_story_bag(item, [x as f32, y as f32, z as f32])
-                } else {
-                    item
-                };
+                if fill && item.bag().is_some() {
+                    fills.insert(id, nec_game::inventory::SceneBag::Ground([x as f32, y as f32, z as f32]));
+                }
+                let mut item = item;
                 let angle =
                     angle.unwrap_or_else(|| Rng::new(self.zombie_seed ^ id as u64).below(360));
                 let _ = item.set_world_z_rotation(angle as f32);
@@ -560,8 +559,7 @@ impl Game {
                 });
             }
         }
-        self.inventory
-            .commit_story_batch(&edits, records, &positions)
+        self.commit_clutter(&mut edits, &fills, records, &positions)
             .map_err(|e| io::Error::other(format!("house clutter: {e:?}")))
     }
 }

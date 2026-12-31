@@ -148,7 +148,7 @@ impl Game {
             .copied()
             .filter(|&(x, y, _, _)| Some((x.div_euclid(64), y.div_euclid(64))) != last)
             .collect();
-        self.inventory.explore_map_storage(&earlier).map_err(err)?;
+        self.explore_storage_with_cars(&earlier).map_err(err)?;
         let mut explored = Vec::new();
         for (x, y, z, index) in sites {
             let slots = self

@@ -397,6 +397,7 @@ impl Game {
                     seed: rng.next_u64(),
                     outfit,
                     key: (victim_key == Some(index)).then_some(cars[0].key_id),
+                    style: (victim_key == Some(index)).then(|| self.vehicle_key_style(&cars[0])),
                 });
                 continue;
             }
@@ -520,7 +521,9 @@ impl Game {
         if inventory.catalog().lookup(name).and_then(|id| inventory.catalog().info(id))
             .is_some_and(|info| info.script.kind == "container")
         {
-            if let Ok(item) = inventory.prefilled_story_bag(name, [pos[0], pos[1], 0.]) {
+            let id = inventory.allocate_container_id();
+            if let Some(item) = inventory.story_prop(name, id).filter(|item| item.bag().is_some()) {
+                scene.bag_fills.insert(id, nec_game::inventory::SceneBag::Double([pos[0], pos[1], 0.]));
                 scene.floor_record(pos, item);
                 return;
             }
@@ -598,6 +601,43 @@ fn jitter(max: f32, rng: &mut Rng) -> f32 {
 fn bag_site(l: &RoadLayout, rng: &mut Rng) -> [f32; 2] {
     l.point(l.side * (1.5 + jitter(1.5, rng)), -1.5 + jitter(0.8, rng))
 }
+#[cfg(test)]
+#[test]
+fn road_story_double_bag_draws_ignore_the_pending_car() {
+    use nec_game::loot::LootTables;
+    let media = nec_game::find_media_dir().unwrap();
+    let mut data = nec_game::GameData::load(&media, "Muldraugh, KY").unwrap();
+    data.loot = LootTables::parse(
+        "local distributionTable = { Briefcase = { rolls = 1, items = { 'CarKey', 10000, 'Pen', 10000 },
+        junk = { rolls = 1, items = { 'Pencil', 10000 } } } }", "");
+    let content = Arc::new(VehicleContent::load(&media, "Muldraugh, KY"));
+    let mut game = Game::new(data.inventory(Box::new(nec_persist::MemoryStore::new()), 4242));
+    game.set_world(data.world.clone());
+    game.set_vehicle_content(content.clone(), VehicleRules::default()).unwrap();
+    game.positions.insert(1, (10639., 10267., 0.));
+    let spawn = Spawn { script: "Base.CarNormal".into(), key: "pending".into(),
+        position: [10640., 10268., 0.], facing_east: true };
+    let car = sample(&spawn, 1, &content.scripts[&spawn.script], &mut game.inventory, VehicleRules::default(), None);
+    let lock = car.key_id;
+    for loaded in [false, true] {
+        let mut scene = Outdoor::default();
+        let mut writes = if loaded { vec![] } else { vec![car.write().unwrap()] };
+        game.road_drop(&mut scene,[10639.,10267.],"Base.Briefcase",&mut Rng::new(1));
+        let claims = game.stage_scene_bags(&mut scene.edits,&scene.bag_fills,&mut writes).unwrap();
+        assert_eq!(claims.len(),usize::from(loaded));
+        let items = scene.edits[0].insert.as_ref().unwrap().bag().unwrap().contents.items;
+        for kind in ["Base.Pen", "Base.Pencil"] {
+            let reg = game.inventory.catalog().lookup(kind).unwrap();
+            assert_eq!(items.iter().filter(|i|i.registry_id()==reg).count(),2);
+        }
+        assert_eq!(items.len(),4+usize::from(loaded));
+        assert_eq!(items.iter().filter(|i|i.key().is_some_and(|k|k.key_id==lock)).count(),usize::from(loaded));
+        if !loaded {
+            game.vehicles.add(car.clone(), &mut game.inventory).unwrap();
+        }
+    }
+}
+
 #[cfg(test)]
 #[test]
 fn road_story_animal_draws_follow_stock_pools() {

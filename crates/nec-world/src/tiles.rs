@@ -40,6 +40,8 @@ struct Sheet {
 /// does not have to send them: it has to *agree* with them.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TileContainers {
+    /// ItemContainer.isFridge also consults IsFridge on the parent sprite.
+    pub is_fridge: bool,
     /// Stock emptyTrash checks this sprite property, not the loot category.
     pub is_trash_can: bool,
     /// The `container` property: `counter`, `shelves`, `crate`, ...
@@ -66,6 +68,7 @@ impl TileContainers {
 pub struct MoveableTile {
     /// One-based stock grid index and total slots, including upper levels.
     pub grid: Option<(i32, i32)>,
+    pub grid_size: Option<(i32, i32)>,
     pub properties: Vec<(String, String)>,
 }
 
@@ -1168,6 +1171,7 @@ impl TileTable {
                         }
                         "ContainerCapacity" => containers.primary_capacity = value.parse().ok(),
                         "IsTrashCan" => containers.is_trash_can = true,
+                        "IsFridge" => containers.is_fridge = true,
                         "Freezer" => containers.freezer = true,
                         "FreezerCapacity" => containers.freezer_capacity = value.parse().ok(),
                         _ => {}
@@ -1282,6 +1286,7 @@ impl TileTable {
                         id,
                         MoveableTile {
                             grid: footprints.get(&index).map(|g| g.grid),
+                            grid_size: footprints.get(&index).map(|g| g.size),
                             properties: properties.clone(),
                         },
                     );
@@ -1996,6 +2001,18 @@ mod tests {
         assert!(tiles.blocks_sheet_rope(&[id(1)]));
         assert!(tiles.can_tie_sheet_rope(&[id(0), id(2)]));
         assert!(!tiles.can_tie_sheet_rope(&[id(0)]));
+    }
+
+    #[test]
+    fn fridge_property_preserves_the_original_loot_type() {
+        let table = table_of("shop", &[
+            &[("container", "displaycasebutcher"), ("IsFridge", "")],
+            &[("container", "displaycasebakery")],
+        ]);
+        let lookup = |name| table.containers_of(table.sprite_id(name).unwrap()).unwrap();
+        assert_eq!(lookup("shop_0").primary.as_deref(), Some("displaycasebutcher"));
+        assert!(lookup("shop_0").is_fridge);
+        assert!(!lookup("shop_1").is_fridge);
     }
 
     #[test]

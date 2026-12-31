@@ -145,10 +145,14 @@ impl Game {
         let mut zombie = self.live_population.zombie_at(&self.sandbox, -1, (x, y), room.as_deref(), rng);
         zombie.z = Some(z as i8);
         use crate::game::StoryBodyKind::{Bathroom, CrashVictim, Dressed, Marked, RoadVictim, Worn};
-        if let Some((_, _, Dressed(_, outfit) | Worn(_, Some(outfit)) | CrashVictim(Some(outfit), _))) = random_body {
-            zombie.outfit_id = outfit;
-        }
-        let outfit = group.map_or(zombie.outfit_id, |g| g.0);
+        // createRealZombieAlways rolls building and vehicle keys before
+        // createRandomDeadBody dresses the actor. Keep the spawn identity
+        // for eligibility while saving the final costume on the corpse.
+        let dressed = match random_body {
+            Some((_, _, Dressed(_, id) | Worn(_, Some(id)) | CrashVictim(Some(id), ..))) => id,
+            _ => zombie.outfit_id,
+        };
+        let outfit = group.map_or(dressed, |g| g.0);
         let (female, _, _) = nec_game::outfit_table::unpack(outfit);
         // Negative IDs are never allocated to living ordinary zombies.
         self.ensure_zombie_appearance(-1, outfit);
@@ -211,11 +215,18 @@ impl Game {
                 }
             }
         }
-        if let Some((_, _, CrashVictim(_, Some(key_id)))) = random_body {
-            items.items.push(self.bare_story_key(key_id).map_err(|e| e.to_string())?);
+        let mut writes: Vec<_> = story_progress.iter().map(|p| p.1.clone()).collect();
+        let mut ring_car = None;
+        if let Some((_, _, CrashVictim(_, Some(key_id), style))) = random_body {
+            items.items.push(self.styled_vehicle_key(key_id, style).map_err(|e| e.to_string())?);
         } else if group.is_none() && story && !skeleton && !human && !matches!(random_body, Some((_, _, CrashVictim(..)))) {
             self.assign_key_before_exploration(&zombie, story_progress.as_ref().and_then(|p| p.0));
-            if let Some(key) = self.zombie_keys.remove(&zombie.id) {
+            let upgrade = self.stage_zombie_car_key(&zombie, &mut writes);
+            let original = self.zombie_keys.remove(&zombie.id);
+            if let Some((id, ring)) = upgrade? {
+                ring_car = Some(id);
+                items.items.push(ring);
+            } else if let Some(key) = original {
                 items.items.push(key);
             }
         }
@@ -290,8 +301,11 @@ impl Game {
             Some(nec_proto::lifecycle::corpse_packet(object_id, -1, x, y, z as i8, &body))
         } else { None };
         self.inventory
-            .add_encoded_corpse(square, saved, object_id.0, &items, story_progress.into_iter().map(|p| p.1).collect())
+            .add_encoded_corpse(square, saved, object_id.0, &items, writes)
             .map_err(|_| "corpse save failed")?;
+        if let Some(id) = ring_car {
+            self.publish_vehicle_key_claim(id);
+        }
         if let Some(payload) = notify {
             self.announce_streamed_floor_item((x,y,z), nec_proto::PacketType::AddCorpseToMap, payload);
         }

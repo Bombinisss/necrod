@@ -588,6 +588,7 @@ mod tests {
     fn tile(properties: &[(&str, &str)]) -> MoveableTile {
         MoveableTile {
             grid: None,
+            grid_size: None,
             properties: properties
                 .iter()
                 .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))

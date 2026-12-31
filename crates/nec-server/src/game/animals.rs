@@ -779,6 +779,24 @@ impl Default for AnimalView {
     }
 }
 
+pub(super) fn cell_active(
+    loaded: &std::collections::HashSet<(i32, i32)>,
+    positions: &std::collections::HashMap<i16, (f32, f32, f32)>,
+    widths: &std::collections::BTreeMap<i16, u8>,
+    sx: i32,
+    sy: i32,
+) -> bool {
+    let (cx, cy) = (sx.div_euclid(64), sy.div_euclid(64));
+    loaded.contains(&(cx, cy)) || positions.iter().any(|(actor, &(x, y, _))| {
+        let dist = preload_distance(widths, *actor);
+        server_cell_span(x, dist).contains(&cx) && server_cell_span(y, dist).contains(&cy)
+    })
+}
+
+fn preload_distance(widths: &std::collections::BTreeMap<i16, u8>, actor: i16) -> f32 {
+    f32::from(widths.get(&actor).copied().unwrap_or(21) / 2) * 8.0
+}
+
 fn server_cell_span(position: f32, radius: f32) -> std::ops::RangeInclusive<i32> {
     ((position - radius) / 64.0).floor() as i32..=((position + radius) / 64.0).floor() as i32
 }
@@ -1542,7 +1560,7 @@ impl Game {
             .positions
             .iter()
             .map(|(actor, &(x, y, _))| {
-                let preload = self.server_cell_preload_distance(*actor);
+                let preload = preload_distance(&self.population_history.view_widths, *actor);
                 let relevance = f32::from(self.player_relevant_range(*actor)) * 8.0;
                 (x, y, preload, relevance)
             })
@@ -1637,9 +1655,11 @@ impl Game {
         self.release_story_chunks();
         self.note_story_arrivals(&arriving);
         if !arriving.is_empty() {
-            self.loaded_server_cells.extend(arriving);
+            self.loaded_server_cells.extend(arriving.iter().copied());
             self.prepare_streamed_ranches();
         }
+        self.generator_cells_arriving(&arriving);
+        self.check_arriving_rooms(&arriving);
         // A cell may have been preloaded again during the same update.
         departed.retain(|cell| !self.loaded_server_cells.contains(cell));
         if !departed.is_empty() {
@@ -1651,17 +1671,7 @@ impl Game {
 
     /// Includes retained cells and preloads for positions received since the last tick.
     pub(super) fn server_cell_loaded(&self, sx: i32, sy: i32) -> bool {
-        let (cx, cy) = (sx.div_euclid(64), sy.div_euclid(64));
-        self.loaded_server_cells.contains(&(cx, cy))
-            || self.positions.iter().any(|(actor, &(x, y, _))| {
-                let dist = self.server_cell_preload_distance(*actor);
-                server_cell_span(x, dist).contains(&cx) && server_cell_span(y, dist).contains(&cy)
-            })
-    }
-
-    fn server_cell_preload_distance(&self, actor: i16) -> f32 {
-        let width = self.population_history.view_widths.get(&actor).copied().unwrap_or(21);
-        f32::from(width / 2) * 8.0
+        cell_active(&self.loaded_server_cells, &self.positions, &self.population_history.view_widths, sx, sy)
     }
 
     pub(super) fn recenter_animal_view(&mut self, actor: i16, x: f32, y: f32) {

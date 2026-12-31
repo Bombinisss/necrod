@@ -442,6 +442,37 @@ fn floor_food_gate_invalidates_an_interval_even_if_support_returns_before_pickup
 }
 
 #[test]
+fn fridge_food_all_stock_setting_pairs_age_the_transferred_item() {
+    use crate::{inventory::Move, population::Sandbox};
+    let fridge = crate_id(0);
+    let player = ContainerId::PlayerInventory { player: 1 };
+    for (f, factor) in [0.4_f32, 0.3, 0.2, 0.1, 0.03, 0.0].into_iter().enumerate() {
+        for (r, speed) in [1.7_f32, 1.4, 1.0, 0.7, 0.4].into_iter().enumerate() {
+            let mut world = World::new();
+            world.inventory.admit_food_appliance([10, 10, 0], 1, FRIDGE);
+            let settings = Sandbox::parse(&format!(
+                "ElecShutModifier = 14,\nFridgeFactor = {},\nFoodRotSpeed = {},", f + 1, r + 1
+            ));
+            world.inventory.save_food_storage_settings(&settings, vec![]).unwrap();
+            world.inventory.set_food_clock(1., settings.food_rot_speed);
+            let id = world.put_in_crate(0, carried_food_record(0., 1.));
+            world.inventory.set_food_clock(14., settings.food_rot_speed);
+            world.inventory.apply(&[Move {
+                item_id: id,
+                source: fridge.clone(),
+                destination: player.clone(),
+                offset: None,
+            }], &[], true).unwrap();
+            let food = world.inventory.items_in(&player).unwrap()[0].food().unwrap();
+            // Food.updateAge uses a float for grid-powered hours, then double.
+            let expected = (f64::from(13.0 * factor) * f64::from(speed) / 24.) as f32;
+            assert_eq!(food.age.to_bits(), expected.to_bits(), "factor {factor} speed {speed}");
+            assert_eq!(food.last_aged, 14.);
+        }
+    }
+}
+
+#[test]
 fn fridge_food_splits_the_stock_raw_cutoff_with_exact_float_rounding() {
     use crate::{inventory::Move, population::Sandbox};
 
@@ -673,6 +704,102 @@ fn ordinary_map_container_ages_food_once_across_restart_and_pickup() {
         .unwrap();
     assert_eq!((recovered.age, recovered.last_aged), (0.75, 8.0));
     assert!(world.inventory.items_in(&pantry).unwrap().is_empty());
+}
+
+#[test]
+fn mapped_spoilage_includes_unroofed_storage_and_skips_compost() {
+    use crate::inventory::{Inventory, SquareView, WorldView};
+    use crate::population::Sandbox;
+    use nec_world::TileContainers;
+
+    struct StorageMap;
+    const KINDS: [&str; 8] = [
+        "locker", "metal_shelves", "desk", "crate", "composter", "fridge", "freezer", "displaycasebutcher",
+    ];
+    impl WorldView for StorageMap {
+        fn square(&self, x: i32, _: i32, _: i32) -> Option<SquareView> {
+            Some(SquareView {
+                sprites: vec![FLOOR, x],
+                room: (x < 13 || x == 17).then(|| "office".into()),
+            })
+        }
+
+        fn tile_containers(&self, sprite: i32) -> Option<TileContainers> {
+            Some(TileContainers {
+                is_fridge: sprite == 17,
+                primary: Some(KINDS.get((sprite - 10) as usize)?.to_string()),
+                primary_capacity: Some(50),
+                ..Default::default()
+            })
+        }
+    }
+
+    let mut inv = Inventory::new(Box::new(StorageMap), Box::new(nec_persist::MemoryStore::new()),
+        catalog(), LootTables::default(), 7);
+    inv.save_food_storage_settings(&Sandbox::parse("DaysForRottenFoodRemoval = 0,"), vec![]).unwrap();
+    inv.set_food_clock(2., 3);
+    for n in 0..KINDS.len() as i32 {
+        let item = ItemRecord::fresh_food(9, 9000 + n, &FoodTail {
+            age: 11., off_age_max: Some(10), ..Default::default()
+        });
+        inv.insert_item(&crate_id(n), item).unwrap();
+    }
+    inv.process_appliance_food(5001, [(1, 1), (2, 1)].into()).unwrap();
+    let counts: Vec<_> = (0..KINDS.len() as i32)
+        .map(|n| inv.items_in(&crate_id(n)).unwrap().len()).collect();
+    // The composter alone owns a separate removal clock. Exterior
+    // fridges and freezers now process expired items even without mains.
+    assert_eq!(counts, [0, 0, 0, 0, 1, 0, 0, 0]);
+    let settings = Sandbox::parse("FridgeFactor = 6,\nElecShutModifier = 14,");
+    inv.save_food_storage_settings(&settings, vec![]).unwrap();
+    inv.player_joined(1, "shopper", 0);
+    let case = crate_id(7);
+    inv.insert_item(&case, ItemRecord::fresh_food(9, 9010, &FoodTail {
+        age: 1., last_aged: 2., off_age_max: Some(10), ..Default::default()
+    })).unwrap();
+    inv.set_food_clock(26., 3);
+    let player = ContainerId::PlayerInventory { player: 1 };
+    inv.apply(&[crate::inventory::Move {
+        item_id: 9010, source: case, destination: player.clone(), offset: None,
+    }], &[], true).unwrap();
+    let food = inv.items_in(&player).unwrap()[0].food().unwrap();
+    assert_eq!((food.age, food.last_aged), (1., 26.));
+
+    // No fridge distribution is present. The original shop name must still
+    // fill loot, while the parent sprite determines its historical cooling.
+    let loot = LootTables::parse(
+        r#"local distributionTable = { office = {
+            displaycasebutcher = { items = { "Item9", 100 } },
+            locker = { items = { "Item9", 100 } }
+        } }"#, "",
+    );
+    let mut shop = Inventory::new(Box::new(StorageMap), Box::new(nec_persist::MemoryStore::new()),
+        catalog(), loot, 7);
+    shop.save_food_storage_settings(&settings, vec![]).unwrap();
+    shop.set_food_clock(24., 3);
+    let chilled = shop.open_container(&crate_id(7)).unwrap()[0].food().unwrap();
+    let ambient = shop.open_container(&crate_id(0)).unwrap()[0].food().unwrap();
+    assert_eq!((chilled.age, ambient.age), (0., 1.));
+}
+
+#[test]
+fn mapped_spoilage_checks_rottenness_before_wrapped_delay() {
+    use crate::population::Sandbox;
+    let mut world = World::new();
+    let settings = Sandbox::parse("DaysForRottenFoodRemoval = 2147483647,");
+    assert_eq!(settings.rotten_food_removal_days, i32::MAX);
+    world.inventory.save_food_storage_settings(&settings, vec![]).unwrap();
+    let pantry = crate_id(1);
+    world.inventory.set_food_clock(2.0, 3);
+    for (id, age) in [(9000, 1.), (9001, 10.), (9002, 11.)] {
+        let item = ItemRecord::fresh_food(9, id, &FoodTail {
+            age, off_age_max: Some(10), ..Default::default()
+        });
+        world.inventory.insert_item(&pantry, item).unwrap();
+    }
+    world.inventory.process_appliance_food(5001, [(1, 1)].into()).unwrap();
+    let retained = world.inventory.items_in(&pantry).unwrap();
+    assert_eq!(retained.iter().map(ItemRecord::id).collect::<Vec<_>>(), [9000]);
 }
 
 #[test]
@@ -1071,6 +1198,201 @@ fn configure_cold_appliance(world: &mut World, sandbox: &crate::population::Sand
         .inventory
         .save_food_storage_settings(sandbox, Vec::new())
         .unwrap();
+}
+
+#[test]
+fn built_food_uses_durable_storage_and_current_removal_index_after_restart() {
+    use crate::{inventory::{BuiltContainer, Change}, population::Sandbox};
+    let loot = LootTables::parse(
+        r#"local distributionTable = { kitchen = {
+            crate = { items = { "Item9", 100 } },
+            shelves = { items = { "Item9", 100 } }
+        } }"#, "",
+    );
+    let mut world = World::persistent_with("built-storage-food", Some(loot));
+    let settings = Sandbox::parse("DaysForRottenFoodRemoval = 0,");
+    let at = (11, 10, 0);
+    let slot = |index| ContainerId::ObjectContainer {
+        x: 11, y: 10, z: 0, index, container_index: 0,
+    };
+    let row = |durable, kind: &str| BuiltContainer {
+        scene_loot: false, durable, sprite: CRATE, container: Some((kind.into(), 40)),
+    };
+    let crate_row = || row(201, "crate");
+    let compost = || row(202, "composter");
+    let shelf = || row(203, "shelves");
+    world.inventory.save_food_storage_settings(&settings, vec![]).unwrap();
+    world.inventory.update_built_square(at, vec![crate_row(), compost()]);
+    world.inventory.set_food_clock(2., 3);
+    for (index, id, age) in [(2, 9001, 0.), (2, 9002, 9.75), (3, 9003, 11.)] {
+        world.inventory.insert_item(&slot(index), ItemRecord::fresh_food(9, id, &FoodTail {
+            age, last_aged: 2., off_age_max: Some(10), ..Default::default()
+        })).unwrap();
+    }
+    let mut world = world.restart();
+    world.inventory.update_built_square(at, vec![shelf(), crate_row(), compost()]);
+    world.inventory.save_food_storage_settings(&settings, vec![]).unwrap();
+    world.inventory.set_food_clock(14., 3);
+    world.fail_next_store_commit();
+    assert!(world.inventory.process_appliance_food(5001, [(1, 1)].into()).is_err());
+    assert_eq!(world.inventory.items_in(&slot(3)).unwrap().len(), 2);
+    let notices = world.inventory.process_appliance_food(5002, [(1, 1)].into()).unwrap();
+    assert_eq!(notices.len(), 1);
+    assert!(matches!(&notices[0].change, Change::Remove { container, ids }
+        if *container == slot(3) && ids == &[9002]));
+    assert!(world.inventory.open_container(&slot(2)).unwrap().is_empty());
+    assert_eq!(world.inventory.items_in(&slot(4)).unwrap()[0].id(), 9003);
+    let mut world = world.restart();
+    world.inventory.update_built_square(at, vec![crate_row(), compost()]);
+    world.inventory.save_food_storage_settings(&settings, vec![]).unwrap();
+    world.inventory.set_food_clock(26., 3);
+    let items = world.inventory.open_container(&slot(2)).unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].id(), 9001);
+    assert_eq!(items[0].food().unwrap().age, 1.);
+    assert_eq!(world.inventory.items_in(&slot(3)).unwrap()[0].id(), 9003);
+}
+
+#[test]
+fn paired_freezer_boundary_separates_object_cooling_from_source_square_age() {
+    use crate::{electricity::{Coverage, Rules}, population::Sandbox};
+    let assets = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets");
+    let data = crate::GameData::load(&assets, "Muldraugh, KY").unwrap();
+    let path = std::env::temp_dir().join(format!("necrod-split-{}-{}.db",
+        std::process::id(), std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+    let reopen = || {
+        let (store, fail) = store_with_failure_injection(
+            Box::new(nec_persist::SqliteStore::open(&path).unwrap()));
+        (data.inventory(store, 417), fail)
+    };
+    let (mut inv, fail) = reopen();
+    let sandbox = Sandbox::parse("ElecShutModifier = -1,\nFridgeFactor = 3,");
+    inv.save_food_storage_settings(&sandbox, vec![]).unwrap();
+    inv.set_food_clock(2., 3);
+    let coverage = |x| Coverage::new(Rules { radius: 1, ..Default::default() }, [[x, 9620, 0]]);
+    inv.commit_item_edits_with_generator_power(&[], vec![], &coverage(10606)).unwrap();
+    let halves = [10607, 10608].map(|x| ContainerId::ObjectContainer {
+        x, y: 9620, z: 0, index: 1, container_index: 0,
+    });
+    let apple = inv.catalog().lookup("Base.Apple").unwrap();
+    for (n, half) in halves.iter().enumerate() {
+        let item = ItemRecord::fresh_food(apple, 76100 + n as i32, &FoodTail {
+            last_aged: 2., ..Default::default()
+        });
+        inv.insert_item(half, item).unwrap();
+    }
+    for (hour, cold) in [(3., 1), (4., 0)] {
+        inv.set_food_clock(hour, 3);
+        inv.process_appliance_food((hour * 5001.) as u64, [(10607 / 8, 9620 / 8), (10608 / 8, 9620 / 8)].into()).unwrap();
+        for (n, half) in halves.iter().enumerate() {
+            let items = inv.open_container(half).unwrap();
+            let food = items.iter().find(|it| it.id() == 76100 + n as i32).unwrap().food().unwrap();
+            assert_eq!(food.freezing_time.unwrap_or(0.), if n == cold { 25. } else { 0. });
+            assert_eq!(food.heat.unwrap_or(1.), if n == cold { 0.2 } else { 1. });
+            let expected = if hour == 4. { 1.2 } else if n == cold { 1. } else { 0.2 };
+            assert!((food.age * 24. - expected).abs() < 0.001, "{food:?}");
+        }
+        if hour == 3. {
+            fail();
+            assert!(inv.commit_item_edits_with_generator_power(&[], vec![], &coverage(10609)).is_err());
+            drop(inv);
+            (inv, _) = reopen();
+            inv.save_food_storage_settings(&sandbox, vec![]).unwrap();
+            inv.set_food_clock(hour, 3);
+            inv.rebuild_generator_food_power(&coverage(10606)).unwrap();
+            inv.commit_item_edits_with_generator_power(&[], vec![], &coverage(10609)).unwrap();
+            drop(inv);
+            (inv, _) = reopen();
+            inv.save_food_storage_settings(&sandbox, vec![]).unwrap();
+            inv.set_food_clock(hour, 3);
+            inv.rebuild_generator_food_power(&coverage(10609)).unwrap();
+            for half in &halves {
+                inv.open_container(half).unwrap();
+            }
+        }
+    }
+    drop(inv);
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn outdoor_cold_storage_separates_grid_adjacency_roof_and_generator_policy() {
+    use crate::electricity::{Coverage, Rules};
+    use crate::inventory::{BuiltContainer, Inventory, SquareView, WorldView};
+    use crate::population::Sandbox;
+    struct Yard;
+    impl WorldView for Yard {
+        fn square(&self, x: i32, y: i32, _: i32) -> Option<SquareView> {
+            Some(SquareView {
+                sprites: vec![FLOOR, FRIDGE],
+                room: ((x, y) == (10, 9)).then(|| "kitchen".into()),
+            })
+        }
+        fn authored_roof_above(&self, [x, _, _]: [i32; 3]) -> bool {
+            x == 13
+        }
+        fn tile_containers(&self, sprite: i32) -> Option<nec_world::TileContainers> {
+            FakeMap.tile_containers(sprite)
+        }
+    }
+
+    let path = std::env::temp_dir().join(format!("necrod-cold-{}-{}.db",
+        std::process::id(), std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+    let reopen = || {
+        let (store, fail) = store_with_failure_injection(
+            Box::new(nec_persist::SqliteStore::open(&path).unwrap()));
+        let mut inv = Inventory::new(Box::new(Yard), store, catalog(), LootTables::default(), 7);
+        inv.update_built_square((12, 10, 0), vec![BuiltContainer {
+            durable: 47, scene_loot: false, sprite: FRIDGE, container: Some(("freezer".into(), 30)),
+        }]);
+        (inv, fail)
+    };
+    let (mut inv, fail) = reopen();
+    let mut sandbox = Sandbox::parse("ElecShutModifier = 14,\nFridgeFactor = 6,");
+    inv.save_food_storage_settings(&sandbox, vec![]).unwrap();
+    inv.set_food_clock(2., 3);
+    let slots = [10, 11, 12, 13].map(|x| ContainerId::ObjectContainer {
+        x, y: 10, z: 0, index: if x == 12 { 2 } else { 1 },
+        container_index: if x == 12 { 0 } else { 1 },
+    });
+    for (n, slot) in slots.iter().enumerate() {
+        let mut apple = carried_food_record(0., 2.);
+        apple.set_id(9010 + n as i32);
+        inv.insert_item(slot, apple).unwrap();
+    }
+    let sample = |inv: &mut Inventory, hour: f64| {
+        inv.set_food_clock(hour, 3);
+        inv.process_appliance_food((hour * 5001.) as u64, [(1, 1)].into()).unwrap();
+        slots.each_ref().map(|slot| {
+            let item = inv.open_container(slot).unwrap()[0].food().unwrap();
+            assert_eq!(item.last_aged, hour as f32);
+            (item.freezing_time.unwrap_or(0.), item.heat.unwrap_or(1.))
+        })
+    };
+    // Only x=10 is a cardinal neighbor. The diagonal must stay warm.
+    let warm = (0., 1.);
+    assert_eq!(sample(&mut inv, 3.), [(25., 0.2), warm, warm, warm]);
+    sandbox = sandbox.overridden_by("ElecShutModifier = -1,");
+    let supply = |allow_exterior| Coverage::new(
+        Rules { allow_exterior, ..Default::default() }, [[11, 10, 0]]);
+    inv.save_food_storage_settings_with_generator_power(&sandbox, vec![], &supply(false)).unwrap();
+    assert_eq!(sample(&mut inv, 4.), [warm, warm, warm, (25., 0.2)]);
+    fail();
+    assert!(inv.commit_item_edits_with_generator_power(&[], vec![], &supply(true)).is_err());
+    assert_eq!(sample(&mut inv, 4.5), [warm, warm, warm, (37.5, 0.2)]);
+    inv.commit_item_edits_with_generator_power(&[], vec![], &supply(true)).unwrap();
+    assert_eq!(sample(&mut inv, 5.5), [(25., 0.2), (25., 0.2), (25., 0.2), (62.5, 0.2)]);
+    inv.commit_item_edits_with_generator_power(&[], vec![], &supply(false)).unwrap();
+    assert_eq!(sample(&mut inv, 6.5), [warm, warm, warm, (87.5, 0.2)]);
+    drop(inv);
+    let (mut inv, _) = reopen();
+    inv.save_food_storage_settings(&sandbox, vec![]).unwrap();
+    inv.rebuild_generator_food_power(&supply(false)).unwrap();
+    assert_eq!(sample(&mut inv, 7.5), [warm, warm, warm, (100., 0.2)]);
+    drop(inv);
+    std::fs::remove_file(path).unwrap();
 }
 
 #[test]

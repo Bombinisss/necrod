@@ -36,7 +36,7 @@ fn flag(command: &Command, key: &str) -> Option<bool> {
 }
 
 // BaseVehicle.createVehicleKey uses Color.HSBtoRGB with half the paint saturation.
-fn key_tint([_, h, s, v]: [f32; 4]) -> [u8; 3] {
+pub(super) fn key_tint([_, h, s, v]: [f32; 4]) -> [u8; 3] {
     let h = h.fract() * 6.0;
     let s = s * 0.5;
     let p = v * (1.0 - s);
@@ -54,6 +54,51 @@ fn key_tint([_, h, s, v]: [f32; 4]) -> [u8; 3] {
 }
 
 impl Game {
+    // BaseVehicle.createVehicleKey / keyNamerVehicle. The server saves
+    // the translated model name on the key, never on its enclosing ring.
+    pub(super) fn create_vehicle_key(&mut self, saved: &Saved) -> io::Result<ItemRecord> {
+        let style = self.vehicle_key_style(saved);
+        self.styled_vehicle_key(saved.key_id, Some(&style))
+    }
+
+    pub(super) fn key_vehicle_name<'a>(&'a self, saved: &'a Saved) -> &'a str {
+        let model = self.vehicles.content.scripts.get(&saved.script)
+            .and_then(|s| s.car_model_name.as_deref())
+            .unwrap_or_else(|| saved.script.rsplit('.').next().unwrap_or(&saved.script));
+        self.key_names.vehicle_name(model).unwrap_or(model)
+    }
+
+    pub(super) fn vehicle_key_style(&self, saved: &Saved) -> crate::game::outdoor::CrashKeyStyle {
+        let label = self.inventory.catalog().display_name("Base.CarKey").unwrap_or("Vehicle Key");
+        let name = self.key_vehicle_name(saved);
+        crate::game::outdoor::CrashKeyStyle {
+            name: format!("{label} - {name}"),
+            tint: key_tint(saved.color()),
+        }
+    }
+
+    pub(in crate::game) fn styled_vehicle_key(
+        &mut self,
+        id: i32,
+        style: Option<&crate::game::outdoor::CrashKeyStyle>,
+    ) -> io::Result<ItemRecord> {
+        let key = self.bare_story_key(id)?;
+        // Queues written before styles were saved contain only the lock ID.
+        let legacy;
+        let style = if let Some(style) = style {
+            style
+        } else {
+            let Some(car) = self.vehicles.live.values().find(|car| car.saved.key_id == id) else {
+                return Ok(key);
+            };
+            legacy = self.vehicle_key_style(&car.saved);
+            &legacy
+        };
+        key.with_display_name(&style.name)
+            .and_then(|k| k.with_packed_rgb(style.tint))
+            .ok_or_else(|| io::Error::other("vehicle key name or color"))
+    }
+
     pub(super) fn edit_vehicle(
         &mut self,
         actor: i16,
@@ -79,28 +124,7 @@ impl Game {
         match command.verb.as_str() {
             "remove" => return self.remove_matching_vehicles(|target, _| target == id).ok(),
             "getKey" => {
-                let reg = self.inventory.catalog().lookup("Base.CarKey")?;
-                let key = ItemRecord::fresh_key(
-                    reg,
-                    self.inventory.allocate_container_id(),
-                    nec_proto::tails::KeyTail {
-                        key_id: saved.key_id,
-                        number_of_key: 0,
-                    },
-                );
-                let model = script
-                    .car_model_name
-                    .as_deref()
-                    .unwrap_or_else(|| script.name.rsplit('.').next().unwrap_or(&script.name));
-                let label = self
-                    .inventory
-                    .catalog()
-                    .display_name("Base.CarKey")
-                    .unwrap_or("Vehicle Key");
-                let name = self.key_names.vehicle_name(model).unwrap_or(model);
-                let key = key
-                    .with_display_name(&format!("{label} - {name}"))?
-                    .with_packed_rgb(key_tint(saved.color()))?;
+                let key = self.create_vehicle_key(&saved).ok()?;
                 let edit = ItemEdit {
                     container: ContainerId::PlayerInventory { player: actor },
                     remove: None,

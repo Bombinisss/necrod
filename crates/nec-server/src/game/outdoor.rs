@@ -16,6 +16,14 @@ pub(super) struct RoadPose {
     pub crawler_chance: u8,
 }
 
+// Retain the original key appearance even if the car is repainted or
+// removed before the saved crash-victim queue finishes.
+#[derive(Serialize, Deserialize, PartialEq)]
+pub(super) struct CrashKeyStyle {
+    pub name: String,
+    pub tint: [u8; 3],
+}
+
 #[derive(Serialize, Deserialize)]
 pub(super) enum Resident {
     Body {
@@ -33,6 +41,8 @@ pub(super) enum Resident {
         seed: u64,
         outfit: Option<i32>,
         key: Option<i32>,
+        #[serde(default)]
+        style: Option<CrashKeyStyle>,
     },
     CampBody {
         at: At,
@@ -90,6 +100,8 @@ pub(super) struct Outdoor {
     // Reserved during the layout pass, published only after a vehicle succeeds.
     pub car_props: Vec<(At, i32)>,
     pub edits: Vec<ItemEdit>,
+    // Fill after scene-specific contents, before publishing any scene cars.
+    pub(super) bag_fills: HashMap<i32, nec_game::inventory::SceneBag>,
     pub clean_squares: HashSet<At>,
     pub dirt: Vec<At>,
     pub clearing: Option<(At, [i32; 2])>,
@@ -181,8 +193,8 @@ impl Outdoor {
         if name.starts_with("Base.OldTire") {
             item.set_condition(0);
         }
-        if fill {
-            item = game.inventory.fill_story_bag(item, [x, y, f32::from(self.level)]);
+        if fill && item.bag().is_some() {
+            self.bag_fills.insert(id, nec_game::inventory::SceneBag::Ground([x, y, f32::from(self.level)]));
         }
         self.floor_record([x, y], item);
     }
@@ -204,6 +216,28 @@ impl Outdoor {
             insert: Some(item),
         });
     }
+    // A parking stall has no story marker or new actors. Its vehicle record,
+    // cargo, and any key outside the vehicle share one ordered commit.
+    pub(super) fn commit_vehicle(mut self, game: &mut Game, mut writes: Vec<StoreWrite>) -> Result<(), &'static str> {
+        for (&id, gifts) in &self.carrier_keys {
+            let packet = game.zombies.packet(id).ok_or("missing vehicle key carrier")?;
+            let mut keys = game.story_keys.get(&id).cloned().unwrap_or_default();
+            keys.extend_from_slice(gifts);
+            writes.push(game.ordinary_record_with_story_keys(packet, &keys)?);
+        }
+        let claims = game.stage_scene_bags(&mut self.edits, &self.bag_fills, &mut writes)?;
+        game.inventory.commit_story_batch(&self.edits, writes, &self.offsets)
+            .map_err(|_| "vehicle and key commit failed")?;
+        for id in claims {
+            game.publish_vehicle_key_claim(id);
+        }
+        for (id, keys) in self.carrier_keys {
+            game.story_keys.entry(id).or_default().extend(keys);
+        }
+        game.publish_story_edits(&self.edits, &self.offsets);
+        Ok(())
+    }
+
     pub fn publish(
         mut self,
         game: &mut Game,
@@ -287,6 +321,7 @@ impl Outdoor {
                 return Err("missing story carrier");
             }
         }
+        let claims = game.stage_scene_bags(&mut self.edits, &self.bag_fills, &mut writes)?;
         for p in &self.packets {
             if let Some(keys) = self.carrier_keys.remove(&p.id) {
                 game.story_keys.entry(p.id).or_default().extend(keys);
@@ -308,6 +343,9 @@ impl Outdoor {
                 )
             }
         })?;
+        for id in claims {
+            game.publish_vehicle_key_claim(id);
+        }
         for stamp in dirt { stamp.install(&world); }
         for (id, keys) in self.carrier_keys {
             game.story_keys.entry(id).or_default().extend(keys);
@@ -449,7 +487,9 @@ impl Game {
                     let mut rng = Rng::new(*seed);
                     use super::StoryBodyKind;
                     let style = match next {
-                        Resident::CrashVictim { outfit, key, .. } => StoryBodyKind::CrashVictim(*outfit, *key),
+                        Resident::CrashVictim { outfit, key, style, .. } => {
+                            StoryBodyKind::CrashVictim(*outfit, *key, style.as_ref())
+                        }
                         Resident::Devoured { .. } => StoryBodyKind::Devoured,
                         Resident::Body { burnt: true, .. } => StoryBodyKind::Burnt,
                         Resident::Body { marks, pose: Some(pose), .. } => StoryBodyKind::RoadVictim {

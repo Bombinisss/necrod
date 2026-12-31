@@ -8,7 +8,7 @@ use nec_game::{
 mod contents;
 
 // Vehicles.Create.GasTank. Lua ZombRand truncates its endpoints to integers.
-fn road_fuel(rules: VehicleRules, capacity: f32, good: bool, rng: &mut Rng) -> f32 {
+pub(super) fn road_fuel(rules: VehicleRules, capacity: f32, good: bool, rng: &mut Rng) -> f32 {
     if rules.easy {
         return capacity;
     }
@@ -217,6 +217,34 @@ impl Game {
         Ok(())
     }
 
+    fn resolve_road_models(
+        &self,
+        content: &VehicleContent,
+        layout: &mut RoadLayout,
+        rng: &mut Rng,
+        writes: &mut Vec<StoreWrite>,
+    ) -> bool {
+        for car in &mut layout.cars {
+            if car.zone_quality.is_none() || car.smashed {
+                continue;
+            }
+            let [x, y, _] = car.spawn.position;
+            let Some(original) = content.scripts.get(&car.spawn.script) else { return false };
+            let square = (x.floor() as i32, y.floor() as i32);
+            let Ok(script) = self.spawn_script(content, original, square, rng, writes) else {
+                return false;
+            };
+            car.spawn.script.clone_from(&script.name);
+            if car.skin >= script.skins.max(1) as i32 {
+                car.skin = 0;
+            }
+            if let Some(face) = car.pending_face.take() {
+                car.smashed = content.smash_model(&mut car.spawn.script, &mut car.skin, face);
+            }
+        }
+        true
+    }
+
     fn commit_road_story(
         &mut self,
         key: &str,
@@ -226,28 +254,8 @@ impl Game {
     ) -> bool {
         let content = self.vehicles.content.clone();
         let mut writes = Vec::new();
-        if layout.kind == RoadKind::UtilityVehicle && layout.utility == 4 {
-            let car = &mut layout.cars[0];
-            let [x, y, _] = car.spawn.position;
-            for alternate in [false, true] {
-                let models = content.carpenter_models(x.floor() as i32, y.floor() as i32, alternate);
-                if models.is_empty() { break; }
-                let model = &models[rng.below(models.len() as u32) as usize];
-                let Some(script) = content.scripts.get(model) else { break };
-                // CheckSwap retries a used unique via Alternate once. The
-                // alternate branch does not claim another unique record.
-                if !alternate && content.unique_profession_model(model) {
-                    let tag = format!("story:profession:{model}");
-                    match self.inventory.store().try_meta(&tag) {
-                        Ok(Some(_)) => continue,
-                        Err(_) => return false,
-                        Ok(None) => writes.push(StoreWrite::put(Key::Meta(tag), vec![1])),
-                    }
-                }
-                car.spawn.script = model.clone();
-                car.skin = rng.below(script.skins.max(1) as u32) as i32;
-                break;
-            }
+        if !self.resolve_road_models(&content, &mut layout, rng, &mut writes) {
+            return false;
         }
         if let Some(unique) = &layout.unique {
             let tag = format!("story:profession:{unique}");
@@ -288,6 +296,9 @@ impl Game {
             );
             saved.quaternion = car.rotation;
             saved.skin = car.skin;
+            if car.special && !car.smashed {
+                saved.paint = Some(generation::paint(script, true, &mut wear));
+            }
             saved.blood = car.blood;
             saved.alarms = false;
             use RoadKind::*;
@@ -332,39 +343,13 @@ impl Game {
         };
         for (i, saved) in records.iter_mut().enumerate() {
             use RoadKind::*;
-            // VehiclePart.setCondition also changes the item that can later
-            // be uninstalled. Include the final failed wheel from road_contents.
-            for part in saved.parts.values_mut() {
-                if let Some(mut item) = installed_item(part) {
-                    if item.set_condition(part.condition as u8).is_none() {
-                        return false;
-                    }
-                    part.item = Some(item.into_bytes());
-                }
-            }
             let script = &content.scripts[&saved.script];
-            let rules = self.vehicles.rules;
-            let good = fire_crew::zone_car::create_locks(saved, script, rules, rng);
+            let good = fire_crew::zone_car::create_locks(saved, script, self.vehicles.rules, rng);
             let car = &cars[i];
-            // Only a model picked from a distribution has a vehicle type.
-            // A replacement wreck loses that type and has a disabled engine.
-            if !car.smashed && saved.parts.contains_key("Engine") {
-                saved.engine_quality = if rules.easy {
-                    100
-                } else {
-                    let base = car.zone_quality.map_or(100, |quality| {
-                        (script.engine_quality as f32 * quality) as i32 + wear.below(20) as i32 - 10
-                    });
-                    (base + wear.below(10) as i32 - 5).clamp(0, 100) as u8
-                };
-            }
-            if let Some(tank) = saved.parts.get_mut("GasTank").filter(|p| p.item.is_some()) {
-                let fuel = if matches!(layout.kind, DeadEnd | RichJerk | Plonkies) {
-                    0.
-                } else {
-                    road_fuel(rules, tank_capacity(&self.inventory, tank), good, &mut wear)
-                };
-                tank.set_fuel(fuel);
+            if self.finish_story_parts(saved, script, good, car.zone_quality, car.smashed,
+                matches!(layout.kind, DeadEnd | RichJerk | Plonkies), &mut wear).is_none()
+            {
+                return false;
             }
             let trailer = Some(i) == layout.trailer;
             let secondary = i == 1 && !trailer;
@@ -383,7 +368,7 @@ impl Game {
                 _ => None,
             };
             if let Err(why) = self.scene_car_cargo(
-                saved, script, None, distribution, crashed, staged, &mut scene, rng, &mut writes,
+                saved, script, None, distribution, crashed, staged, 70, &mut scene, rng, &mut writes,
             ) {
                 eprintln!("{key}: {why}");
                 return false;

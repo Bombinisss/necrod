@@ -70,7 +70,10 @@ pub fn grid_available(sandbox: &Sandbox, world_age: f64, no_power: bool) -> bool
 pub fn grid_available_with_decay(sandbox: &Sandbox, world_age: f64, no_power: bool, days_after_shutoff: i32) -> bool {
     let starting_days = f64::from(sandbox.time_since_apocalypse.saturating_sub(1)) * 30.0;
     let days = (starting_days + world_age / 24.0) as f32;
-    !no_power && days <= sandbox.pump.electricity_shut.saturating_add(days_after_shutoff) as f32
+    // SandboxOptions.doesPowerGridExist(int) adds two Java ints before i2f.
+    // Even the Never cutoff (MAX_VALUE) wraps for a positive alarm offset.
+    let cutoff = sandbox.pump.electricity_shut.wrapping_add(days_after_shutoff);
+    !no_power && days <= cutoff as f32
 }
 
 #[cfg(test)]
@@ -95,6 +98,21 @@ mod tests {
         );
         assert!(indoors.covers([10, 0, 0], false));
         assert!(!indoors.covers([10, 0, 0], true));
+    }
+
+    #[test]
+    fn alarm_offset_is_added_as_a_java_int_before_the_grid_comparison() {
+        let sandbox = Sandbox::parse("ElecShutModifier = 14,\nTimeSinceApo = 1,");
+        assert!(grid_available_with_decay(&sandbox, 16.0 * 24.0, false, 2));
+        assert!(!grid_available_with_decay(&sandbox, 16.01 * 24.0, false, 2));
+        assert!(!grid_available_with_decay(&sandbox, 15.0 * 24.0, true, 2));
+
+        let never = sandbox.overridden_by("ElecShutModifier = 2147483647,");
+        assert!(grid_available(&never, 24.0, false));
+        assert!(!grid_available_with_decay(&never, 24.0, false, 1));
+        let near = never.overridden_by("ElecShutModifier = 2147483646,");
+        assert!(grid_available_with_decay(&near, 24.0, false, 1));
+        assert!(!grid_available_with_decay(&near, 24.0, false, 2));
     }
 
     #[test]

@@ -42,6 +42,8 @@ struct CellHistory {
     initialized_at: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     stock_quota: Option<StockCellQuota>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reserved: Option<AllocationSettings>,
     // None marks chunks that were visible when this record was saved.
     last_seen: BTreeMap<u16, Option<f64>>,
 }
@@ -65,6 +67,7 @@ impl CellHistory {
             last_redistribution: Some(age),
             initialized_at: Some(age),
             stock_quota: None,
+            reserved: None,
             last_seen: BTreeMap::new(),
         }
     }
@@ -76,6 +79,57 @@ pub(super) struct StockCellQuota {
     initial: Vec<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     tiles: Option<Vec<Vec<u8>>>,
+}
+
+// The dedicated worker allocates a ring of neighboring population cells
+// before their chunks stream. Preserve only the inputs here. The first
+// real chunk request will build the tile plan using the original world age.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+struct AllocationSettings {
+    multiplier: f64,
+    uniform: bool,
+    noise: bool,
+    start: f64,
+    peak: f64,
+    day: u16,
+}
+
+impl AllocationSettings {
+    fn capture(config: &Sandbox) -> Self {
+        let t = &config.population_timing;
+        Self {
+            multiplier: config.zombies.multiplier(),
+            uniform: t.uniform_distribution,
+            noise: t.voronoi_noise,
+            start: t.start_multiplier,
+            peak: t.peak_multiplier,
+            day: t.peak_day,
+        }
+    }
+
+    fn valid(&self) -> bool {
+        [self.multiplier, self.start, self.peak]
+            .iter()
+            .all(|v| (0.0..=4.0).contains(v))
+            && (1..=365).contains(&self.day)
+    }
+
+    fn restore(&self, current: &Sandbox) -> Sandbox {
+        let mut s = current.clone();
+        // The density calculation uses the effective multiplier. None at
+        // a later restart must not delete an existing virtual population.
+        s.zombies = ZombiePopulation::Stock {
+            selection: nec_game::population::ZombieCount::Normal,
+            multiplier: self.multiplier,
+        };
+        let t = &mut s.population_timing;
+        t.uniform_distribution = self.uniform;
+        t.voronoi_noise = self.noise;
+        t.start_multiplier = self.start;
+        t.peak_multiplier = self.peak;
+        t.peak_day = self.day;
+        s
+    }
 }
 
 fn stock_initial_tile(mask: u64, rng: &mut Rng) -> Option<u8> {
@@ -118,7 +172,11 @@ fn stock_allocations(base: &[u32], masks: &[u64], total: u32, seed: u64) -> Vec<
 
 #[derive(Default)]
 pub(super) struct History {
+    // Only the native worker's population fields are read from this snapshot.
+    // Other systems, including the zombie lore used for new actors, stay live.
+    worker: Option<Box<Sandbox>>,
     cells: BTreeMap<Coord, CellHistory>,
+    centers: BTreeSet<Coord>,
     visible: BTreeSet<Coord>,
     served: BTreeSet<Coord>,
     pub(super) view_widths: BTreeMap<i16, u8>,
@@ -188,6 +246,38 @@ fn respawn_quota(sandbox: &Sandbox, desired: u32) -> u32 {
 }
 
 impl Game {
+    // GameServer.receiveSandboxOptions publishes the edit but does not call
+    // ZombiePopulationManager.onConfigReloaded. Keep the process's original
+    // worker configuration across edits, including unrelated later changes.
+    pub(super) fn retain_population_config(&mut self) {
+        if matches!(self.sandbox.zombies, ZombiePopulation::Stock { .. }) {
+            self.population_history.worker.get_or_insert_with(|| Box::new(self.sandbox.clone()));
+        }
+    }
+
+    pub(super) fn population_config(&self) -> &Sandbox {
+        self.population_history.worker.as_deref().unwrap_or(&self.sandbox)
+    }
+
+    pub(super) fn reload_population_config(&mut self) {
+        let Some(worker) = self.population_history.worker.as_mut() else { return };
+        // MapCollisionData initializes the selector, disabled flag and distribution
+        // once. IsoMetaGrid bakes the noise mask into the loaded terrain.
+        // ReloadOptionsCommand only refreshes the advanced worker parameters.
+        if let ZombiePopulation::Stock { multiplier, .. } = &mut worker.zombies {
+            *multiplier = self.sandbox.zombies.stock_options().1;
+        }
+        let timing = &mut worker.population_timing;
+        let next = &self.sandbox.population_timing;
+        timing.start_multiplier = next.start_multiplier;
+        timing.peak_multiplier = next.peak_multiplier;
+        timing.peak_day = next.peak_day;
+        timing.respawn_hours = next.respawn_hours;
+        timing.respawn_unseen_hours = next.respawn_unseen_hours;
+        timing.respawn_multiplier = next.respawn_multiplier;
+        timing.redistribute_hours = next.redistribute_hours;
+    }
+
     fn initial_population_age(&self, chunk: Coord) -> f64 {
         self.population_history
             .cells
@@ -202,7 +292,7 @@ impl Game {
 
     // WorldGenParams.setSeedString sign-extends Java's hash into the Voronoi seed.
     // Keep stochastic allocation on the private simulation stream.
-    fn population_terrain_seed(&self) -> i64 {
+    pub(super) fn population_terrain_seed(&self) -> i64 {
         i64::from(nec_proto::inventory::java_string_hash(self.map_seed()))
     }
 
@@ -213,6 +303,10 @@ impl Game {
         age: f64,
     ) -> Option<StockCellQuota> {
         let map = self.map.as_ref()?;
+        let original = self.population_history.cells.get(&cell)
+            .and_then(|row| row.reserved.as_ref())
+            .map(|saved| saved.restore(sandbox));
+        let sandbox = original.as_ref().unwrap_or(sandbox);
         let intensities = map.population_cell(cell.0, cell.1)?;
         let terrain = self.population_terrain_seed();
         let mut base: Vec<_> = intensities
@@ -276,11 +370,12 @@ impl Game {
                 continue;
             }
             let age = row.initialized_at.unwrap_or(self.world_age);
-            let Some(quota) = self.build_stock_cell_quota(&self.sandbox, cell, age) else {
+            let Some(quota) = self.build_stock_cell_quota(self.population_config(), cell, age) else {
                 return Ok(());
             };
             let mut row = row.clone();
             row.stock_quota = Some(quota);
+            row.reserved = None;
             let writes = [row.write(cell), self.world_age_write()];
             if let Err(error) = self.inventory.store_mut().commit(&writes) {
                 self.population_history.quota_upgrades.push_back(cell);
@@ -343,6 +438,7 @@ impl Game {
                 .cloned()
                 .unwrap_or_else(|| CellHistory::new(self.world_age));
             row.stock_quota = stock_quota;
+            row.reserved = None;
             Some(row)
         } else {
             None
@@ -379,6 +475,7 @@ impl Game {
             }
             let mut row: CellHistory = serde_json::from_slice(&value)?;
             if !valid_age(row.last_respawn)
+                || row.reserved.as_ref().is_some_and(|s| !s.valid() || row.stock_quota.is_some())
                 || row.initialized_at.is_some_and(|age| !valid_age(age))
                 || row.last_redistribution.is_some_and(|age| !valid_age(age))
                 || row.stock_quota.as_ref().is_some_and(|quota| {
@@ -437,6 +534,7 @@ impl Game {
                 .entry(chunk_index(chunk))
                 .or_insert(Some(self.world_age));
         }
+        self.population_history.centers.clear();
         self.population_history.cells = cells;
         self.population_history.quota_upgrades = self.spawned_chunks
             .iter()
@@ -484,6 +582,39 @@ impl Game {
                 let wy = (y.floor() as i32).div_euclid(8) - width / 2;
                 ((wx, wy), (wx + width, wy + width))
             })
+    }
+
+    // Stock LoadedAreas includes loaded 64-tile server cells. The 42.23
+    // save footprints add one 256-tile cell on every side of their union.
+    // Do not iterate over previous reservations, or the area grows forever.
+    fn reserve_population_neighbors(&self, changed: &mut BTreeMap<Coord, CellHistory>) -> BTreeSet<Coord> {
+        let config = self.population_config();
+        if !matches!(config.zombies, ZombiePopulation::Stock { .. })
+            || config.zombies.stock_options().0 == 6
+        {
+            return BTreeSet::new();
+        }
+        let Some(map) = self.map.as_ref() else { return BTreeSet::new() };
+        let centers: BTreeSet<_> = self.loaded_server_cells.iter()
+            .map(|&(cx, cy)| cell_of((cx * SERVER_CELL_SIDE, cy * SERVER_CELL_SIDE)))
+            .collect();
+        for &(cx, cy) in centers.difference(&self.population_history.centers) {
+            for x in cx - 1..=cx + 1 {
+                for y in cy - 1..=cy + 1 {
+                    let cell = (x, y);
+                    if self.population_history.cells.contains_key(&cell)
+                        || changed.contains_key(&cell)
+                        || map.population_cell(x, y).is_none()
+                    {
+                        continue;
+                    }
+                    let mut row = CellHistory::new(self.world_age);
+                    row.reserved = Some(AllocationSettings::capture(config));
+                    changed.insert(cell, row);
+                }
+            }
+        }
+        centers
     }
 
     fn observe_population_coverage(&mut self, loaded: &BTreeSet<Coord>) -> io::Result<()> {
@@ -536,11 +667,13 @@ impl Game {
                     .or_insert(Some(self.world_age));
             }
         }
+        let centers = self.reserve_population_neighbors(&mut changed);
         if !changed.is_empty() {
             let mut writes: Vec<_> = changed.iter().map(|(&cell, row)| row.write(cell)).collect();
             writes.push(self.world_age_write());
             self.inventory.store_mut().commit(&writes)?;
         }
+        self.population_history.centers = centers;
         self.population_history.cells.extend(changed);
         self.population_history.visible = visible;
         self.population_history.served.clear();
@@ -585,8 +718,8 @@ impl Game {
             return;
         }
         self.population_history.next_check_ms = now.saturating_add(1_000);
-        if matches!(self.sandbox.zombies, ZombiePopulation::Stock { .. })
-            && self.sandbox.zombies.multiplier() != 0.0
+        if matches!(self.population_config().zombies, ZombiePopulation::Stock { .. })
+            && self.population_config().zombies.multiplier() != 0.0
         {
             if let Err(error) = self.upgrade_next_stock_quota() {
                 eprintln!("zombie population quota upgrade pending: {error}");
@@ -594,7 +727,7 @@ impl Game {
         }
         self.update_loaded_server_cells();
         let loaded = self.loaded_population_chunks();
-        if self.sandbox.zombies.multiplier() != 0.0 {
+        if self.population_config().zombies.multiplier() != 0.0 {
             self.populate_loaded_chunks(population, &loaded);
         }
         if let Err(error) = self.observe_population_coverage(&loaded) {
@@ -602,22 +735,22 @@ impl Game {
             return;
         }
         self.redistribute_zombie_population(population);
-        let timing = &self.sandbox.population_timing;
+        let timing = &self.population_config().population_timing;
         if timing.respawn_hours == 0.0
-            || respawn_quota(&self.sandbox, 1) == 0
-            || self.sandbox.zombies.multiplier() == 0.0
+            || respawn_quota(self.population_config(), 1) == 0
+            || self.population_config().zombies.multiplier() == 0.0
             || self.zombies.len() >= nec_game::zombies::MAX_LIVE_ZOMBIES
         {
             return;
         }
-        if matches!(self.sandbox.zombies, ZombiePopulation::Stock { .. })
+        if matches!(self.population_config().zombies, ZombiePopulation::Stock { .. })
             && !self.refresh_respawn_collision()
         {
             return;
         }
-        let timing = &self.sandbox.population_timing;
+        let timing = &self.population_config().population_timing;
         let unseen_hours = timing.respawn_unseen_hours;
-        let stock = matches!(self.sandbox.zombies, ZombiePopulation::Stock { .. });
+        let stock = matches!(self.population_config().zombies, ZombiePopulation::Stock { .. });
         let due: Vec<_> = self
             .population_history
             .cells
@@ -686,7 +819,7 @@ impl Game {
                     .stock_quota
                     .as_ref()?;
                 let target = self
-                    .sandbox
+                    .population_config()
                     .population_timing
                     .stock_cell_target(quota.base.iter().sum(), self.world_age);
                 let virtual_count: u32 = quota
@@ -748,7 +881,7 @@ impl Game {
             && stock_interval_elapsed(
                 self.world_age,
                 stamp,
-                self.sandbox.population_timing.respawn_hours,
+                self.population_config().population_timing.respawn_hours,
             ))
     }
 
@@ -771,11 +904,11 @@ impl Game {
             .cells
             .get(&cell)
             .and_then(|row| row.stock_quota.as_ref())
-            .filter(|_| matches!(self.sandbox.zombies, ZombiePopulation::Stock { .. }));
+            .filter(|_| matches!(self.population_config().zombies, ZombiePopulation::Stock { .. }));
         let mut desired: u32 = 0;
         let mut current: u32 = 0;
         let mut deficits = [0; CELL_CHUNKS * CELL_CHUNKS];
-        let timing = &self.sandbox.population_timing;
+        let timing = &self.population_config().population_timing;
         for (index, intensity) in intensities.into_iter().enumerate() {
             let chunk = chunk_at(cell, index as u16);
             let living = counts.get(&chunk).copied().unwrap_or(0);
@@ -789,7 +922,7 @@ impl Game {
                 continue;
             }
             let target = Population::target_count_with_terrain(
-                &self.sandbox,
+                self.population_config(),
                 self.zombie_seed,
                 self.population_terrain_seed(),
                 chunk,
@@ -822,7 +955,7 @@ impl Game {
             desired = timing.stock_cell_target(quota.base.iter().sum(), self.world_age);
         }
         let mut deficit = desired.saturating_sub(current);
-        if matches!(self.sandbox.zombies, ZombiePopulation::Stock { .. }) {
+        if matches!(self.population_config().zombies, ZombiePopulation::Stock { .. }) {
             if deficit >= STOCK_RESPAWN_BATCH {
                 deficit = deficit
                     .saturating_sub(self.stock_respawn_neighbor_surplus(cell, counts, loaded));
@@ -848,7 +981,7 @@ impl Game {
         if unseen.is_empty() {
             return Ok(0);
         }
-        let mut budget = respawn_quota(&self.sandbox, desired).min(deficit);
+        let mut budget = respawn_quota(self.population_config(), desired).min(deficit);
         let mut cursor = self.next_zombie_id;
         let mut reserved = HashSet::new();
         let mut next_id = || self.allocate_population_id(&mut cursor, &mut reserved);
@@ -1022,6 +1155,76 @@ mod tests {
         assert!(placed[0].is_empty());
         assert_eq!(placed[1], vec![21; 12]);
         assert_eq!(stock_allocations(&[3, 1], &[0, 0], 12, 42), [Vec::<u8>::new(), Vec::new()]);
+    }
+
+    #[test]
+    fn stock_neighbors_keep_the_first_budget_across_reload_failure_and_restart() {
+        let media = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets");
+        let data = nec_game::GameData::load_default(&media, "Muldraugh, KY").unwrap();
+        let (store, fail) = nec_game::fixtures::store_with_failure_injection(
+            Box::new(nec_persist::MemoryStore::new()),
+        );
+        let mut game = Game::new(data.inventory(store, 29));
+        game.set_world(data.world.clone());
+        game.world_age = 24.0;
+        game.loaded_server_cells.insert((203, 23)); // 50,5
+        game.loaded_server_cells.insert((204, 23)); // 51,5
+        let disabled = Sandbox::parse("VERSION = 6, Zombies = 6, ZombieConfig = { PopulationMultiplier = 0.0 }");
+        game.set_sandbox(disabled.clone());
+        game.observe_population_chunks().unwrap();
+        assert!(game.population_history.cells.is_empty());
+
+        let mut active = disabled.clone();
+        active.zombies = ZombiePopulation::Stock {
+            selection: nec_game::population::ZombieCount::High,
+            multiplier: 1.2,
+        };
+        active.population_timing.start_multiplier = 1.5;
+        active.population_timing.peak_multiplier = 2.;
+        game.set_sandbox(active.clone());
+        fail();
+        assert!(game.observe_population_chunks().is_err());
+        assert!(game.population_history.cells.is_empty());
+        assert!(game.population_history.centers.is_empty());
+        game.observe_population_chunks().unwrap();
+        game.observe_population_chunks().unwrap();
+        let target = (51, 6);
+        assert_eq!(game.population_history.cells.len(), 12);
+        assert!(!game.population_history.cells.contains_key(&(51, 7)));
+        let row = &game.population_history.cells[&target];
+        assert!(row.last_seen.is_empty());
+        assert_eq!(row.reserved.as_ref().unwrap().multiplier, 1.2);
+        assert!(row.stock_quota.is_none());
+        assert!(game.spawned_chunks.is_empty());
+        assert_eq!(game.zombies.len(), 0);
+
+        game.retain_population_config();
+        game.set_sandbox(disabled.clone());
+        game.reload_population_config();
+        assert_eq!(game.population_config().zombies.multiplier(), 0.);
+        game.world_age = 72.0;
+        game.loaded_server_cells.insert((205, 25));
+        game.observe_population_chunks().unwrap();
+        assert_eq!(game.population_history.cells[&(51, 7)].reserved.as_ref().unwrap().multiplier, 0.);
+        let first = chunk_at(target, 0);
+        let (_, plan) = game.initial_chunk_population(game.population_config(), first, 0);
+        let plan = plan.unwrap();
+        let total = plan.initial.iter().sum::<u32>();
+        assert!(total > 0);
+        assert_eq!(total, active.population_timing.stock_cell_target(plan.base.iter().sum(), 24.0));
+        let mut cold = Game::new(game.inventory);
+        cold.set_world(data.world.clone());
+        cold.set_sandbox(disabled);
+        cold.load_population_history().unwrap();
+        let (_, saved) = cold.initial_chunk_population(&cold.sandbox, first, 0);
+        assert_eq!(saved.as_ref().unwrap().initial, plan.initial);
+        cold.commit_ordinary_spawn_batch(vec![], first, saved).unwrap();
+        let row = &cold.population_history.cells[&target];
+        assert!(row.reserved.is_none());
+        assert!(row.stock_quota.is_some());
+        assert_eq!(row.initialized_at, Some(24.0));
+        let (_, empty) = cold.initial_chunk_population(&active, chunk_at((51, 7), 0), 0);
+        assert_eq!(empty.unwrap().initial.iter().sum::<u32>(), 0);
     }
 
     #[test]

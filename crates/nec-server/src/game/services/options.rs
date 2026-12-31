@@ -1,4 +1,5 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
+use std::sync::Arc;
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -8,6 +9,8 @@ use nec_proto::PacketType;
 use super::{Game, Target};
 
 mod commands;
+mod words;
+use words::Words;
 
 // The public field is an integer. The separate per-connection startup
 // byte is not the character's online ID or a count of admitted players.
@@ -27,6 +30,7 @@ fn decimal_string(number: f64) -> String {
 }
 
 const BOOLS: &[(&str, bool)] = &[
+    ("DiscordEnable", false),
     ("SteamScoreboard", false),
     ("SteamVAC", true),
     ("UPnP", true),
@@ -105,6 +109,8 @@ const INTS: &[(&str, i32, i32, i32)] = &[
     ("MaxPacketsPerSecond", 300, 100, 1000),
     ("BackupsCount", 5, 1, 300),
     ("BackupsPeriod", 0, 0, 1500),
+    ("DefaultPort", 16261, 0, 65535),
+    ("UDPPort", 16262, 0, 65535),
     ("MaxPlayers", 32, 1, MAX_PLAYERS),
     ("LoginQueueConnectTimeout", 60, 20, 1200),
     ("PingLimit", 0, 0, i32::MAX),
@@ -132,9 +138,9 @@ const INTS: &[(&str, i32, i32, i32)] = &[
     ("SafehouseDaySurvivedToClaim", 0, 0, i32::MAX),
     ("SafeHouseRemovalTime", 144, 0, i32::MAX),
     ("MaxSafezoneSize", 20_000, 0, i32::MAX),
-    ("BadWordPolicy", 3, 1, 4),
-    ("SafetyToggleTimer", 2, 0, 3600),
-    ("SafetyCooldownTimer", 3, 0, 3600),
+    ("BadWordPolicy", 3, 1, 3),
+    ("SafetyToggleTimer", 2, 0, 1000),
+    ("SafetyCooldownTimer", 3, 0, 1000),
     ("SafetyDisconnectDelay", 60, 0, 60),
     ("ChatMessageCharacterLimit", 200, 64, 1024),
     ("ChatMessageSlowModeTime", 3, 1, 30),
@@ -150,7 +156,7 @@ pub(super) struct Options {
     pub rcon_password: String,
     pub rcon_address: std::net::IpAddr,
     movement_bytes_per_second: f64,
-    pub words: Words,
+    pub words: Arc<Words>,
 }
 
 impl Default for Options {
@@ -163,11 +169,17 @@ impl Default for Options {
             INTS.iter()
                 .map(|&(name, value, _, _)| (name.to_owned(), value.to_string())),
         );
+        values.insert("server_browser_announced_ip".into(), String::new());
+        // Stock lists this key publicly. Never copy a webhook credential to
+        // clients, chat, logs or the editable public option allowlist.
+        values.insert("WebhookAddress".into(), String::new());
         values.insert("ChatStreams".to_owned(), "s,r,a,w,y,sh,f,all".to_owned());
         values.insert("ClientCommandFilter".to_owned(),
             "-vehicle.*;+vehicle.damageWindow;+vehicle.fixPart;+vehicle.installPart;+vehicle.uninstallPart".to_owned());
         values.insert("ClientActionLogs".to_owned(),
             "ISEnterVehicle;ISExitVehicle;ISTakeEngineParts;".to_owned());
+        values.insert("BadWordListFile".into(), String::new());
+        values.insert("GoodWordListFile".into(), String::new());
         values.insert("BadWordReplacement".to_owned(), "[HIDDEN]".to_owned());
         values.insert("FastForwardMultiplier".to_owned(), "40.0".to_owned());
         values.insert("VoiceMinDistance".to_owned(), "10.0".to_owned());
@@ -193,7 +205,7 @@ impl Default for Options {
             rcon_password: String::new(),
             rcon_address: std::net::Ipv4Addr::LOCALHOST.into(),
             movement_bytes_per_second: 0.0,
-            words: Words::default(),
+            words: Arc::default(),
         }
     }
 }
@@ -221,13 +233,11 @@ impl Options {
             .collect()
     }
 
-    pub(super) fn parse(ini: &str, path: Option<&Path>, media: Option<&Path>) -> io::Result<Self> {
+    pub(super) fn parse(ini: &str, path: Option<&Path>, _media: Option<&Path>) -> io::Result<Self> {
         let mut result = Self {
             path: path.map(Path::to_owned),
             ..Self::default()
         };
-        let mut bad_file = None;
-        let mut good_file = None;
         for line in ini.lines().map(str::trim) {
             if line.is_empty() || line.starts_with(['#', ';']) {
                 continue;
@@ -292,16 +302,6 @@ impl Options {
                     }
                     result.set(name, decimal_string(number));
                 }
-                "ChatStreams" => {
-                    if value.split(',').map(str::trim).any(|entry| {
-                        !matches!(entry, "" | "s" | "r" | "a" | "w" | "y" | "sh" | "f" | "all")
-                    }) {
-                        return Err(bad());
-                    }
-                    result.set(name, value.to_owned());
-                }
-                "BadWordListFile" => bad_file = (!value.is_empty()).then_some(value),
-                "GoodWordListFile" => good_file = (!value.is_empty()).then_some(value),
                 "ResetID" => {
                     let reset = value.parse::<i32>().map_err(|_| bad())?;
                     if reset < 0 { return Err(bad()); }
@@ -309,6 +309,9 @@ impl Options {
                 }
                 "Seed"
                 | "ServerPlayerID"
+                | "ChatStreams"
+                | "BadWordListFile"
+                | "GoodWordListFile"
                 | "BadWordReplacement"
                 | "ServerWelcomeMessage"
                 | "PublicName"
@@ -337,104 +340,12 @@ impl Options {
                 _ => {}
             }
         }
-        result.words = Words::load(media, path.and_then(Path::parent), bad_file, good_file)?;
         Ok(result)
     }
 }
 
 fn invalid(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
-}
-
-#[derive(Clone, Default)]
-pub(super) struct Words {
-    bad: BTreeSet<String>,
-    good: BTreeSet<String>,
-    contains: BTreeSet<String>,
-    replace: BTreeMap<char, char>,
-}
-
-impl Words {
-    fn load(
-        media: Option<&Path>,
-        directory: Option<&Path>,
-        bad: Option<&str>,
-        good: Option<&str>,
-    ) -> io::Result<Self> {
-        let mut result = Self::default();
-        let entries = |text: String| -> BTreeSet<String> {
-            text.lines()
-                .map(str::trim)
-                .filter(|v| !v.is_empty() && !v.starts_with('#'))
-                .map(str::to_lowercase)
-                .collect()
-        };
-        if let Some(media) = media {
-            let root = media.join("profanity");
-            if let Ok(list) = std::fs::read_to_string(root.join("replacements.txt")) {
-                for (left, right) in list.lines().filter_map(|line| line.split_once('=')) {
-                    if let (Some(left), Some(right)) = (left.chars().next(), right.chars().next()) {
-                        result.replace.insert(left, right);
-                    }
-                }
-            }
-            for culture in ["EN", "GER", "CHIN"] {
-                if let Ok(list) = std::fs::read_to_string(
-                    root.join("locales")
-                        .join(format!("blacklist_{culture}.txt")),
-                ) {
-                    result.bad.extend(entries(list));
-                }
-                if let Ok(list) = std::fs::read_to_string(
-                    root.join("locales")
-                        .join(format!("blacklist_contains_{culture}.txt")),
-                ) {
-                    result.contains.extend(entries(list));
-                }
-                if let Ok(list) = std::fs::read_to_string(
-                    root.join("locales")
-                        .join(format!("whitelist_{culture}.txt")),
-                ) {
-                    result.good.extend(entries(list));
-                }
-            }
-        }
-        let read = |name: &str| {
-            std::fs::read_to_string(directory.unwrap_or(Path::new(".")).join(name)).map(entries)
-        };
-        if let Some(bad) = bad {
-            result.bad.extend(read(bad)?);
-        }
-        if let Some(good) = good {
-            result.good.extend(read(good)?);
-        }
-        Ok(result)
-    }
-
-    pub(super) fn filter(&self, text: &str, replacement: &str) -> (String, bool) {
-        let mut out = String::new();
-        let mut found = false;
-        for (index, token) in text.split_whitespace().enumerate() {
-            if index != 0 {
-                out.push(' ');
-            }
-            let key: String = token
-                .to_lowercase()
-                .chars()
-                .map(|c| self.replace.get(&c).copied().unwrap_or(c))
-                .filter(|c| c.is_alphanumeric())
-                .collect();
-            if !self.good.contains(&key)
-                && (self.bad.contains(&key) || self.contains.iter().any(|word| key.contains(word)))
-            {
-                found = true;
-                out.push_str(replacement);
-            } else {
-                out.push_str(token);
-            }
-        }
-        (out, found)
-    }
 }
 
 impl Game {
@@ -494,6 +405,7 @@ impl Game {
         media: Option<&Path>,
     ) -> io::Result<()> {
         let mut options = Options::parse(ini, path, media)?;
+        options.words = Arc::new(Words::load(&options)?);
         // IsoWorld.init reads Seed from the public options on the client.
         // Generate it once for a fresh save without publishing the loot seed.
         const KEY: &str = "terrain:seed";
@@ -562,13 +474,22 @@ impl Game {
         Ok(())
     }
 
-    pub(crate) fn backup_policy(ini: &str, path: &Path, media: &Path) -> io::Result<crate::backups::Policy> {
+    pub(crate) fn startup_settings(
+        ini: &str,
+        path: &Path,
+        media: &Path,
+    ) -> io::Result<(u16, crate::backups::Policy)> {
         let options = Options::parse(ini, Some(path), Some(media))?;
-        Ok(crate::backups::Policy {
+        let backups = crate::backups::Policy {
             startup: options.flag("BackupsOnStart"),
             version: options.flag("BackupsOnVersionChange"),
             count: options.int("BackupsCount") as usize,
-        })
+        };
+        Ok((options.int("DefaultPort") as u16, backups))
+    }
+
+    pub(crate) fn publish_bound_port(&mut self, port: u16) {
+        self.services.options.set("DefaultPort", port.to_string());
     }
 
     pub(crate) fn backup_schedule(&self) -> (u64, usize) {
@@ -678,9 +599,16 @@ impl Game {
             .ok_or_else(|| invalid("no local options path"))?;
         let ini = std::fs::read_to_string(&path)?;
         let mut next = Options::parse(&ini, Some(&path), self.services.media.as_deref())?;
+        // A sparse INI must not overwrite the actual CLI/ephemeral port
+        // with the stock default. An explicit edit advertises the next bind.
+        if !ini.lines().any(|line| line.split_once('=').is_some_and(|(key, _)| key.trim() == "DefaultPort")) {
+            next.set("DefaultPort", self.services.options.value("DefaultPort").to_owned());
+        }
         // Reload publishes the edited IDs. Stock still sends the startup
         // reset ID in the dedicated cache field until the next restart.
         next.startup_reset = self.reset_id();
+        // GameServer loads the word tree once, even when reload publishes new paths.
+        next.words = Arc::clone(&self.services.options.words);
         for key in ["Seed", "Map"] {
             next.set(key, self.services.options.value(key).to_owned());
         }
@@ -701,6 +629,7 @@ impl Game {
         rules.sleep_needed = next.flag("SleepNeeded");
         self.set_health_rules(rules);
         self.reload_player_safety();
+        self.reload_population_config();
         self.services.options = next;
         let options = self.client_options();
         let mut body = Vec::new();
@@ -722,7 +651,6 @@ impl Game {
             self.push(Target::Connection(id), PacketType::ReloadOptions, body.clone());
         }
         self.push(Target::Near, PacketType::ReloadOptions, body);
-        self.reconcile_chats();
         Ok(())
     }
 
@@ -761,14 +689,20 @@ impl Game {
             nec_persist::Key::Meta("m7:sandbox:v1".into()),
             saved.clone(),
         )];
-        if self.sandbox.generator != merged.generator
+        let previous = self.generator_rules();
+        let mut power_rules = merged.generator;
+        if !self.topology.generator_sites.is_empty() {
+            power_rules.radius = previous.radius;
+            power_rules.vertical_range = previous.vertical_range;
+        }
+        if previous != power_rules
             || self.sandbox.pump.electricity_shut != merged.pump.electricity_shut
             || self.sandbox.time_since_apocalypse != merged.time_since_apocalypse
         {
             let mut writes = writes;
             super::super::generators::ensure_clock_write(self, &mut writes);
             let coverage = super::super::generators::generator_coverage(
-                merged.generator,
+                power_rules,
                 self.active_generator_sites(),
             );
             self.inventory
@@ -799,11 +733,24 @@ impl Game {
         {
             self.configure_fish_abundance(value);
         }
+        self.apply_vehicle_options(&options);
+        self.experience.apply_sandbox_options(&options);
+        self.retain_population_config();
+        self.services.sandbox_preset = preset;
         self.services.sandbox_wire = Some(options);
+        self.topology.loaded_generator_range = (power_rules != merged.generator)
+            .then_some((power_rules.radius, power_rules.vertical_range));
+        if self.topology.loaded_generator_range.is_none() {
+            self.topology.retry_generator_range = false;
+        }
         // Stock applies the temperature setting when ErosionSeason is initialized.
         self.apply_sandbox(merged, false);
         self.push(Target::Near, PacketType::SandboxOptions, body);
         Some(())
+    }
+
+    pub(crate) fn sandbox_preset(&self) -> &str {
+        &self.services.sandbox_preset
     }
 
     pub(crate) fn sandbox_wire(&self) -> Option<Vec<(&str, &str)>> {
@@ -831,16 +778,20 @@ fn sandbox_snapshot(values: &BTreeMap<String, String>, preset: &str) -> Vec<u8> 
 }
 
 pub(super) fn decode_saved_sandbox(payload: &[u8]) -> Option<(BTreeMap<String, String>, String)> {
-    // The option block stayed at schema 6 across world versions 251–253.
+    // The option block stayed at schema 6 across world versions 251Ă˘â‚¬â€ś253.
     if payload.get(4..8) == Some(&251_i32.to_be_bytes()) {
         let mut current = payload.to_vec();
         current[4..8].copy_from_slice(&nec_proto::WORLD_VERSION.to_be_bytes());
-        return decode_sandbox(&current);
+        return read_sandbox(&current, true);
     }
-    decode_sandbox(payload)
+    read_sandbox(payload, true)
 }
 
 pub(super) fn decode_sandbox(payload: &[u8]) -> Option<(BTreeMap<String, String>, String)> {
+    read_sandbox(payload, false)
+}
+
+fn read_sandbox(payload: &[u8], saved: bool) -> Option<(BTreeMap<String, String>, String)> {
     let mut reader = Reader::new(payload);
     if reader.take(4).ok()? != b"SAND" || reader.i32().ok()? != nec_proto::WORLD_VERSION || reader.i32().ok()? != 6 {
         return None;
@@ -858,7 +809,9 @@ pub(super) fn decode_sandbox(payload: &[u8]) -> Option<(BTreeMap<String, String>
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b"._".contains(&b))
             || value.len() > 4096
-            || !sandbox_value_valid(&name, &value)
+            // Previously accepted saves may contain legacy population values
+            // and extension fields. Only allow registered stock fields on input.
+            || (!saved && !super::sandbox::valid(&name, &value))
             || values.insert(name, value).is_some()
         {
             return None;
@@ -867,79 +820,4 @@ pub(super) fn decode_sandbox(payload: &[u8]) -> Option<(BTreeMap<String, String>
     let preset = reader.utf().ok()?;
     reader.finish().ok()?;
     Some((values, preset))
-}
-
-fn sandbox_value_valid(name: &str, value: &str) -> bool {
-    if let Some((min, max)) = nec_game::loot::rates::Rates::bounds(name) {
-        return value.parse::<f64>().is_ok_and(|n| (min..=max).contains(&n));
-    }
-    if let Some(valid) = name.strip_prefix("ZombieConfig.").and_then(|key| {
-        nec_game::population::PopulationTiming::default().set(key, value)
-    }) {
-        return valid;
-    }
-    let range = match name {
-        "ZombiePopLootEffect" => 0..=20,
-        "MaximumDiminishedLoot" => 0..=100,
-        "DaysUntilMaximumDiminishedLoot" => 0..=3650,
-        "RuralLooted" => return value.parse::<f64>().is_ok_and(|n| (0.0..=2.0).contains(&n)),
-        "BloodSplatLifespanDays" => 0..=365,
-        "ClothingDegradation" => 1..=4,
-        "DayLength" => 1..=27,
-        "MinutesPerPage" => return value.parse::<f64>().is_ok_and(|n| (0.0..=60.0).contains(&n)),
-        "TimeSinceApo" => 1..=13,
-        "ErosionSpeed" => 1..=5,
-        "ErosionDays" => -1..=36500,
-        "AnimalRanchChance" | "ZoneStoryChance" | "SurvivorHouseChance" => 1..=7,
-        "AnnotatedMapChance" => 1..=6,
-        "MaximumLooted" | "MaximumLootedBuildingRooms" => 0..=200,
-        "DaysUntilMaximumLooted" => 0..=3650,
-        "MaximumRatIndex" => 0..=50,
-        "DaysUntilMaximumRatIndex" => 0..=365,
-        "ZombieLore.DisableFakeDead" => 1..=3,
-        "HoursForLootRespawn" | "MaxItemsForLootRespawn" | "SeenHoursPreventLootRespawn" => 0..=i32::MAX,
-        "HoursForWorldItemRemoval" => return value.parse::<f64>().is_ok_and(|n| (0.0..=i32::MAX as f64).contains(&n)),
-        "ItemRemovalListBlacklistToggle" | "RemoveStoryLoot" | "ConstructionPreventsLootRespawn" => return value.parse::<bool>().is_ok(),
-        "InjurySeverity" | "FirearmUseDamageChance" => 1..=3,
-        "FirearmHeadGearEffect" => return value.parse::<bool>().is_ok(),
-        "FirearmMoodleMultiplier" | "FirearmWeatherMultiplier" => {
-            return value.parse::<f32>().is_ok_and(|number| (0.0..=10.0).contains(&number));
-        }
-        "FoodRotSpeed" | "Temperature" | "Rain" => 1..=5,
-        "LevelForDismantleXPCutoff" => 0..=10,
-        "FridgeFactor" | "Alarm" | "AlarmDecay" | "LockedHouses" => 1..=6,
-        "MaximumFireFuelHours" => 1..=168,
-        "ZombieLore.Speed" | "ZombieLore.Toughness" | "ZombieLore.Transmission" => 1..=4,
-        "ZombieLore.ActiveOnly" => 1..=3,
-        "ZombieLore.Mortality" => 1..=7,
-        "ZombieLore.Reanimate" => 1..=6,
-        "ZombieLore.SprinterPercentage" | "ZombieLore.ChanceOfAttachedWeapon" => 0..=100,
-        "RearVulnerability"
-        | "ZombieLore.Strength"
-        | "ZombieLore.PlayerSpawnZombieRemoval" => 1..=255,
-        "Zombies" => 0..=1000,
-        "ZombieConfig.PopulationMultiplier" => {
-            return value
-                .parse::<f64>()
-                .is_ok_and(|number| (0.0..=4.0).contains(&number));
-        }
-        "WaterShutModifier" => return value.parse::<i32>().is_ok(),
-        "ElecShutModifier" | "DaysForRottenFoodRemoval" => {
-            return value.parse::<i32>().is_ok_and(|n| n >= -1);
-        }
-        "FuelStationGasEmptyChance" => 0..=100,
-        "AnimalGrassRegrowTime" => 1..=9999,
-        "AnimalPregnancyTime" | "AnimalEggHatch" | "AnimalWoolIncModifier" | "AnimalMilkIncModifier" => 1..=6,
-        "FuelStationGasMin" | "FuelStationGasMax" => {
-            return value.parse::<f32>().is_ok_and(|n| (0.0..=1.0).contains(&n));
-        }
-        "FuelStationGasInfinite" | "BoneFracture" | "EasyClimbing" => return value.parse::<bool>().is_ok(),
-        "RollsMultiplier" => {
-            return value.parse::<f64>().is_ok_and(|n| (0.1..=100.0).contains(&n))
-        }
-        "GeneratorSpawning" => 1..=7,
-        "ZombieLore.ZombiesDragDown" => return value.parse::<bool>().is_ok(),
-        _ => return true,
-    };
-    value.parse().is_ok_and(|number| range.contains(&number))
 }

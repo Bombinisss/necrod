@@ -212,7 +212,7 @@ impl Game {
         if id.encode_utf16().count() < 2 || raw.encode_utf16().count() > 32
             || raw.contains([';', '@', '$', ',', '\\', '/', '.', '\'', '?', '"'])
             || (id != "admin" && (id.to_lowercase().starts_with("admin")
-                || self.services.options.words.filter(id, "").1))
+                || self.services.options.words.detect(id)))
         {
             return format!(r#"Invalid steamID "{raw}""#);
         }

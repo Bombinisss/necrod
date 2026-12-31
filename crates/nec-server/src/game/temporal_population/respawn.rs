@@ -261,7 +261,7 @@ impl Game {
             .as_ref()
             .ok_or("missing stock respawn quota")?;
         let age = self.world_age;
-        let timing = &self.sandbox.population_timing;
+        let timing = &self.population_config().population_timing;
         let initialized = row.initialized_at.unwrap_or(row.last_respawn);
         let rectangles: Vec<_> = self.population_view_rectangles().collect();
         let watched = |(x, y): Coord| {

@@ -3,6 +3,8 @@ use super::*;
 use nec_proto::inventory::ContainerId;
 use std::collections::BTreeMap;
 
+mod rings;
+
 fn accepts_key(kind: &str) -> bool {
     matches!(
         kind,
@@ -48,7 +50,7 @@ fn compatible(name: &str, model: &str, skin: i32, types: &[String], rng: &mut Rn
     if name.contains("Survivalist") {
         return true;
     }
-    // VehicleScript.hasZombieType uses Java reference identity in 42.22.2.
+    // VehicleScript.hasZombieType uses Java reference identity in 42.23.0.
     // Named residents clone a separately parsed XML outfit. No such name
     // shares a script string, and a configured list disables model fallback.
     if !types.is_empty() {
@@ -610,6 +612,7 @@ mod tests {
                     vec![],
                     records,
                     &Default::default(),
+                    &mut |_, _| Ok(None),
                 )
             },
         )

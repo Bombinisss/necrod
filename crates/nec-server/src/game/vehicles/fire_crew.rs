@@ -33,7 +33,7 @@ pub(super) fn general_part_condition(
     adjusted.clamp(0., 100.) as i32
 }
 
-fn overlap(a: [[f32; 2]; 4], b: [[f32; 2]; 4]) -> bool {
+pub(super) fn overlap(a: [[f32; 2]; 4], b: [[f32; 2]; 4]) -> bool {
     // A clear center square alone doesn't exclude contact between the ends.
     [a, b].iter().all(|q| {
         (0..2).all(|i| {
@@ -139,6 +139,9 @@ impl Game {
         if zone.is_some() && self.site((x, y, i32::from(z))).is_none() {
             return Ok(None);
         }
+        // An overlapping proposal must not reserve a unique script.
+        let mut claims = Vec::new();
+        let script = self.spawn_script(&content, script, (x, y), rng, &mut claims)?;
         let offset = if add { 0. } else { 0.5 };
         let spawn = Spawn {
             key,
@@ -195,8 +198,14 @@ impl Game {
         if scene == "escape-patrol" {
             saved.alarms = false;
         }
+        writes.extend(claims);
+        // Keep crew, key and container choices independent of condition draws.
+        let mut wear = Rng::new(rng.clone().next_u64() ^ 0x57454152);
+        let lock_rng = if zone.is_some() { &mut *rng } else { &mut wear };
+        let good = zone_car::create_locks(&mut saved, script, rules, lock_rng);
+        self.finish_story_parts(&mut saved, script, good, None, false, false, &mut wear)
+            .ok_or_else(|| io::Error::other("invalid installed story vehicle item"))?;
         if let Some((kind, outdoor)) = zone {
-            zone_car::create_locks(&mut saved, script, rules, rng);
             let original = std::mem::replace(&mut outdoor.level, z);
             let result = self.zone_car_cargo(&mut saved, script, kind, outdoor, rng, writes);
             outdoor.level = original;
@@ -284,7 +293,7 @@ impl Game {
     }
 
     pub(super) fn give_story_key(&mut self, saved: &Saved, actor: i16) -> io::Result<()> {
-        let key = self.bare_story_key(saved.key_id)?;
+        let key = self.create_vehicle_key(saved)?;
         self.story_keys.entry(actor).or_default().push(key);
         Ok(())
     }
@@ -343,7 +352,7 @@ impl Game {
                 && vehicle.is_some_and(|(_, script)| !script.never_spawn_key)
             {
                 if let Some(actor) = scene.packets.first() {
-                    let key = self.bare_story_key(saved.key_id)?;
+                    let key = self.create_vehicle_key(saved)?;
                     scene.carrier_keys.entry(actor.id).or_default().push(key);
                     gave_key = true;
                 }

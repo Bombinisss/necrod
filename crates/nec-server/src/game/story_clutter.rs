@@ -10,6 +10,24 @@ use nec_proto::inventory::ContainerId;
 use nec_world::Chunk;
 use std::{collections::HashMap, io, path::Path};
 
+impl Game {
+    fn commit_clutter(
+        &mut self,
+        edits: &mut [ItemEdit],
+        fills: &HashMap<i32, nec_game::inventory::SceneBag>,
+        records: Vec<StoreWrite>,
+        offsets: &HashMap<i32, (f32, f32, f32)>,
+    ) -> Result<(), nec_game::inventory::Reject> {
+        if fills.is_empty() {
+            return self.inventory.commit_story_batch(edits, records, offsets);
+        }
+        self.commit_cache_with_cars(records, |inv, mut records, pick| {
+            inv.fill_scene_bags(edits, fills, &mut records, pick)?;
+            inv.commit_story_batch(edits, records, offsets)
+        })
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Clutter {
     pub(super) zones: HashMap<&'static str, Vec<String>>,

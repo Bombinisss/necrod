@@ -10,41 +10,38 @@ impl Roads {
         else {
             return;
         };
-        for line in src.lines() {
-            let Some(name) = line
-                .trim()
-                .strip_prefix("ProfessionVehicles.")
-                .and_then(|s| s.strip_suffix(" = {"))
-            else {
+        // Resolve definitions in source order. Aliases refer to the current
+        // table, repeated models are weights, and later definitions win.
+        let mut rest = src.as_str();
+        while let Some((line, tail)) = rest.split_once('\n') {
+            let current = rest;
+            rest = tail;
+            let Some((name, rhs)) = line.trim().strip_prefix("ProfessionVehicles.")
+                .and_then(|s| s.split_once(" = ")) else { continue };
+            if let Some(target) = rhs.strip_prefix("ProfessionVehicles.") {
+                if let Some(pool) = self.swaps.get(target).cloned() {
+                    self.swaps.insert(name.into(), pool);
+                }
+                continue;
+            }
+            if rhs != "{" { continue; }
+            let Some(table) = table_after(current, &format!("ProfessionVehicles.{name} =")) else {
                 continue;
             };
-            if let Some(table) = table_after(&src, &format!("ProfessionVehicles.{name} =")) {
-                if matches!(name, "CarLightsPolice" | "PickUpVanLightsPolice" | "VanCarpenter") {
-                    let pool = match name {
-                        "CarLightsPolice" => &mut self.patrols,
-                        "VanCarpenter" => &mut self.carpenters,
-                        _ => &mut self.patrol_vans,
-                    };
-                    for (region, list) in &table.fields {
-                        if let Value::Table(models) = list {
-                            pool.insert(region.clone(), models.array.iter().filter_map(|v| {
-                                if let Value::Str(s) = v { Some(s.clone()) } else { None }
-                            }).collect());
-                        }
-                    }
+            let names = |values: Vec<Value>| values.into_iter().filter_map(|v| match v {
+                Value::Str(s) => Some(s),
+                _ => None,
+            }).collect::<Vec<_>>();
+            let mut regions = HashMap::new();
+            for (region, list) in table.fields {
+                if let Value::Table(models) = list {
+                    regions.insert(region, names(models.array));
                 }
-                self.professions.insert(
-                    name.into(),
-                    table
-                        .array
-                        .into_iter()
-                        .filter_map(|v| match v {
-                            Value::Str(s) => Some(s),
-                            _ => None,
-                        })
-                        .collect(),
-                );
             }
+            if !regions.is_empty() {
+                self.swaps.insert(name.into(), regions);
+            }
+            self.professions.insert(name.into(), names(table.array));
         }
     }
     pub(in crate::vehicle_content) fn index_regions(&mut self, src: &str) {
@@ -105,14 +102,17 @@ impl VehicleContent {
 
     // ProfessionVehicles.lua aliases PickUpVanLightsCarpenter to VanCarpenter.
     pub fn carpenter_models(&self, x: i32, y: i32, alternate: bool) -> &[String] {
-        let pool = &self.roads.carpenters;
-        let region = if alternate { "Alternate" } else {
-            self.profession_region(x, y).unwrap_or("General")
-        };
-        pool.get(region)
-            .or_else(|| if alternate { None } else { pool.get("General") })
-            .map(Vec::as_slice)
-            .unwrap_or_default()
+        self.spawn_models("VanCarpenter", x, y, alternate)
+    }
+
+    pub fn spawn_models(&self, script: &str, x: i32, y: i32, alternate: bool) -> &[String] {
+        let name = script.strip_prefix("Base.").unwrap_or(script);
+        let Some(pool) = self.roads.swaps.get(name) else { return &[] };
+        if alternate {
+            pool.get("Alternate")
+        } else {
+            self.profession_region(x, y).and_then(|r| pool.get(r)).or_else(|| pool.get("General"))
+        }.map(Vec::as_slice).unwrap_or_default()
     }
 
     pub fn unique_profession_model(&self, model: &str) -> bool {
@@ -121,12 +121,8 @@ impl VehicleContent {
     }
 
     fn police_models(&self, x: i32, y: i32, van: bool) -> &[String] {
-        let pool = if van { &self.roads.patrol_vans } else { &self.roads.patrols };
-        self.profession_region(x, y)
-            .and_then(|r| pool.get(r))
-            .or_else(|| pool.get("General"))
-            .map(Vec::as_slice)
-            .unwrap_or_default()
+        let name = if van { "PickUpVanLightsPolice" } else { "CarLightsPolice" };
+        self.spawn_models(name, x, y, false)
     }
 
     pub fn profession_region(&self, x: i32, y: i32) -> Option<&str> {
@@ -136,6 +132,19 @@ impl VehicleContent {
             .find(|([a, b, c, d], _)| (*a..*c).contains(&x) && (*b..*d).contains(&y))
             .map(|(_, n)| n.as_str())
             .filter(|&n| n != "General")
+    }
+
+    pub fn smash_model(&self, script: &mut String, skin: &mut i32, index: usize) -> bool {
+        let Some(face) = ["front", "rear", "left", "right"].get(index) else { return false };
+        let Some(row) = self.roads.smashed.get(script) else { return false };
+        let Some(replacement) = row.get(*face).filter(|s| self.scripts.contains_key(*s)) else {
+            return false;
+        };
+        script.clone_from(replacement);
+        if let Some(n) = row.get("skin").and_then(|s| s.parse::<i32>().ok()).filter(|v| *v >= 0) {
+            *skin = n;
+        }
+        true
     }
 
     pub fn road_layout(
@@ -303,31 +312,25 @@ impl VehicleContent {
         }
         let mut lead = None;
         for (i, (model, right, along, heading, damage)) in specs.into_iter().enumerate() {
-            let (mut script, mut skin) = if model.starts_with("Base.") {
+            let (mut script, mut skin, zone_quality, special) = if model.starts_with("Base.") {
                 let def = self.scripts.get(model)?;
-                (model.to_owned(), rng.below(def.skins.max(1) as u32) as i32)
+                (model.to_owned(), rng.below(def.skins.max(1) as u32) as i32, None, false)
             } else {
-                self.road_model(model, rng)?
+                let (name, skin, quality, special) = self.story_model(model, rng)?;
+                (name, skin, Some(quality), special)
             };
+            let mut pos = scene.point(right, along);
+            let mut pending_face = None;
             let mut blood = [0; 4];
             let mut smashed = false;
             let flip = matches!(kind, FlippedCrash | CrashHorde);
             if let Some(index) = damage {
-                let face = ["front", "rear", "left", "right"][index];
-                if let Some(row) = self.roads.smashed.get(&script) {
-                    if let Some(replacement) =
-                        row.get(face).filter(|s| self.scripts.contains_key(*s))
-                    {
-                        smashed = true;
-                        script = replacement.clone();
-                        if let Some(n) = row
-                            .get("skin")
-                            .and_then(|s| s.parse::<i32>().ok())
-                            .filter(|v| *v >= 0)
-                        {
-                            skin = n;
-                        }
-                    }
+                if zone_quality.is_some() && !self.spawn_models(
+                    &script, pos[0].floor() as i32, pos[1].floor() as i32, false
+                ).is_empty() {
+                    pending_face = Some(index);
+                } else {
+                    smashed = self.smash_model(&mut script, &mut skin, index);
                 }
                 if flip {
                     let min = if kind == FlippedCrash { 30 } else { 70 };
@@ -339,7 +342,6 @@ impl VehicleContent {
                 }
             }
             let roll = rng.below(1 << 24) as f32 / (1 << 24) as f32;
-            let mut pos = scene.point(right, along);
             let yaw = if scene.trailer == Some(i) {
                 // addTrailer uses the lead's eight-way direction, then addVehicle
                 // applies a separate ±0.5 radian draw. Align hitches before setAngles.
@@ -380,7 +382,9 @@ impl VehicleContent {
             let [x, y] = pos;
             scene.cars.push(StoryCar {
                 smashed,
-                zone_quality: self.road_quality(model),
+                zone_quality,
+                special,
+                pending_face,
                 spawn: Spawn {
                     key: format!("{}:{i}", road.key),
                     script,

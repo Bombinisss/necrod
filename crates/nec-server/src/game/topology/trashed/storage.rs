@@ -198,8 +198,7 @@ impl Storage {
             })
             .collect();
         game.sample_carried_food_clock();
-        game.inventory
-            .explore_map_storage(&earlier)
+        game.explore_storage_with_cars(&earlier)
             .map_err(storage_error)?;
         for &((x, y, z, index), room, trash) in &self.sites {
             let at = (x, y, z);

@@ -207,13 +207,62 @@ impl Game {
             .collect()
     }
 
+    // Stock refreshes the shared radius and floor limit in the IsoGenerator
+    // constructors. Toggling an existing generator does not construct one.
+    // The exterior and fuel options, in contrast, are read at use time.
+    pub(super) fn generator_rules(&self) -> electricity::Rules {
+        let mut rules = self.sandbox.generator;
+        if let Some((radius, vertical)) = self.topology.loaded_generator_range {
+            rules.radius = radius;
+            rules.vertical_range = vertical;
+        }
+        rules
+    }
+
+    pub(super) fn generator_cells_arriving(&mut self, arriving: &[(i32, i32)]) {
+        if self.topology.loaded_generator_range.is_none() {
+            return;
+        }
+        if !self.topology.retry_generator_range {
+            if arriving.is_empty() || !self.topology.generator_sites.iter().any(|&(x, y, _)| {
+                arriving.contains(&(x.div_euclid(64), y.div_euclid(64)))
+            }) {
+                return;
+            }
+        }
+        let sites = self.active_generator_sites();
+        let coverage = generator_coverage(self.sandbox.generator, sites.iter().copied());
+        let mut writes = Vec::new();
+        ensure_clock_write(self, &mut writes);
+        let reserves = self.stage_new_generator_pumps(
+            sites.iter().copied(), self.sandbox.generator, &mut writes,
+        );
+        if self.inventory.save_food_storage_settings_with_generator_power(
+            &self.sandbox, writes, &coverage,
+        ).is_err() {
+            self.topology.retry_generator_range = true;
+            return;
+        }
+        self.publish_generator_range();
+        for reserve in reserves {
+            self.publish_pump(reserve.object, reserve.amount);
+        }
+        self.check_mains_devices();
+    }
+
+    pub(super) fn publish_generator_range(&mut self) {
+        self.topology.loaded_generator_range = None;
+        self.topology.retry_generator_range = false;
+        self.generator_load_changes.extend(self.topology.generator_sites.iter().copied());
+    }
+
     pub(super) fn generator_coverage(&self, sites: impl IntoIterator<Item = At>) -> Coverage {
-        generator_coverage(self.sandbox.generator, sites)
+        generator_coverage(self.generator_rules(), sites)
     }
 
     pub(crate) fn generator_chunk_sources(&self, wx: i32, wy: i32) -> Vec<(i32, i32, i8)> {
         let (min_x, min_y) = (i64::from(wx) * 8, i64::from(wy) * 8);
-        let radius = i64::from(self.sandbox.generator.radius);
+        let radius = i64::from(self.generator_rules().radius);
         self.topology
             .generator_sites
             .iter()
@@ -232,7 +281,7 @@ impl Game {
     }
 
     pub(super) fn announce_generator_square(&mut self, at: At, kind: PacketType, body: Vec<u8>) {
-        let radius = 88.0_f32.max(f32::from(self.sandbox.generator.radius) + 8.0);
+        let radius = 88.0_f32.max(f32::from(self.generator_rules().radius) + 8.0);
         let recipients = self
             .positions
             .iter()
@@ -257,7 +306,7 @@ impl Game {
     }
 
     pub(in crate::game) fn generator_power_at(&self, at: At, exterior: bool) -> bool {
-        let rules = self.sandbox.generator;
+        let rules = self.generator_rules();
         self.topology.generator_sites.iter().copied().any(|source| {
             rules.covers([source.0, source.1, source.2], [at.0, at.1, at.2], exterior)
                 && has_active_generator(self.object_rows(source))
@@ -1024,7 +1073,7 @@ impl Game {
             let rows = self.object_rows(at);
             let (x, y, z) = at;
             let load_changed = self.generator_load_changes.iter().any(|&(lx, ly, lz)| {
-                self.sandbox.generator.covers([x, y, z], [lx, ly, lz], false)
+                self.generator_rules().covers([x, y, z], [lx, ly, lz], false)
             });
             let needs_update = rows.iter().any(|row| {
                 matches!(&row.form, Form::Generator(generator)
@@ -1116,7 +1165,7 @@ impl Game {
     }
 
     fn generator_draw(&self, source: At) -> f32 {
-        self.generator_loads(source)
+        self.generator_loads(source, self.generator_rules())
             .into_iter()
             .fold(BASE_DRAW, |draw, load| {
                 draw + match load {
@@ -1134,6 +1183,7 @@ impl Game {
     pub(super) fn stage_new_generator_pumps(
         &self,
         sources: impl IntoIterator<Item = At>,
+        rules: electricity::Rules,
         writes: &mut Vec<StoreWrite>,
     ) -> Vec<PumpReserve> {
         if !self.sandbox.generator.allow_exterior || self.sandbox.pump.infinite {
@@ -1142,7 +1192,7 @@ impl Game {
         let mut pumps = Vec::new();
         let mut seen = BTreeSet::new();
         for source in sources {
-            for load in self.generator_loads(source) {
+            for load in self.generator_loads(source, rules) {
                 let Load::Pump(object, sprite, capacity) = load else {
                     continue;
                 };
@@ -1158,11 +1208,10 @@ impl Game {
         pumps
     }
 
-    fn generator_loads(&self, source: At) -> Vec<Load> {
+    fn generator_loads(&self, source: At, rules: electricity::Rules) -> Vec<Load> {
         let Some(map) = self.map.as_ref() else {
             return Vec::new();
         };
-        let rules = self.sandbox.generator;
         let radius = i32::from(rules.radius);
         let mut rooms = HashMap::new();
         let mut roofs = HashMap::new();
@@ -1936,6 +1985,143 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn generator_ranges_wait_for_construction_but_exterior_edits_apply_immediately() {
+        let (store, fail) = store_with_failure_injection(Box::new(nec_persist::MemoryStore::new()));
+        let (mut game, at) = editor_fixture(store);
+        let mut rows = game.object_rows(at).to_vec();
+        let Form::Generator(source) = &mut rows[0].form else { panic!() };
+        source.connected = true;
+        source.activated = true;
+        source.fuel = 8.0;
+        game.commit_topology(at, rows.clone(), &[], vec![]).unwrap();
+        let edit = |radius, floors, exterior| {
+            let mut body = Vec::new();
+            nec_proto::connection::write_sandbox_options(
+                &mut body,
+                &[("GeneratorTileRange", radius), ("GeneratorVerticalPowerRange", floors),
+                  ("AllowExteriorGenerator", exterior)],
+                "Apocalypse",
+            );
+            body
+        };
+        let far = (at.0 + 20, at.1, 0);
+        let above = (at.0 - 10, at.1, 2);
+        let touches = |game: &Game| game.generator_chunk_sources(far.0 / 8, far.1 / 8)
+            .contains(&(at.0, at.1, 0));
+        let narrow = edit("10", "1", "true");
+        assert!(game.on_sandbox_options(ACTOR, &narrow).is_none());
+        game.console_command("setrole generator-owner admin");
+        fail();
+        assert!(game.on_sandbox_options(ACTOR, &narrow).is_none());
+        assert_eq!(game.sandbox.generator.radius, 20);
+        game.on_sandbox_options(ACTOR, &narrow).unwrap();
+        assert_eq!(game.sandbox.generator.radius, 10);
+        assert!(game.generator_power_at(far, true) && game.generator_power_at(above, true));
+        assert!(touches(&game));
+        game.on_sandbox_options(ACTOR, &edit("10", "1", "false")).unwrap();
+        assert!(!game.generator_power_at(far, true));
+        assert!(game.generator_power_at(far, false));
+        game.on_sandbox_options(ACTOR, &narrow).unwrap();
+        for active in [false, true] {
+            let Form::Generator(source) = &mut rows[0].form else { panic!() };
+            source.activated = active;
+            game.commit_topology(at, rows.clone(), &[], vec![]).unwrap();
+            assert_eq!(game.generator_power_at(far, true), active);
+        }
+        let cell = (at.0.div_euclid(64), at.1.div_euclid(64));
+        game.generator_cells_arriving(&[(0, 0)]);
+        assert!(game.generator_power_at(far, true));
+        fail();
+        game.generator_cells_arriving(&[cell]);
+        assert!(game.generator_power_at(far, true) && touches(&game));
+        game.generator_cells_arriving(&[]);
+        assert!(!game.generator_power_at(far, true) && !touches(&game));
+        assert!(!game.generator_power_at(above, true));
+        assert!(game.generator_power_at((above.0, above.1, 1), true));
+
+        game.on_sandbox_options(ACTOR, &edit("20", "3", "true")).unwrap();
+        assert!(!game.generator_power_at(far, true));
+        let mut extra = running_row(&game, 987654, 0.0, 0);
+        let Form::Generator(source) = &mut extra.form else { panic!() };
+        source.activated = false;
+        fail();
+        assert!(game.commit_topology(OUTSIDE, vec![extra.clone()], &[], vec![]).is_err());
+        assert!(!game.generator_power_at(far, true));
+        game.commit_topology(OUTSIDE, vec![extra], &[], vec![]).unwrap();
+        assert!(game.generator_power_at(far, true) && game.generator_power_at(above, true));
+    }
+
+    #[test]
+    fn generator_live_fuel_edits_settle_once_and_restore_pending_range_on_restart() {
+        let path = std::env::temp_dir().join(format!("necrod-generator-rate-{}.db", crate::server_nanos()));
+        let store = || Box::new(nec_persist::SqliteStore::open(&path).unwrap());
+        let (wrapped, fail) = store_with_failure_injection(store());
+        let (mut game, at) = editor_fixture(wrapped);
+        let packet = |rate, radius| {
+            let mut body = Vec::new();
+            nec_proto::connection::write_sandbox_options(
+                &mut body,
+                &[("GeneratorFuelConsumption", rate), ("GeneratorTileRange", radius),
+                  ("GeneratorVerticalPowerRange", "1"), ("ElecShutModifier", "0")],
+                "Apocalypse",
+            );
+            body
+        };
+        let mut rows = game.object_rows(at).to_vec();
+        let Form::Generator(source) = &mut rows[0].form else { panic!() };
+        source.connected = true;
+        source.activated = true;
+        source.fuel = 8.0;
+        source.last_hour = 6;
+        game.world_age = 6.25;
+        game.commit_topology(at, rows, &[], vec![]).unwrap();
+        assert!(game.on_sandbox_options(ACTOR, &packet("0", "10")).is_none());
+        game.console_command("setrole generator-owner admin");
+        for bad in ["-0.01", "100.01", "NaN", "inf"] {
+            assert!(game.on_sandbox_options(ACTOR, &packet(bad, "10")).is_none());
+        }
+        game.on_sandbox_options(ACTOR, &packet("0", "20")).unwrap();
+        game.world_age = 7.25;
+        game.tick_generators();
+        assert_eq!(placed(&game, at).fuel, 8.0);
+        assert_eq!(placed(&game, at).last_hour, 7);
+        let draw = game.generator_draw(at);
+        fail();
+        assert!(game.on_sandbox_options(ACTOR, &packet("0.5", "10")).is_none());
+        assert_eq!(game.sandbox.generator.fuel_consumption, 0.0);
+        game.on_sandbox_options(ACTOR, &packet("0.5", "10")).unwrap();
+        assert_eq!(game.generator_rules().radius, 20);
+        game.world_age = 8.25;
+        fail();
+        game.tick_generators();
+        assert_eq!(placed(&game, at).last_hour, 7);
+        assert_eq!(placed(&game, at).fuel, 8.0);
+        game.tick_generators();
+        let expected = 8.0 - draw * 0.5;
+        assert_eq!(placed(&game, at).fuel, expected);
+        game.on_sandbox_options(ACTOR, &packet("100", "10")).unwrap();
+        drop(game);
+        let data = media_data();
+        let mut game = Game::new(data.inventory(store(), 417));
+        game.set_world(data.world.clone());
+        game.world_age = 8.25;
+        game.load_topology(None).unwrap();
+        game.load_services().unwrap();
+        game.rebuild_generator_power().unwrap();
+        assert_eq!(game.generator_rules().radius, 10);
+        assert_eq!(game.generator_rules().vertical_range, 1);
+        assert_eq!(game.generator_rules().fuel_consumption, 100.0);
+        assert_eq!(placed(&game, at).fuel, expected);
+        game.world_age = 12.25;
+        game.tick_generators();
+        assert_eq!(placed(&game, at).fuel, 0.0);
+        assert!(!placed(&game, at).active());
+        assert!(!game.generator_power_at(at, false));
+        drop(game);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn generator_recipe_and_instant_powers_are_independent_and_rechecked_at_completion() {
         let (mut game, at) = editor_fixture(Box::new(nec_persist::MemoryStore::new()));
         let plug = [
@@ -2206,7 +2392,9 @@ pub(super) mod tests {
             crate::server_nanos()
         ));
         let store = || Box::new(nec_persist::SqliteStore::open(&save).unwrap());
-        let (with_fault, fail_next) = store_with_failure_injection(store());
+        let (with_fault, fail_next) = nec_game::fixtures::store_with_commit_failure_on(
+            store(), crate::game::topology::square_key(OUTSIDE),
+        );
         let mut game = open(&data, with_fault);
         game.world_age = 6.25;
         game.sample_carried_food_clock();
