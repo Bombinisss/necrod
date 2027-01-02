@@ -1,3 +1,15 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)"
+            srcset=".github/branding/necrod-dark.svg">
+    <source media="(prefers-color-scheme: light)"
+            srcset=".github/branding/necrod-light.svg">
+    <img alt="Necrod"
+         src=".github/branding/necrod-light.svg"
+         width="300">
+  </picture>
+</p>
+
 # Necrod
 
 **v0.3.0 · Public Alpha**
