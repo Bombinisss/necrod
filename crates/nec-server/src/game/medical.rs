@@ -124,7 +124,6 @@ impl Game {
 
     fn can_wake_other(&self, actor: i16, target: i16) -> bool {
         actor != target
-            && self.health_rules.sleep_allowed
             && self.medical_range(actor, target)
             && !self.delayed_exits.contains_key(&target)
             && !self.delayed_exits.contains_key(&actor)

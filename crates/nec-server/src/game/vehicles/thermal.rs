@@ -33,6 +33,50 @@ fn publish_part(clock: &mut f64, minutes: f64, before: f64, after: f64) -> bool 
     }
 }
 
+// Vehicles.Update.GasTank runs on the part clock, not the physics stream.
+// The network gear is the enum ordinal. Reverse, neutral and first use
+// indexes -1, 0 and 1 in the Lua calculation.
+fn fuel_per_minute(
+    script: &nec_game::vehicle_content::Script,
+    quality: u8,
+    heater: bool,
+    motion: &vehicle::Physics,
+    multiplier: f64,
+) -> f64 {
+    let quality = 1.0 + (100.0 - f64::from(quality)) / 200.0;
+    let rate = if heater { 85_000.0 } else { 90_000.0 } / quality;
+    let speed = f64::from(motion.speed_kmh);
+    let (speed_factor, rate) = if speed.floor() > 0.0 {
+        let mass = 1.0 + (1_000.0 - f64::from(script.mass)).abs() / 300.0;
+        let gear = f64::from(motion.transmission) - 1.0;
+        let shift = f64::from(script.speed) / f64::from(script.gear_count.max(1)) * 0.71 * gear;
+        let factor = (shift - speed) * 350.0;
+        (
+            if factor == 1.0 {
+                300.0
+            } else {
+                factor.max(800.0)
+            },
+            rate / mass,
+        )
+    } else {
+        (300.0, rate * 2.0)
+    };
+    let rpm = if motion.engine_speed > 0.0 {
+        motion.engine_speed
+    } else {
+        script.engine_idle_speed
+    };
+    speed_factor / rate * multiplier * (f64::from(rpm) / 2_500.0)
+}
+
+fn fuel_sync(before: f32, after: f32) -> bool {
+    let scale = if after < 0.5 { 100.0 } else { 10.0 };
+    (before == 0.0) != (after == 0.0)
+        || (before == 1.0) != (after == 1.0)
+        || (f64::from(before) * scale).round() != (f64::from(after) * scale).round()
+}
+
 impl Cabin {
     pub(super) fn shut_off_heater(&mut self) -> bool {
         std::mem::take(&mut self.heater_on)
@@ -117,6 +161,55 @@ impl Cabin {
 }
 
 impl Game {
+    // VehicleCommands accepts the occupant's own vehicle, including passengers.
+    // Never let a command choose a different car, or add equipment by sending a mode.
+    pub(super) fn vehicle_lightbar_command(&mut self, actor: i16, command: &Command, now: i64) {
+        let Some(mode) = command.integer("mode") else {
+            return;
+        };
+        let Some((&id, car)) = self
+            .vehicles
+            .live
+            .iter()
+            .find(|(_, car)| car.seat(actor).is_some())
+        else {
+            return;
+        };
+        if !self.vehicle_access(actor, id, false)
+            || !self.vehicles.content.scripts[&car.saved.script].lightbar
+        {
+            return;
+        }
+        let mut saved = car.saved.clone();
+        let mode = if saved
+            .parts
+            .get("lightbar")
+            .is_some_and(|p| p.condition <= 0)
+        {
+            0
+        } else {
+            mode.clamp(0, 3) as u8
+        };
+        if command.verb == "setLightbarSirenMode" {
+            saved.siren = mode;
+            saved.siren_started = Some(self.world_age);
+        } else {
+            if saved.lightbar == mode {
+                return;
+            }
+            saved.lightbar = mode;
+        }
+        let Ok(write) = saved.write() else { return };
+        if self.inventory.store_mut().commit(&[write]).is_ok() {
+            self.vehicles
+                .live
+                .get_mut(&id)
+                .expect("occupied vehicle")
+                .saved = saved;
+            self.broadcast_vehicle_delta(id, vehicle::SOUNDS, now, None);
+        }
+    }
+
     pub(super) fn vehicle_heater_command(&mut self, actor: i16, command: &Command, now: i64) {
         let (Some(Value::Bool(on)), Some(target @ -25..=25)) =
             (Value::get(&command.args, "on"), command.integer("temp"))
@@ -161,7 +254,8 @@ impl Game {
         let mut due = Vec::new();
         for (&id, car) in &mut self.vehicles.live {
             let cabin_active = car.engine || car.saved.cabin.engine > 0.0 || car.driver().is_some();
-            if !cabin_active && car.saved.alarm_started.is_none() && car.saved.active_headlights.is_empty() {
+            let bar_active = car.saved.lightbar != 0 || car.saved.siren != 0;
+            if !cabin_active && !bar_active && car.saved.alarm_started.is_none() && car.saved.active_headlights.is_empty() {
                 continue;
             }
             if cabin_active {
@@ -169,6 +263,8 @@ impl Game {
                 *last = last.min(hour);
             }
             let script = &self.vehicles.content.scripts[&car.saved.script];
+            let bar_broken = bar_active && (!script.lightbar
+                || car.saved.parts.get("lightbar").is_some_and(|p| p.condition <= 0));
             let mut parts_due = Vec::new();
             let mut active_headlights = car.saved.active_headlights.clone();
             let powered = car.saved.headlights && vehicle_has_battery_charge(&car.saved);
@@ -176,7 +272,8 @@ impl Game {
                 let Some(update) = part.thermal_update else { continue };
                 let alarm_bulb = car.saved.alarm_started.is_some()
                     && matches!(update, ThermalUpdate::Headlight);
-                if !cabin_active && !alarm_bulb && !car.saved.active_headlights.contains(&part.name) {
+                let bar_battery = bar_active && matches!(update, ThermalUpdate::Battery);
+                if !cabin_active && !bar_battery && !alarm_bulb && !car.saved.active_headlights.contains(&part.name) {
                     continue;
                 }
                 if matches!(update, ThermalUpdate::Headlight) {
@@ -193,19 +290,20 @@ impl Game {
                     parts_due.push((index, minutes));
                 }
             }
-            if !parts_due.is_empty() || active_headlights != car.saved.active_headlights {
-                due.push((id, cabin_active, parts_due, active_headlights));
+            if bar_broken || !parts_due.is_empty() || active_headlights != car.saved.active_headlights {
+                due.push((id, cabin_active, parts_due, active_headlights, bar_broken));
             }
         }
         let mut updates = Vec::new();
         let mut writes = Vec::new();
-        for (id, cabin_active, parts_due, active_headlights) in &due {
+        for (id, cabin_active, parts_due, active_headlights, bar_broken) in &due {
             let (id, cabin_active) = (*id, *cabin_active);
             let car = &self.vehicles.live[&id];
             let mut cabin = car.saved.cabin;
             let mut clocks = car.cabin_sync;
             let mut engine_changed = false;
             let mut heater_changed = false;
+            let mut fuel_update = None;
             let script = &self.vehicles.content.scripts[&car.saved.script];
             let parts = &car.saved.parts;
             let battery = parts.get("Battery").and_then(super::installed_item);
@@ -230,6 +328,10 @@ impl Game {
                 }
             };
             let mut saved = car.saved.clone();
+            if *bar_broken {
+                saved.lightbar = 0;
+                saved.siren = 0;
+            }
             for &(index, minutes) in parts_due {
                 let part = &script.parts[index];
                 saved.thermal_part_updates.insert(part.name.clone(), hour);
@@ -240,8 +342,49 @@ impl Game {
                     saved.cabin_updated_at = Some(hour);
                 }
                 match part.thermal_update {
-                    Some(ThermalUpdate::Battery) if car.engine => {
-                        adjust_charge(0.001 * minutes, false);
+                    Some(ThermalUpdate::GasTank) if car.engine => {
+                        let Some(tank) = saved.parts.get_mut(&part.name) else { continue };
+                        let Some(amount) = tank.fuel.filter(|&n| n > 0.0 && tank.item.is_some()) else {
+                            continue;
+                        };
+                        let rate = fuel_per_minute(
+                            script, saved.engine_quality, cabin.heater_on,
+                            &car.physics, self.vehicles.rules.consumption,
+                        );
+                        let leak = tank.condition < 70 && {
+                            let seed = self.zombie_seed ^ (hour * 60.0) as u64
+                                ^ (saved.durable as u64) << 32 ^ 0x7461_6e6b;
+                            Rng::new(seed).below((tank.condition.max(0) as u32) * 2) == 0
+                        };
+                        let after = (f64::from(amount) - minutes * rate - if leak { 0.01 } else { 0.0 })
+                            .max(0.0) as f32;
+                        if after != amount {
+                            tank.set_fuel(after);
+                            if fuel_sync(amount, after) {
+                                fuel_update = Some((index, after == 0.0));
+                            }
+                        }
+                    }
+                    Some(ThermalUpdate::Battery) => {
+                        if car.engine {
+                            adjust_charge(0.001 * minutes, false);
+                        }
+                        // Stock calls Vehicles.Update.Lightbar from the Battery callback.
+                        let duration = self.vehicles.rules.siren_hours;
+                        if saved.siren > 0 && duration > 0.0 {
+                            let started = saved.siren_started.get_or_insert(hour);
+                            *started = started.min(hour);
+                            if *started + duration < hour {
+                                saved.siren = 0;
+                            }
+                        }
+                        if !car.engine && script.lightbar {
+                            for mode in [saved.lightbar, saved.siren] {
+                                if mode > 0 {
+                                    adjust_charge(-0.000025 * minutes, true);
+                                }
+                            }
+                        }
                     }
                     Some(ThermalUpdate::Headlight)
                         if !car.engine && active_headlights.contains(&part.name) =>
@@ -314,7 +457,7 @@ impl Game {
                 });
             }
             let Ok(write) = saved.write() else { return };
-            updates.push((id, saved, battery_sync, lights_changed, clocks, engine_changed, heater_changed));
+            updates.push((id, saved, battery_sync, lights_changed, clocks, engine_changed, heater_changed, fuel_update));
             writes.push(write);
         }
         if !writes.is_empty() && self.inventory.store_mut().commit(&writes).is_err() {
@@ -322,8 +465,9 @@ impl Game {
         }
         let now = crate::server_nanos() / 1_000_000;
         let mut changed = Vec::new();
-        for (id, saved, battery_sync, lights_changed, clocks, engine_changed, heater_changed) in updates {
+        for (id, saved, battery_sync, lights_changed, clocks, engine_changed, heater_changed, fuel_update) in updates {
             let car = self.vehicles.live.get_mut(&id).expect("heated vehicle");
+            let sounds_changed = saved.siren != car.saved.siren || saved.lightbar != car.saved.lightbar;
             car.saved = saved;
             car.cabin_sync = clocks;
             car.last_cabin_update = car.saved.cabin_updated_at;
@@ -336,6 +480,16 @@ impl Game {
                         changed.push((id, index));
                     }
                 }
+            }
+            if let Some((index, empty)) = fuel_update {
+                if empty {
+                    car.engine = false;
+                }
+                let mask = vehicle::PART_DATA | if empty { vehicle::ENGINE } else { 0 };
+                self.broadcast_vehicle_delta(id, mask, now, Some(index));
+            }
+            if sounds_changed {
+                self.broadcast_vehicle_delta(id, vehicle::SOUNDS, now, None);
             }
             if let Some(packet) = battery_sync {
                 self.vehicle_broadcast(id, None, nec_proto::PacketType::VehicleUpdate, &packet);
@@ -359,6 +513,262 @@ fn temperature_changed(previous: f64, next: f64) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gas_tank_uses_installed_gear_index_idle_load_and_wire_thresholds() {
+        let game = crate::game::vehicles::tests::installed_vehicle(
+            "Base.CarLightsPolice",
+            Box::new(nec_persist::MemoryStore::new()),
+        );
+        let script = &game.vehicles.content.scripts["Base.CarLightsPolice"];
+        assert_eq!(
+            (script.mass, script.speed, script.gear_count),
+            (800.0, 100.0, 4)
+        );
+        assert!(script
+            .parts
+            .iter()
+            .any(|part| matches!(part.thermal_update, Some(ThermalUpdate::GasTank))));
+        let mut frame = game.vehicles.live[&1].physics.clone();
+        frame.engine_speed = 2_500.0;
+        frame.transmission = 2;
+        let check = |got: f64, expected: f64| {
+            assert!((got - expected).abs() < 1e-10, "{got} vs {expected}")
+        };
+        for speed in [0.0, 0.99, -10.0] {
+            frame.speed_kmh = speed;
+            check(
+                fuel_per_minute(script, 60, false, &frame, 1.0),
+                300.0 * 1.2 / 180_000.0,
+            );
+            check(
+                fuel_per_minute(script, 60, true, &frame, 5.0),
+                300.0 * 1.2 * 5.0 / 170_000.0,
+            );
+        }
+        frame.speed_kmh = 10.0;
+        check(
+            fuel_per_minute(script, 60, false, &frame, 1.0),
+            (17.75 - 10.0) * 350.0 * 2.0 / 90_000.0,
+        );
+        frame.transmission = 3;
+        frame.engine_speed = 1_250.0;
+        check(
+            fuel_per_minute(script, 60, true, &frame, 2.0),
+            (35.50 - 10.0) * 350.0 * 2.0 / 85_000.0,
+        );
+        frame.speed_kmh = 70.0;
+        check(
+            fuel_per_minute(script, 60, false, &frame, 1.0),
+            800.0 / 90_000.0,
+        );
+        check(fuel_per_minute(script, 60, false, &frame, 0.0), 0.0);
+        assert!(fuel_sync(1.0, 0.999));
+        assert!(!fuel_sync(2.011, 2.01));
+        assert!(fuel_sync(0.401, 0.391));
+        assert!(fuel_sync(0.001, 0.0));
+    }
+
+    #[test]
+    fn gas_tank_commits_elapsed_draw_once_and_never_charges_a_stopped_car() {
+        let (store, fail) = nec_game::fixtures::store_with_failure_injection(Box::new(
+            nec_persist::MemoryStore::new(),
+        ));
+        let mut game = crate::game::vehicles::tests::stock_vehicle_game_with_store(store);
+        let car = game.vehicles.live.get_mut(&1).unwrap();
+        car.engine = true;
+        car.physics.engine_speed = 750.0;
+        car.saved.engine_quality = 100;
+        let tank = car.saved.parts.get_mut("GasTank").unwrap();
+        tank.condition = 100;
+        tank.set_fuel(1.0);
+        let amount = |g: &Game| g.vehicles.live[&1].saved.parts["GasTank"].fuel.unwrap();
+        game.world_age = 10.0;
+        game.advance_vehicle_cabins();
+        game.vehicles.rules.consumption = 0.0;
+        game.world_age += 1.0 / 12.0;
+        game.advance_vehicle_cabins();
+        assert_eq!(amount(&game), 1.0);
+        game.vehicles.rules.consumption = 100.0;
+        let start = game.world_age;
+        game.world_age = start + 0.99 / 60.0;
+        game.advance_vehicle_cabins();
+        assert_eq!(amount(&game), 1.0);
+        game.world_age = start + 0.125;
+        game.outbox.clear();
+        fail();
+        game.advance_vehicle_cabins();
+        assert_eq!(amount(&game), 1.0);
+        assert!(game.outbox.is_empty());
+        game.advance_vehicle_cabins();
+        assert_eq!(amount(&game), 0.625);
+        game.advance_vehicle_cabins();
+        assert_eq!(amount(&game), 0.625);
+        game.world_age += 0.25;
+        game.outbox.clear();
+        game.advance_vehicle_cabins();
+        assert_eq!(amount(&game), 0.0);
+        assert!(!game.vehicles.live[&1].engine);
+        assert!(game
+            .outbox
+            .iter()
+            .any(|m| m.kind == nec_proto::PacketType::VehicleUpdate
+                && i16::from_be_bytes(m.payload[14..16].try_into().unwrap())
+                    == vehicle::PART_DATA | vehicle::ENGINE));
+        let car = game.vehicles.live.get_mut(&1).unwrap();
+        car.saved.parts.get_mut("GasTank").unwrap().set_fuel(3.0);
+        car.seats[0] = 1;
+        game.world_age += 1.0;
+        game.advance_vehicle_cabins();
+        assert_eq!(amount(&game), 3.0);
+        // Bad-tank leaks are independent of the consumption multiplier.
+        let car = game.vehicles.live.get_mut(&1).unwrap();
+        car.saved.parts.get_mut("GasTank").unwrap().condition = 0;
+        car.engine = true;
+        game.vehicles.rules.consumption = 0.0;
+        game.world_age += 1.0;
+        game.advance_vehicle_cabins();
+        assert_eq!(amount(&game), 2.99);
+    }
+
+    #[test]
+    fn lightbar_occupants_power_noise_shutoff_and_rollback_use_the_same_modes() {
+        let (store, fail) = nec_game::fixtures::store_with_failure_injection(Box::new(
+            nec_persist::MemoryStore::new(),
+        ));
+        let mut game =
+            crate::game::vehicles::tests::installed_vehicle("Base.CarLightsPolice", store);
+        let mode = |g: &Game| {
+            let state = &g.vehicles.live[&1].saved;
+            (state.lightbar, state.siren, state.siren_started)
+        };
+        let charge = |g: &Game| {
+            crate::game::vehicles::installed_item(&g.vehicles.live[&1].saved.parts["Battery"])
+                .unwrap()
+                .base_fields()
+                .unwrap()
+                .uses
+                .unwrap()
+        };
+        let command = |g: &mut Game, verb: &str, value: f64| {
+            g.on_vehicle_command(
+                1,
+                &Command {
+                    slot: 0,
+                    module: "vehicle".into(),
+                    verb: verb.into(),
+                    args: vec![(Value::Text("mode".into()), Value::Number(value))],
+                },
+                200,
+            );
+        };
+        let siren = "setLightbarSirenMode";
+        let lights = "setLightbarLightsMode";
+        assert!(game.vehicles.content.scripts["Base.CarLightsPolice"].lightbar);
+        assert!(!game.vehicles.content.scripts["Base.CarNormal"].lightbar);
+        game.world_age = 8.0;
+        game.outbox.clear();
+        command(&mut game, siren, 1.0);
+        assert_eq!(mode(&game), (0, 0, None));
+        game.vehicles.live.get_mut(&1).unwrap().seats[1] = 1;
+        fail();
+        command(&mut game, siren, 1.0);
+        assert_eq!(mode(&game), (0, 0, None));
+        assert!(game.outbox.is_empty());
+        command(&mut game, siren, 4.0);
+        command(&mut game, lights, 2.0);
+        assert_eq!(mode(&game), (2, 3, Some(8.0)));
+        assert!(game
+            .outbox
+            .iter()
+            .any(|m| m.kind == nec_proto::PacketType::VehicleUpdate
+                && i16::from_be_bytes(m.payload[14..16].try_into().unwrap()) == vehicle::SOUNDS
+                && m.payload[19..21] == [2, 3]));
+        game.vehicles.live.get_mut(&1).unwrap().seats[1] = -1;
+        game.advance_vehicle_cabins();
+        let initial = charge(&game);
+        let noise = |g: &mut Game, now| {
+            g.outbox.clear();
+            g.tick_vehicle_audio(now);
+            g.outbox
+                .iter()
+                .filter(|m| m.kind == nec_proto::PacketType::WorldSoundPacket)
+                .map(|m| {
+                    let b = &m.payload;
+                    assert_eq!(&b[29..33], &[0, 1, 1, 1]);
+                    (
+                        i32::from_be_bytes(b[12..16].try_into().unwrap()),
+                        i32::from_be_bytes(b[16..20].try_into().unwrap()),
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(noise(&mut game, 1_000), [(100, 60)]);
+        assert!(noise(&mut game, 1_999).is_empty());
+        game.vehicles.rules.siren_attracts = false;
+        assert!(noise(&mut game, 2_000).is_empty());
+        assert!(game.siren_sounding(&game.vehicles.live[&1]));
+        game.vehicles.rules.siren_attracts = true;
+        let item = game
+            .vehicles
+            .live
+            .get_mut(&1)
+            .unwrap()
+            .saved
+            .parts
+            .get_mut("Battery")
+            .unwrap()
+            .item
+            .take();
+        assert!(noise(&mut game, 3_000).is_empty());
+        assert!(!game.siren_sounding(&game.vehicles.live[&1]));
+        game.vehicles
+            .live
+            .get_mut(&1)
+            .unwrap()
+            .saved
+            .parts
+            .get_mut("Battery")
+            .unwrap()
+            .item = item;
+        assert_eq!(noise(&mut game, 4_000), [(100, 60)]);
+        game.world_age = 8.25;
+        game.advance_vehicle_cabins();
+        assert_eq!(mode(&game), (2, 3, Some(8.0)));
+        assert!(charge(&game) < initial);
+        game.vehicles.rules.siren_hours = 0.5;
+        game.world_age = 8.5;
+        game.advance_vehicle_cabins();
+        assert_eq!(mode(&game), (2, 3, Some(8.0)));
+        game.world_age = 8.55;
+        game.outbox.clear();
+        fail();
+        game.advance_vehicle_cabins();
+        assert_eq!(mode(&game), (2, 3, Some(8.0)));
+        assert!(game.outbox.is_empty());
+        game.advance_vehicle_cabins();
+        assert_eq!(mode(&game), (2, 0, Some(8.0)));
+        assert!(noise(&mut game, 5_000).is_empty());
+        game.vehicles.live.get_mut(&1).unwrap().seats[0] = 1;
+        command(&mut game, siren, 2.0);
+        game.world_age = 7.0;
+        game.advance_vehicle_cabins();
+        game.world_age = 7.05;
+        game.advance_vehicle_cabins();
+        assert_eq!(mode(&game), (2, 2, Some(7.05)));
+        game.vehicles
+            .live
+            .get_mut(&1)
+            .unwrap()
+            .saved
+            .parts
+            .get_mut("lightbar")
+            .unwrap()
+            .condition = 0;
+        game.advance_vehicle_cabins();
+        command(&mut game, siren, 1.0);
+        assert_eq!(mode(&game), (0, 0, Some(7.05)));
+    }
 
     #[test]
     fn heater_can_publish_one_update_after_an_engine_sample() {

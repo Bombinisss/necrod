@@ -153,17 +153,34 @@ impl BiomeZones {
         })
     }
 
+    /// IsoMetaChunk tests the union of registered biome types. Raster
+    /// rectangles cover whole chunks, so a single lookup returns all bands.
+    pub fn animal_path_allowed(&mut self, x: i32, y: i32) -> io::Result<bool> {
+        let mut forage = false;
+        let cell = self.ensure_cell(x, y)?;
+        for zone in self.cells[&cell].iter().filter(|z| z.contains(x, y)) {
+            match zone.name.as_ref() {
+                "TrailerPark" | "TownZone" | "Vegitation" | "Water" => return Ok(false),
+                name => forage |= self.names.values().any(|entry| entry.as_ref() == name),
+            }
+        }
+        Ok(forage)
+    }
+
+    fn ensure_cell(&mut self, x: i32, y: i32) -> io::Result<(i32, i32)> {
+        let cell = (x.div_euclid(CELL), y.div_euclid(CELL));
+        if let std::collections::hash_map::Entry::Vacant(entry) = self.cells.entry(cell) {
+            let pixels = read_cell(&self.directories, cell)?;
+            entry.insert(build_cell(cell, pixels.as_deref(), &self.names));
+        }
+        Ok(cell)
+    }
+
     /// Registration order is significant. Stock Search Mode uses the last matching
     /// region with a forage definition. Traps can use the full set of overlaps.
     pub fn at(&mut self, x: i32, y: i32) -> io::Result<impl Iterator<Item = &BiomeZone>> {
-        let cell = (x.div_euclid(CELL), y.div_euclid(CELL));
-        let zones = match self.cells.entry(cell) {
-            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
-            std::collections::hash_map::Entry::Vacant(entry) => {
-                let pixels = read_cell(&self.directories, cell)?;
-                entry.insert(build_cell(cell, pixels.as_deref(), &self.names))
-            }
-        };
+        let cell = self.ensure_cell(x, y)?;
+        let zones = &self.cells[&cell];
         Ok(self
             .streets
             .get(&cell)

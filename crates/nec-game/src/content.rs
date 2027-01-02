@@ -43,6 +43,7 @@ pub struct ItemContent {
     pub reading_feedback: ReadingFeedback,
     pub skill_labels: HashMap<String, String>,
     pub subject_books: crate::subject_books::Titles,
+    pub magazine_labels: HashMap<String, String>,
 }
 
 /// ISReadABook.doHaloText chooses a server-localized line before replication.

@@ -23,6 +23,7 @@ pub mod lua_table;
 pub mod tile_overlays;
 pub mod erosion;
 pub mod town_plants;
+pub mod world_random;
 pub mod map_scripts;
 pub mod map_objects;
 mod map_store;
@@ -233,6 +234,10 @@ fn load_item_content(
         skill_labels: ui.iter()
             .filter(|(k, _)| k.starts_with("IGUI_perks_") || *k == "IGUI_HaloNote_LearnedRecipe")
             .map(|(k, v)| (k.clone(), v.clone())).collect(),
+        magazine_labels: ui.iter().filter(|(k,_)| k.starts_with("IGUI_Magazine"))
+            .map(|(k,v)| (k.clone(),v.clone()))
+            .chain(read_names("Sandbox.json").into_iter().filter(|(k,_)| k.starts_with("Sandbox_StartMonth_option")))
+            .collect(),
         subject_books: subject_books::Titles::load(catalog, ui),
         map_ids: content::parse_map_ids(&read(&[
             "lua",

@@ -183,6 +183,8 @@ pub(in crate::game) struct ReadJob {
 struct Knowledge {
     recipes: BTreeSet<String>,
     books: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    titles: BTreeMap<String, i32>,
     #[serde(default)]
     history: BTreeMap<String, (i32, f64)>,
     #[serde(default)]
@@ -300,6 +302,7 @@ mod tests {
         };
         game.login_account(0, std::net::Ipv4Addr::LOCALHOST.into(), &login).unwrap();
         game.prepare_character(0, "crafter", 0, &[], &[], &[]).unwrap();
+        game.positions.insert(0, (10_760.5, 9_426.5, 0.0));
         game.slots.insert(0, 0);
         game.mark_services_joined(0);
         game.console_command("setrole crafter admin");
@@ -329,7 +332,7 @@ mod tests {
         game.finish_craft_read(0, read()).unwrap();
         assert!(game.craft_knowledge(0).books.contains("Base.FarmingMag2"));
         assert!(game.outbox.iter().any(|message| {
-            message.kind == PacketType::SyncPlayerFields && message.payload[2] == 4
+            message.kind == PacketType::SyncPlayerFields && message.payload[2] == (1 | 2 | 4)
         }));
         game.on_role_packet(0, PacketType::Cheats, &[0; 6]);
         assert!(game.knows_literal_recipe(0, "Generator"));
@@ -514,6 +517,7 @@ mod tests {
         game.craft_catalog = nec_game::craft_content::Catalog::load(&assets);
         game.prepare_character(0, "owner", 0, &[], &[], &[])
             .unwrap();
+        game.positions.insert(0, (10_760.5, 9_426.5, 0.0));
         let root = ContainerId::PlayerInventory { player: 0 };
         let names = [
             "Base.RecipeClipping",
@@ -610,7 +614,7 @@ mod tests {
                         .find(|event| event.kind == PacketType::SyncPlayerFields)
                         .unwrap();
                     let mut read = Reader::new(&update.payload);
-                    assert_eq!((read.i16().unwrap(), read.u8().unwrap()), (0, 1 | 4));
+                    assert_eq!((read.i16().unwrap(), read.u8().unwrap()), (0, 1 | 2 | 4));
                     let count = read.i32().unwrap();
                     let learned: BTreeSet<_> = (0..count).map(|_| read.utf().unwrap()).collect();
                     let polish_title = "Przygotuj ciasto na chleb";
@@ -638,7 +642,9 @@ mod tests {
                         Err("crafting skill requirement not met"),
                     );
                 }
-                assert!(game.inventory.items_in(&root).unwrap().contains(&item));
+                let pages = item.literature().unwrap().number_of_pages;
+                let completed = item.with_read_pages(pages).unwrap();
+                assert!(game.inventory.items_in(&root).unwrap().contains(&completed));
                 expected.extend(lessons);
             }
         }
@@ -804,6 +810,7 @@ mod tests {
         game.craft_catalog = nec_game::craft_content::Catalog::load(&assets);
         game.prepare_character(0, "owner", 0, &[], &[], &[])
             .unwrap();
+        game.positions.insert(0, (10_760.5, 9_426.5, 0.0));
         let root = ContainerId::PlayerInventory { player: 0 };
         let make = |name, id| {
             let registry = game.inventory.catalog().lookup(name).unwrap();
@@ -899,7 +906,7 @@ mod tests {
             serde_json::from_slice(&game.inventory.store().get(&key).unwrap()).unwrap();
         assert!(durable.recipes.contains(&taught[0]));
         assert!(durable.books.contains("Base.SewingPattern"));
-        assert!(game.inventory.items_in(&root).unwrap().contains(&pattern));
+        assert!(game.inventory.items_in(&root).unwrap().contains(&pattern.with_read_pages(pattern.literature().unwrap().number_of_pages).unwrap()));
         assert!(game
             .inventory
             .catalog()
@@ -932,6 +939,7 @@ mod tests {
         game.craft_catalog = nec_game::craft_content::Catalog::load(&assets);
         game.prepare_character(0, "owner", 0, &[], &[], &[])
             .unwrap();
+        game.positions.insert(0, (10_760.5, 9_426.5, 0.0));
         let root = ContainerId::PlayerInventory { player: 0 };
         let grant = |game: &mut Game, name, id, uses| {
             let registry = game.inventory.catalog().lookup(name).unwrap();
@@ -1076,6 +1084,150 @@ mod tests {
         game.finish_respawn(0);
         assert!(game.craft_knowledge(0).recipes.is_empty());
         assert!(game.craft_knowledge(0).books.is_empty());
+    }
+
+    #[test]
+    fn recipe_magazine_read_updates_mood_pages_and_knowledge_atomically() {
+        use nec_proto::health::{BOREDOM, STRESS};
+        let (mut game, fail_next) = electrical_game(38);
+        let root = ContainerId::PlayerInventory { player: 0 };
+        give(&mut game, "Base.MechanicMag1", 115, |item| item);
+        let job = ReadJob {
+            reading: None,
+            item: ItemRef { container: root.clone(), id: 115 },
+            duration: 0,
+            research: false,
+        };
+        let stats = &mut game.bodies.get_mut(&0).unwrap().condition.stats;
+        stats[BOREDOM] = 75.0;
+        stats[STRESS] = 0.65;
+        let original = game.own_inventory_item(0, &root, 115).unwrap();
+        fail_next();
+        assert!(game.finish_craft_read(0, job.clone()).is_err());
+        assert_eq!(game.bodies[&0].condition.stats[BOREDOM], 75.0);
+        assert_eq!(game.own_inventory_item(0, &root, 115).unwrap(), original);
+        assert!(!game.craft_knowledge(0).books.contains("Base.MechanicMag1"));
+        game.finish_craft_read(0, job).unwrap();
+        let stats = &game.bodies[&0].condition.stats;
+        assert_eq!(stats[BOREDOM], 55.0);
+        assert!((stats[STRESS] - 0.5).abs() < 0.001);
+        assert!(game.craft_knowledge(0).recipes.contains("Basic Mechanics"));
+        assert!(game.craft_knowledge(0).books.contains("Base.MechanicMag1"));
+        assert!(game.craft_knowledge(0).titles.contains_key("Base.MechanicMag1"));
+        let read = game.own_inventory_item(0, &root, 115).unwrap();
+        assert_eq!(read, original.with_read_pages(-1).unwrap());
+    }
+
+    #[test]
+    fn ordinary_literature_matches_timed_reads_cooldown_and_atomic_owner_updates() {
+        use nec_proto::health::{BOREDOM, STRESS, UNHAPPINESS};
+        let (mut game, fail_next) = electrical_game(38);
+        game.set_sandbox(nec_game::population::Sandbox::parse(
+            "DayLength = 3, MinutesPerPage = 0.35, LiteratureCooldown = 2,",
+        ));
+        game.world_age = 5.;
+        let root = ContainerId::PlayerInventory { player: 0 };
+        give(&mut game, "Base.Book", 115, |item| item);
+        give(&mut game, "Base.MagazineCrossword", 116, |item| item);
+        let book = game.own_inventory_item(0, &root, 115).unwrap();
+        let data = book.mod_data().unwrap();
+        let title = data.get_str("literatureTitle").unwrap();
+        let request = |id: i32| {
+            let mut packet = vec![1, 1, 0, 0];
+            put_utf(&mut packet, "ISReadABook");
+            put_utf(&mut packet, "");
+            put_i32(&mut packet, 2);
+            packet.push(1);
+            put_utf(&mut packet, "character");
+            packet.extend([8, 0, 0, 0, 1]);
+            put_utf(&mut packet, "item");
+            packet.push(6);
+            root.write(&mut packet);
+            put_i32(&mut packet, id);
+            packet
+        };
+        let read = |g: &mut Game, id| {
+            let r = NetTimedAction::decode(&request(id))
+                .unwrap()
+                .request
+                .unwrap();
+            g.prepare_craft_read(0, &r).unwrap()
+        };
+        assert_eq!(read(&mut game, 115).unwrap().duration, 4200);
+        let stats = &mut game.bodies.get_mut(&0).unwrap().condition.stats;
+        stats[BOREDOM] = 75.;
+        stats[UNHAPPINESS] = 72.;
+        stats[STRESS] = 0.65;
+        game.on_net_timed_action("127.0.0.1:1234".parse().unwrap(), 0, &request(115));
+        let Effect::ReadCraftBook(job) = game.timed[0].effect.clone() else {
+            panic!("ordinary book did not start")
+        };
+        // Unhappiness at 72 is three moodle levels, so the existing action
+        // modifier adds 75% when the reader starts in this state.
+        assert_eq!(job.duration, 7350);
+        game.on_general_action(0, &[1, 0, 0, 0]);
+        assert!(game.timed.is_empty());
+        assert!(game.craft_knowledge(0).titles.is_empty());
+        game.outbox.clear();
+        let job = read(&mut game, 115).unwrap();
+        fail_next();
+        assert!(game.finish_craft_read(0, job.clone()).is_err());
+        assert!(game.outbox.is_empty());
+        assert!(game.craft_knowledge(0).titles.is_empty());
+        assert_eq!(game.bodies[&0].condition.stats[BOREDOM], 75.);
+        game.finish_craft_read(0, job.clone()).unwrap();
+        let stats = &game.bodies[&0].condition.stats;
+        assert_eq!((stats[BOREDOM], stats[UNHAPPINESS]), (25., 32.));
+        assert!((stats[STRESS] - 0.25).abs() < 0.00001);
+        let updated = game.own_inventory_item(0, &root, 115).unwrap();
+        assert_eq!(updated.literature().unwrap().already_read_pages, -1);
+        assert_eq!(game.craft_knowledge(0).titles[title], 0);
+        assert!(game.craft_knowledge(0).books.is_empty());
+        assert_eq!(
+            game.outbox.iter().map(|m| m.kind).collect::<Vec<_>>(),
+            [
+                PacketType::ClientCommand,
+                PacketType::SyncPlayerFields,
+                PacketType::SyncItemFields
+            ]
+        );
+        assert!(game
+            .outbox
+            .iter()
+            .all(|m| matches!(m.target, Target::Player(0))));
+        let mut character = nec_proto::PlayerCharacter::new((0., 0., 0.), "reader", vec![]);
+        game.restore_craft_knowledge(0, &mut character);
+        assert_eq!(character.read_literature[title], 0);
+        game.world_age = 25.;
+        game.finish_craft_read(0, job.clone()).unwrap();
+        assert_eq!(game.craft_knowledge(0).titles[title], 0);
+        assert_eq!(game.bodies[&0].condition.stats[UNHAPPINESS], 0.);
+        game.sandbox.literature_cooldown = 1;
+        game.finish_craft_read(0, job).unwrap();
+        assert_eq!(game.craft_knowledge(0).titles[title], 1);
+
+        let cross = read(&mut game, 116).unwrap();
+        game.outbox.clear();
+        fail_next();
+        assert!(game.finish_craft_read(0, cross.clone()).is_err());
+        assert!(game.outbox.is_empty());
+        assert!(game.own_inventory_item(0, &root, 116).is_some());
+        game.finish_craft_read(0, cross.clone()).unwrap();
+        assert!(game.own_inventory_item(0, &root, 116).is_none());
+        let fields = &game
+            .outbox
+            .iter()
+            .find(|m| m.kind == PacketType::SyncItemFields)
+            .unwrap()
+            .payload;
+        // Stock 42.23.0 stock115-reading, bookcross frame 308.
+        assert_eq!(fields.len(), 83);
+        assert_eq!(fields[2], 0); // Undefined container after Use()
+        assert_eq!(&fields[19..23], &0_i32.to_be_bytes());
+        assert_eq!(&fields[61..65], &(-1_i32).to_be_bytes());
+        assert!(game.finish_craft_read(0, cross).is_err());
+        assert!(read(&mut game, 116).is_err());
+        assert_eq!(game.craft_knowledge(0).titles.len(), 1);
     }
 
     #[test]
@@ -17462,6 +17614,7 @@ impl Game {
     ) {
         let knowledge = self.craft_knowledge(actor);
         character.craft_history = knowledge.history;
+        character.read_literature = knowledge.titles;
         character.add_recipe_knowledge(
             knowledge.recipes,
             knowledge
@@ -17480,9 +17633,11 @@ impl Game {
         if request.kind != "ISReadABook" && !research {
             return None;
         }
-        let args = arguments(&request.arguments).ok()?;
+        let Ok(args) = arguments(&request.arguments) else {
+            return Some(Err("malformed reading arguments"));
+        };
         let Some(Argument::Item(container, id)) = Argument::named(&args, "item") else {
-            return None;
+            return Some(Err("missing reading item"));
         };
         let mut item = ItemRef {
             container: container.clone(),
@@ -17492,15 +17647,23 @@ impl Game {
         if research && item.container != (ContainerId::PlayerInventory { player: actor }) {
             return Some(Err("research item must be in the main inventory"));
         }
-        let record = self.own_inventory_item(actor, &item.container, item.id)?;
-        let info = self.inventory.catalog().info(record.registry_id())?;
-        // Paged skill books also run ISReadABook. Falling through to the
-        // generic zero-duration action advances the queue before cancellation.
+        let Some(record) = self.own_inventory_item(actor, &item.container, item.id) else {
+            return Some(Err("reading item is no longer owned"));
+        };
+        let Some(info) = self.inventory.catalog().info(record.registry_id()) else {
+            return Some(Err("unknown reading item"));
+        };
+        // Non-skill literature still uses the normal timed action. Letting it
+        // fall through to the generic acknowledgement finishes it immediately.
         if !research
-            && !Self::paged_literature(info)
-            && self.item_taught_recipes(&record, info).is_empty()
+            && (info.script.kind != "literature"
+                || info
+                    .script
+                    .tags
+                    .iter()
+                    .any(|tag| tag == "base:uninteresting"))
         {
-            return None;
+            return Some(Err("item cannot be read"));
         }
         if !matches!(Argument::named(&args, "character"), Some(Argument::Player(id, 0)) if self.wire_player_is(actor, *id))
             || (!research && !self.can_read_craft_book(actor, &info.script))
@@ -17578,8 +17741,159 @@ impl Game {
         }))
     }
 
-    fn paged_literature(info: &nec_game::inventory::ItemInfo) -> bool {
-        info.script.kind == "literature" && info.script.number_of_pages > 0
+    // The dedicated server runs complete(), while perform() and its
+    // isLiteratureRead check run on the client. A reread keeps the original
+    // day during cooldown, but 42.23 still applies the book's mood changes.
+    fn finish_literature_read(
+        &mut self,
+        actor: i16,
+        book: ItemRef,
+        item: ItemRecord,
+        mut recipes: Vec<String>,
+    ) -> Result<(), Reject> {
+        use nec_proto::health::{BOREDOM, STRESS, UNHAPPINESS};
+        let info = self
+            .inventory
+            .catalog()
+            .info(item.registry_id())
+            .ok_or_else(|| refused("unknown literature"))?;
+        let script = &info.script;
+        if script.kind != "literature" || script.tags.iter().any(|tag| tag == "base:uninteresting")
+        {
+            return Err(refused("item cannot be read"));
+        }
+        let consume = script.tags.iter().any(|tag| tag == "base:consumeonread");
+        // Stock syncs consumed magazines after Use() has cleared the container.
+        let container = if consume {
+            &ContainerId::Undefined
+        } else {
+            &book.container
+        };
+        let completed = item
+            .literature()
+            .and_then(|tail| item.with_read_pages(tail.number_of_pages))
+            .ok_or_else(|| refused("invalid literature progress"))?;
+        // Use() has also decremented the disposable copy's remaining uses.
+        let completed = if consume {
+            completed
+                .with_uses(0)
+                .ok_or_else(|| refused("invalid consumed literature"))?
+        } else {
+            completed
+        };
+        let fields = completed
+            .literature_field_sync(actor, container, script.condition_max, script.weight)
+            .ok_or_else(|| refused("invalid literature fields"))?;
+        let mut body = self.bodies[&actor].clone();
+        let stats = &mut body.condition.stats;
+        stats[BOREDOM] = (stats[BOREDOM] + script.food.boredom_change).clamp(0.0, 100.0);
+        stats[UNHAPPINESS] = (stats[UNHAPPINESS] + script.food.unhappy_change).clamp(0.0, 100.0);
+        stats[STRESS] = (stats[STRESS] + script.food.stress_change / 100.0).clamp(0.0, 1.0);
+
+        let mut writes = Vec::new();
+        let mut knowledge = self.craft_knowledge(actor);
+        // ISReadABook.complete calls ReadLiterature for recipe magazines too.
+        // Persist their lessons, mood and page state in the same commit.
+        let mut changed = !recipes.is_empty();
+        if changed {
+            let book_type = info.full_type.clone();
+            if book_type == "Base.RecipeClipping" {
+                let aliases: BTreeSet<_> = recipes
+                    .iter()
+                    .filter_map(|lesson| self.inventory.catalog().clipping_recipe_key(lesson))
+                    .filter(|key| !recipes.iter().any(|lesson| lesson == key))
+                    .map(str::to_owned)
+                    .collect();
+                recipes.extend(aliases);
+            }
+            knowledge.books.insert(book_type);
+            // ReadLiterature records the book, but learnRecipe skips knowledge
+            // already provided by Know All Recipes at completion.
+            if self.player_knows_all_recipes(actor) {
+                recipes.clear();
+            }
+            knowledge.recipes.extend(recipes.iter().cloned());
+        }
+        if let Some(title) = item
+            .mod_data()
+            .and_then(|d| d.get_str("literatureTitle").map(str::to_owned))
+        {
+            let day = self.clock().nights_survived;
+            let cooldown = i32::from(self.sandbox.literature_cooldown);
+            if !knowledge
+                .titles
+                .get(&title)
+                .is_some_and(|last| day < last.saturating_add(cooldown))
+            {
+                knowledge.titles.insert(title, day);
+                changed = true;
+            }
+        }
+        if changed {
+            let key = self.craft_knowledge_key(actor).ok_or_else(|| refused("missing reader"))?;
+            let data = serde_json::to_vec(&knowledge).map_err(|_| refused("invalid reader history"))?;
+            writes.push(StoreWrite::put(key, data));
+        }
+        let edits = if consume || completed != item {
+            vec![ItemEdit {
+                container: book.container.clone(),
+                remove: Some(book.id),
+                insert: (!consume).then_some(completed),
+            }]
+        } else {
+            Vec::new()
+        };
+        let hands = self.hands_after_edits(actor, &edits);
+        writes.push(
+            self.profile_write_with_hands(actor, &body, hands)
+                .ok_or_else(|| refused("missing reader profile"))?,
+        );
+        let committed = self.inventory.commit_item_edits(&edits, writes)?;
+        self.bodies.insert(actor, body);
+        // The native readLiterature command calls Use() in the main inventory.
+        // A nested item is not found there and needs an explicit removal.
+        if consume && !matches!(book.container, ContainerId::PlayerInventory { .. }) {
+            self.send_medical_edits(actor, committed);
+        }
+        self.publish_edited_hands(actor, hands);
+        if consume {
+            self.sync_carry_change(actor);
+        }
+
+        let command = Command {
+            slot: 0,
+            module: "literature".into(),
+            verb: "readLiterature".into(),
+            args: vec![
+                (
+                    Value::Text("itemId".into()),
+                    Value::Number(f64::from(book.id)),
+                ),
+                (
+                    Value::Text("playerOnlineId".into()),
+                    Value::Number(f64::from(actor)),
+                ),
+            ],
+        };
+        self.push(
+            Target::Player(actor),
+            PacketType::ClientCommand,
+            command.encode_server(),
+        );
+        let mut sync = actor.to_be_bytes().to_vec();
+        sync.push(1 | 2 | 4);
+        fn write_list<'a>(out: &mut Vec<u8>, names: impl ExactSizeIterator<Item = &'a String>) {
+            nec_proto::services::put_i32(out, names.len() as i32);
+            for name in names {
+                put_utf(out, name);
+            }
+        }
+        write_list(&mut sync, knowledge.recipes.iter());
+        write_list(&mut sync, self.bodies[&actor].condition.traits.iter());
+        write_list(&mut sync, knowledge.books.iter());
+        self.push(Target::Player(actor), PacketType::SyncPlayerFields, sync);
+        self.push(Target::Player(actor), PacketType::SyncItemFields, fields);
+        Ok(())
     }
 
     fn item_taught_recipes(
@@ -17783,79 +18097,14 @@ impl Game {
             self.push(Target::Player(actor), PacketType::SyncPlayerFields, update);
             return Ok(());
         }
-        let mut recipes = self.item_taught_recipes(&item, info);
+        let recipes = self.item_taught_recipes(&item, info);
         if !self.can_read_craft_book(actor, &info.script) {
             return Err(refused("player cannot read this recipe book"));
         }
-        if recipes.is_empty() {
-            return if Self::paged_literature(info) {
-                Ok(())
-            } else {
-                Err(refused("unknown recipe book"))
-            };
+        if recipes.is_empty() && job.reading.is_some() {
+            return Ok(());
         }
-        let consume = info
-            .script
-            .tags
-            .iter()
-            .any(|tag| tag == "base:consumeonread");
-        let book = info.full_type.clone();
-        if book == "Base.RecipeClipping" {
-            let aliases: BTreeSet<_> = recipes
-                .iter()
-                .filter_map(|lesson| self.inventory.catalog().clipping_recipe_key(lesson))
-                .filter(|key| !recipes.iter().any(|lesson| lesson == key))
-                .map(str::to_owned)
-                .collect();
-            recipes.extend(aliases);
-        }
-        let mut knowledge = self.craft_knowledge(actor);
-        knowledge.books.insert(book.clone());
-        // ReadLiterature records the book, but learnRecipe skips knowledge
-        // already provided by Know All Recipes at completion.
-        if self.player_knows_all_recipes(actor) {
-            recipes.clear();
-        }
-        knowledge.recipes.extend(recipes.iter().cloned());
-        let key = self
-            .craft_knowledge_key(actor)
-            .ok_or_else(|| refused("missing reading profile"))?;
-        let bytes =
-            serde_json::to_vec(&knowledge).map_err(|_| refused("invalid recipe knowledge"))?;
-        let mut records = vec![StoreWrite::put(key, bytes)];
-        let edits = if consume {
-            vec![ItemEdit {
-                container: job.item.container,
-                remove: Some(job.item.id),
-                insert: None,
-            }]
-        } else {
-            Vec::new()
-        };
-        let hands = self.hands_after_edits(actor, &edits);
-        if consume {
-            records.extend(self.profile_write_with_hands(actor, &self.bodies[&actor], hands));
-        }
-        let edits = self.inventory.commit_item_edits(&edits, records)?;
-        self.send_medical_edits(actor, edits);
-        self.publish_edited_hands(actor, hands);
-        if consume {
-            self.sync_carry_change(actor);
-        }
-        let mut update = actor.to_be_bytes().to_vec();
-        if recipes.is_empty() {
-            update.push(4);
-        } else {
-            update.push(1 | 4);
-            nec_proto::services::put_i32(&mut update, recipes.len() as i32);
-            for recipe in recipes {
-                put_utf(&mut update, &recipe);
-            }
-        }
-        nec_proto::services::put_i32(&mut update, 1);
-        put_utf(&mut update, &book);
-        self.push(Target::Player(actor), PacketType::SyncPlayerFields, update);
-        Ok(())
+        self.finish_literature_read(actor, job.item, item, recipes)
     }
 
     pub(crate) fn on_craft_bench_claim(&mut self, actor: i16, username: &str, payload: &[u8]) {

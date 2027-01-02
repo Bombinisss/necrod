@@ -172,6 +172,7 @@ pub(super) struct Solar {
     pub dawn: f32,
     pub dusk: f32,
     afternoon: f32,
+    pub(super) day_cycle: u8,
     pub day_percent: f32,
     pub moon: f32,
 }
@@ -212,6 +213,7 @@ impl Solar {
             dawn: noon - length / 2.0,
             dusk: noon + length / 2.0,
             afternoon: noon + 2.0,
+            day_cycle: 1,
             day_percent: lerp(today, tomorrow, clock.time_of_day / 24.0),
             moon: moon(date, clock.month as usize),
         }
@@ -233,7 +235,11 @@ impl Solar {
     }
 
     pub(super) fn night(&self) -> f32 {
-        (time_bell(self.time, self.dusk, self.dawn) * 2.0).min(1.0)
+        match self.day_cycle {
+            2 => 0.0,
+            3 => 1.0,
+            _ => (time_bell(self.time, self.dusk, self.dawn) * 2.0).min(1.0),
+        }
     }
 
     pub(super) fn thermal_daylight(&self) -> f32 {

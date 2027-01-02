@@ -572,7 +572,7 @@ pub struct TileTable {
     water_tiles: HashSet<i32>,
     tainted_water_tiles: HashSet<i32>,
     water_floors: HashSet<i32>,
-    fuel_sources: HashMap<i32, i32>,
+    fuel_sources: HashMap<i32, (i32, char)>,
     fire_properties: HashMap<i32, TileFire>,
     non_ignition_appliances: HashSet<i32>,
     generator_registration_tiles: HashSet<i32>,
@@ -1183,7 +1183,14 @@ impl TileTable {
                     containers.primary_capacity = Some(15);
                 }
                 if let Some(amount) = number(properties, "fuelAmount") {
-                    self.fuel_sources.insert(id, amount);
+                    // IsoSprite.getFacing falls back to east in getPipedFuelAmount.
+                    let facing = match property(properties, "Facing") {
+                        Some("N") => 'N',
+                        Some("W") => 'W',
+                        Some("S") => 'S',
+                        _ => 'E',
+                    };
+                    self.fuel_sources.insert(id, (amount, facing));
                 }
                 let amount = number(properties, "waterAmount")
                     .or_else(|| number(properties, "WaterAmount"))
@@ -1539,7 +1546,11 @@ impl TileTable {
     /// The sheet name and tile index a sprite id of a later file (`2` and up) names, found by
     /// inverting the id formula; `None` for a main-file id or an id no sheet holds.
     pub fn fuel_source(&self, sprite: i32) -> Option<i32> {
-        self.fuel_sources.get(&sprite).copied()
+        self.fuel_sources.get(&sprite).map(|p| p.0)
+    }
+
+    pub fn pump_facing(&self, sprite: i32) -> Option<char> {
+        self.fuel_sources.get(&sprite).map(|p| p.1)
     }
 
     pub fn water_source(&self, sprite: i32) -> Option<WaterSource> {

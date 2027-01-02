@@ -39,6 +39,8 @@ mod food_aging;
 pub use food_aging::{food_rot_multiplier, rotten_food_due, sample_ambient_freezing};
 mod annotated_maps;
 mod spawned_loot;
+mod loot_quality;
+mod magazines;
 pub use spawned_loot::{CargoKeys, SceneBag};
 mod car_keys;
 pub use car_keys::{CarPicker, LootCar};
@@ -166,6 +168,9 @@ pub struct ItemCatalog {
     content: ItemContent,
     pub recordings: Arc<crate::radio::Recordings>,
     outfit_items: Option<Arc<OutfitItems>>,
+    // The catalog is per world. The installed outfit definitions are shared.
+    pub(crate) allow_dark_tints: bool,
+    magazine_start_year: u8,
     carried_animal_definitions: HashMap<String, CarriedAnimalDefinition>,
     wild_food: Option<crate::foraging::WildFood>,
 }
@@ -407,7 +412,7 @@ impl ItemCatalog {
         seed: u64,
     ) -> Option<nec_proto::classes::ItemVisual> {
         let seed = seed ^ u64::from(id as u32).wrapping_mul(0x9e37_79b9_7f4a_7c15);
-        self.outfit_items.as_ref()?.item_visual(info, seed)
+        self.outfit_items.as_ref()?.item_visual(info, seed, self)
     }
 
     /// Add installed tile, map, and radio content. Stock `InstanceItem` replaces
@@ -746,6 +751,11 @@ impl ItemCatalog {
             let mut data = item.mod_data().unwrap_or_default();
             data.insert_str("literatureTitle", key);
             item.with_display_name(&name)?.with_mod_data(&data)?
+        } else {
+            item
+        };
+        let item = if let Some(callback) = script.magazine_callback.as_deref() {
+            self.magazine_title(item, info, callback, &mut rng)?
         } else {
             item
         };
@@ -2104,7 +2114,13 @@ impl Inventory {
     pub fn configure_loot(&mut self, sandbox: &crate::population::Sandbox, initialize: bool) {
         self.rolls_multiplier = sandbox.rolls_multiplier;
         self.annotated_map_chance = sandbox.annotated_map_chance;
+        self.catalog.allow_dark_tints = !sandbox.no_black_clothes;
+        self.catalog.magazine_start_year = sandbox.start_year;
         self.loot_policy.configure(sandbox, initialize);
+    }
+
+    pub(crate) fn zombie_attachment_allowed(&self, name: &str) -> bool {
+        self.loot_policy.story_modifier(&self.catalog, name) != 0.
     }
 
     fn loot_intensity(&self, x: i32, y: i32) -> Option<u8> {
@@ -4918,7 +4934,9 @@ impl Inventory {
     }
 
     pub fn story_item_allowed(&self, sandbox: &crate::population::Sandbox, name: &str) -> bool {
-        sandbox.story_loot_allowed(name, self.loot_policy.story_modifier(&self.catalog, name))
+        // getLootModifier already checks the live removal list after resolving
+        // synthetic Empty names. Checking the original name again blocks aliases.
+        !sandbox.remove_story_loot || self.loot_policy.story_modifier(&self.catalog, name) != 0.
     }
 
     /// InventoryItemFactory tries the literal script before resolving a fluid
@@ -5917,6 +5935,8 @@ impl Inventory {
                             }
                         }
                     } else { item };
+                    let shop = !corpse && (dist.is_shop || room.is_some_and(|r| self.loot.is_shop(r)));
+                    let item = catalog.loot_quality(item, world_seed, dist, shop, false);
                     // ItemPicker checks the incoming script weight, but existing loot
                     // occupies its actual capacity, including any initialized fluid.
                     let shell = if catalog.is_bag(&item) {

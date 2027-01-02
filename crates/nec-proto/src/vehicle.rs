@@ -233,6 +233,7 @@ pub struct Full<'a> {
     pub reversing: bool,
     pub lightbar: u8,
     pub siren: u8,
+    pub siren_started: f64,
     pub color: [f32; 4],
     pub engine_power: i32,
     pub mechanical_id: i32,
@@ -317,7 +318,7 @@ impl Full<'_> {
         out.push(self.alarmed.into());
         put_f64(&mut out, self.alarm_started);
         put_utf(&mut out, self.alarm_sound);
-        put_f64(&mut out, 0.0);
+        put_f64(&mut out, self.siren_started);
         sized_item(&mut out, self.ignition_key.or(self.door_key));
         out.push(self.blood.iter().filter(|&&amount| amount > 0).count() as u8);
         for (area, amount) in BLOOD_AREAS.into_iter().zip(self.blood) {

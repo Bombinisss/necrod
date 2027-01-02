@@ -608,8 +608,10 @@ mod tests {
     #[test]
     fn hourly_needs_distinguish_wild_hutch_meta_and_missing_alleles() {
         let mut game = with_hen();
-        game.animals.rules = super::super::AnimalRules::default()
-            .overlay("AnimalStatsModifier=1,\nAnimalMetaStatsModifier=2,");
+        game.apply_animal_options(&[
+            ("AnimalStatsModifier".to_owned(), "1".to_owned()),
+            ("AnimalMetaStatsModifier".to_owned(), "2".to_owned()),
+        ].into());
         let mut hen = game.animals.records[&1].clone();
         hen.health = 0.25;
         hen.hunger = 0.0;

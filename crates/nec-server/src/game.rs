@@ -412,6 +412,7 @@ pub struct Game {
     services: services::Services,
     vehicles: vehicles::Vehicles,
     climate: climate::Climate,
+    erosion_clock: Option<climate::ErosionClock>,
     topology: topology::Topology,
     craft_catalog: nec_game::craft_content::Catalog,
     craft_bench_claims: std::collections::BTreeMap<i64, medical::crafting::BenchClaim>,
@@ -540,7 +541,7 @@ pub struct Game {
     corpse_drags: corpse_drag::Drags,
     health_rules: nec_game::condition::Rules,
     experience: nec_game::experience::Rules,
-    start_month: u8,
+    start: health::WorldStart,
     world_age: f64,
     lamp_minute: Option<i64>,
     draining_lamps: std::collections::BTreeSet<String>,
@@ -645,6 +646,7 @@ impl Game {
             services: services::Services::default(),
             vehicles: vehicles::Vehicles::default(),
             climate: climate::Climate::seed(1, world_age),
+            erosion_clock: None,
             topology: topology::Topology::default(),
             craft_catalog: nec_game::craft_content::Catalog::default(),
             craft_bench_claims: std::collections::BTreeMap::new(),
@@ -748,7 +750,7 @@ impl Game {
             corpse_drags: corpse_drag::Drags::default(),
             health_rules: nec_game::condition::Rules::default(),
             experience: nec_game::experience::Rules::default(),
-            start_month: 7,
+            start: health::WorldStart::DEFAULT,
             world_age,
             lamp_minute: None,
             draining_lamps: Default::default(),
@@ -1700,7 +1702,7 @@ impl Game {
             .is_none_or(|(id, _)| *id != outfit_identity)
         {
             let (female, index, variant) = nec_game::outfit_table::unpack(outfit_identity);
-            let age_days = self.sandbox.world_age_days(0) + ((self.world_age - 2.0) / 24.0) as f32;
+            let age_days = self.sandbox.world_age_days(0) + (self.world_age / 24.0) as f32;
             let appearance = self
                 .outfits
                 .as_ref()
@@ -1709,7 +1711,7 @@ impl Game {
                     let seed = self.outfit_seeds.get(variant)?;
                     Some(items.live_appearance(
                         (name, female, seed),
-                        self.inventory.catalog(),
+                        &self.inventory,
                         &self.sandbox,
                         age_days,
                         &mut self.appearance_rng,
@@ -2869,6 +2871,7 @@ impl Game {
             initialize_season.then_some(sandbox.temperature),
             sandbox.rain,
         );
+        self.climate.configure_cycles(self.world_age, &sandbox);
         self.inventory.configure_loot(&sandbox, initialize_season);
         self.sandbox = sandbox;
         if let Some(map) = &self.map {
@@ -4098,7 +4101,7 @@ impl Game {
         };
         let coordinates = format!("{},{},{}", x.floor() as i32, y.floor() as i32, z.floor() as i32);
         self.append_server_log("admin.log", &format!("{actor} teleported to {coordinates}"));
-        format!("{prefix}teleported to {coordinates} please wait two seconds to show the map around you.")
+        format!("{prefix}teleported to {coordinates}")
     }
 
     fn teleport_service_player(&mut self, who: i16, (x, y, z): (f32, f32, f32)) -> bool {
@@ -4359,9 +4362,10 @@ impl Game {
         if PlayerPosition::set_motion_fire(&mut message, self.player_on_fire(from)).is_err() {
             return;
         }
-        let asleep = self.health_rules.sleep_allowed
-            && flags & (PlayerPosition::ASLEEP | PlayerPosition::DEFERRED_MOVEMENT)
-                == PlayerPosition::ASLEEP;
+        let asleep = flags & (PlayerPosition::ASLEEP | PlayerPosition::DEFERRED_MOVEMENT)
+            == PlayerPosition::ASLEEP
+            && (self.health_rules.sleep_allowed
+                || self.bodies.get(&from).is_some_and(|body| body.condition.asleep));
         if !asleep && flags & PlayerPosition::ASLEEP != 0 {
             let _ = PlayerPosition::clear_motion_asleep(&mut message);
         }
@@ -8900,9 +8904,11 @@ mod tests {
         assert!(game.bodies[&300].condition.asleep);
         assert!(of_kind(&game.outbox, PacketType::ObjectChange).is_empty());
         game.positions.insert(1, (60.5, 0.5, 0.));
+        game.health_rules.sleep_allowed = false;
         let end = begin(&mut game);
         game.finish_after_animals(end);
         assert!(!game.bodies[&300].condition.asleep);
+        game.health_rules.sleep_allowed = true;
         let changes = of_kind(&game.outbox, PacketType::ObjectChange);
         assert_eq!(changes.len(), 3);
         for id in [1, 9, 300] {
@@ -10382,7 +10388,7 @@ mod tests {
     }
 
     #[test]
-    fn a_role_with_the_capability_teleports_itself_and_is_told_to_wait() {
+    fn a_role_with_the_capability_teleports_itself_and_receives_the_destination() {
         let mut game = two_players();
         game.login_account(
             1,
@@ -10411,7 +10417,10 @@ mod tests {
         );
         let chat = of_kind(&game.outbox, PacketType::ChatMessageToPlayer);
         assert_eq!(chat.len(), 1);
-        assert!(String::from_utf8_lossy(&chat[0].payload).contains("wait two seconds"));
+        let mut reader = nec_proto::Reader::new(&chat[0].payload);
+        reader.i32().unwrap();
+        assert_eq!(reader.utf().unwrap(), "Server");
+        assert_eq!(reader.utf().unwrap(), "teleported to 500,600,1");
         // Moving someone else is a second capability, which this role lacks.
         game.outbox.clear();
         game.on_receive_command(1, &command_line("/tpto \"alice\" 1,2,0"));

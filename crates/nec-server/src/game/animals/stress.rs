@@ -65,13 +65,7 @@ impl Game {
     }
 
     pub(super) fn hutch_roosting(&self, species: &super::Species) -> bool {
-        let (enter, exit) = species.hutch_hours;
-        let hour = (self.world_age + 7.).rem_euclid(24.) as u8;
-        if enter < exit {
-            (enter..exit).contains(&hour)
-        } else {
-            hour >= enter || hour < exit
-        }
+        super::predator::roosting(species.hutch_hours, (self.world_age + 7.).rem_euclid(24.) as u8)
     }
 
     pub(super) fn update_hutch_stress(&self, a: &mut Record, species: &super::Species, hours: f32) {

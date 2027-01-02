@@ -8,6 +8,7 @@ pub(super) struct MoistureStep {
     liquid_rain: Option<f32>,
     sunny: bool,
     decay_periods: i32,
+    winter: bool,
 }
 
 pub(super) fn moisture_tick(age: f64) -> i64 {
@@ -22,11 +23,16 @@ impl Game {
     pub(super) fn remember_moisture_boundary(&mut self, tick: i64, hour: i32) {
         let (liquid_rain, sunny) = self.farm_weather();
         let period = decay_hours(self.farming.rules.resilience);
-        let elapsed = self
-            .farming
-            .water_elapsed
-            .saturating_add(hour.saturating_sub(self.farming.hour));
-        self.farming.water_elapsed = elapsed % period;
+        // A shorter live interval takes effect on the next hourly check.
+        // Old elapsed hours can trigger one decay, never a backlog of decays.
+        let hours = hour.saturating_sub(self.farming.hour).max(0);
+        let mut elapsed = self.farming.water_elapsed;
+        let mut decay_periods = 0;
+        if hours > 0 {
+            elapsed = elapsed.min(period - 1).saturating_add(hours);
+            decay_periods = elapsed / period;
+            self.farming.water_elapsed = elapsed % period;
+        }
         if self.farming.weather_steps.len() == SAMPLES_PER_DAY {
             self.farming.weather_steps.remove(0);
         }
@@ -34,16 +40,17 @@ impl Game {
             tick,
             liquid_rain,
             sunny,
-            decay_periods: elapsed / period,
+            decay_periods,
+            winter: self.plant_season() == 5,
         });
     }
 
     pub(super) fn farm_square_conditions(&self, at: At) -> Option<(bool, bool)> {
         let chunk = self.map.as_ref()?.chunk(at.0.div_euclid(8), at.1.div_euclid(8))?;
-        self.conditions_in_chunk(at, &chunk).map(|(conditions, _)| conditions)
+        self.conditions_in_chunk(at, &chunk).map(|(conditions, _, _)| conditions)
     }
 
-    pub(super) fn conditions_in_chunk(&self, at: At, chunk: &nec_world::Chunk) -> Option<((bool, bool), usize)> {
+    pub(super) fn conditions_in_chunk(&self, at: At, chunk: &nec_world::Chunk) -> Option<((bool, bool), usize, bool)> {
         let site = self.site_in_chunk(chunk, at)?;
         let tiles = self.map.as_ref()?.tiles();
         let objects = self.object_rows(at);
@@ -53,19 +60,18 @@ impl Game {
             .copied()
             .chain(objects.iter().map(|row| row.sprite))
             .any(|sprite| tiles.is_farm_weed(sprite));
-        let above = (at.0, at.1, at.2 + 1);
-        let roof = self
-            .site_in_chunk(chunk, above)
-            .is_some_and(|square| square.sprites.iter().any(|&sprite| tiles.is_floor(sprite)))
-            || self
-                .object_rows(above)
-                .iter()
-                .any(|row| tiles.is_floor(row.sprite));
-        Some(((site.room.is_none() && !roof, weeds), site.sprites.len()))
+        // IsoChunk marks every level below a rain blocker as covered,
+        // including empty space between a canopy and the plot.
+        let roof = chunk.squares.iter().any(|sq| {
+            sq.x == site.x && sq.y == site.y && sq.z > at.2 && sq.z > 0
+                && sq.sprites.iter().any(|&sprite| tiles.blocks_rain(sprite))
+        }) || self.built_roof_above((at.0, at.1, at.2.max(0)));
+        let greenhouse = site.room.as_deref().is_some_and(|room| room.to_ascii_lowercase().contains("greenhouse"));
+        Some(((site.room.is_none() && !roof, weeds), site.sprites.len(), greenhouse))
     }
 
     /// Replay only boundaries sampled by this server and not yet committed for this plot.
-    pub(super) fn advance_farm_moisture(&self, site: Option<(bool, bool)>, next: &mut Plot, planted: bool) -> bool {
+    pub(super) fn advance_farm_moisture(&self, site: Option<(bool, bool)>, next: &mut Plot, crop: Option<&super::Crop>) -> bool {
         let cursor = next
             .moisture_tick
             .unwrap_or_else(|| moisture_tick(next.last_update));
@@ -77,8 +83,9 @@ impl Game {
         let before = (next.exterior, next.weeds);
         let mut applied = false;
         for &step in steps {
-            if planted {
-                step.apply(next, site);
+            if let Some(crop) = crop {
+                let needed = next.water_needed(crop);
+                step.apply(next, site, needed);
                 next.moisture_tick = Some(step.tick);
                 applied = true;
             } else if let Some((exterior, weeds)) = site {
@@ -91,11 +98,31 @@ impl Game {
 }
 
 impl MoistureStep {
-    fn apply(self, plot: &mut Plot, site: Option<(bool, bool)>) {
+    fn apply(self, plot: &mut Plot, site: Option<(bool, bool)>, needed: i32) {
         let factor = |weeds| if weeds { 2.0 } else { 1.0 };
-        if self.decay_periods > 0 {
+        // lowerWaterLvlAndUpDisease shares one counter. Use the water
+        // after each loss and before this tick's rain. Bound clock jumps.
+        for _ in 0..self.decay_periods.min(120) {
             let water = factor(plot.weeds) + (plot.pests[2] / 10.0).floor();
-            plot.moisture = (plot.moisture - water * self.decay_periods as f32).clamp(0.0, 100.0);
+            plot.moisture = (plot.moisture - water).clamp(0.0, 100.0);
+            let dry = super::water_delay(needed as f32, plot.moisture) < 0.0;
+            let winter = self.winter && plot.exterior;
+            let normal = if dry { 1.0 } else { 0.5 };
+            for (pest, level) in plot.pests.iter_mut().enumerate() {
+                if *level > 0.0 {
+                    let change = match pest {
+                        0 => normal,
+                        1 if dry || winter => -2.0,
+                        1 => 1.0,
+                        _ if winter => -2.0,
+                        _ => normal,
+                    };
+                    *level = (*level + change).clamp(0.0, 100.0);
+                }
+            }
+        }
+        if self.decay_periods > 120 {
+            plot.moisture = 0.0;
         }
         if let Some((exterior, weeds)) = site {
             plot.exterior = exterior;
@@ -122,6 +149,23 @@ mod tests {
         PacketType,
     };
     use std::path::Path;
+
+    #[test]
+    fn shorter_water_setting_waits_for_the_next_hour_without_catching_up() {
+        let mut game = Game::new(nec_game::inventory::Inventory::new(
+            Box::new(nec_game::fixtures::FakeMap), Box::new(nec_persist::MemoryStore::new()),
+            nec_game::fixtures::catalog(), nec_game::loot::LootTables::default(), 1,
+        ));
+        game.farming.hour = 11;
+        game.farming.water_elapsed = 11;
+        game.farming.rules.resilience = 5;
+        for (tick, hour, count, pending) in [(67, 11, 0, 11), (72, 12, 1, 0), (78, 13, 0, 1), (84, 14, 1, 0)] {
+            game.remember_moisture_boundary(tick, hour);
+            assert_eq!(game.farming.weather_steps.last().unwrap().decay_periods, count);
+            assert_eq!(game.farming.water_elapsed, pending);
+            game.farming.hour = hour;
+        }
+    }
 
     #[test]
     fn sampled_weather_and_decay_commit_once_with_plot_conditions_and_survive_restart() {
@@ -154,6 +198,13 @@ mod tests {
             }
         }
         let [clean, weed, indoor] = coordinates.each_ref().map(|group| group[0]);
+        let mut covered = game.map.as_ref().unwrap().chunk(clean.0 / 8, clean.1 / 8).unwrap();
+        let mut canopy = game.site(clean).unwrap();
+        canopy.z = 3;
+        canopy.sprites = vec![game.map.as_ref().unwrap().tiles().sprite_id("blends_natural_01_64").unwrap()];
+        covered.squares.push(canopy);
+        assert!(!game.conditions_in_chunk(clean, &covered).unwrap().0.0);
+        assert!(game.farm_square_conditions(clean).unwrap().0);
         let dead = coordinates[0][1];
         let harvested = coordinates[0][2];
         let plow = coordinates[0][3];
@@ -180,6 +231,7 @@ mod tests {
                 weeds: false,
                 owner: -1,
                 owner_profile: None,
+                seed_slot: None,
                 harvest_cycle: 0,
                 harvested: at == harvested,
                 destroyed: false,
@@ -286,16 +338,26 @@ mod tests {
             liquid_rain: None,
             sunny: true,
             decay_periods: 0,
+            winter: false,
         };
-        step.apply(&mut dry, Some((true, false)));
+        step.apply(&mut dry, Some((true, false)), 70);
         assert_eq!(dry.moisture, 0.0);
         dry.moisture = 99.0;
         MoistureStep {
             liquid_rain: Some(0.5),
             ..step
         }
-        .apply(&mut dry, Some((true, true)));
+        .apply(&mut dry, Some((true, true)), 70);
         assert_eq!(dry.moisture, 100.0);
+        dry.weeds = false;
+        dry.pests = [5., 5., 5., 5.];
+        dry.moisture = 63.;
+        let timed = MoistureStep { decay_periods: 1, liquid_rain: Some(1.), ..step };
+        timed.apply(&mut dry, Some((true, false)), 70);
+        assert_eq!(dry.pests, [6., 3., 6., 6.]);
+        assert_eq!(dry.moisture, 92.);
+        MoistureStep { winter: true, ..timed }.apply(&mut dry, Some((true, false)), 70);
+        assert_eq!(dry.pests, [6.5, 1., 4., 4.]);
         let fields = restored.farm_plot_state(&restored.farming.plots[&clean]);
         let mut encoded = Vec::new();
         table::write_save(&fields, &mut encoded);

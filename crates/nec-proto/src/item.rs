@@ -798,7 +798,15 @@ impl ItemRecord {
 
     pub fn with_read_pages(&self, pages: i32) -> Option<Self> {
         let mut tail = self.literature()?;
-        if !(0..=tail.number_of_pages).contains(&pages) { return None; }
+        // ISReadABook.complete assigns the page count even for unpaginated
+        // literature, where stock stores -1 in both the item and packet 149.
+        let valid = match tail.number_of_pages {
+            -1 => matches!(pages, -1 | 0),
+            total => (0..=total).contains(&pages),
+        };
+        if !valid {
+            return None;
+        }
         tail.already_read_pages = pages;
         let mut item = self.clone();
         item.bytes.truncate(self.tail_offset()?);
@@ -1267,7 +1275,7 @@ impl ItemRecord {
 
     /// Where the class-specific tail starts: the end of the base
     /// `InventoryItem.save` fields. `None` when a field this reader cannot size
-    /// (an entity block, animal tracks, a Lua table value with no specified
+    /// (an unknown entity block or a Lua table value with no specified
     /// layout) comes first.
     pub fn tail_offset(&self) -> Option<usize> {
         self.layout().map(|layout| layout.tail)
@@ -1310,9 +1318,6 @@ impl ItemRecord {
             let bits = cursor.u32()?;
             layout.bits = bits;
             // `bit` -> bytes that follow, in the order `InventoryItem.save` writes.
-            if bits & 0x0800_0000 != 0 {
-                return None; // animal tracks: no layout in the spec
-            }
             if bits & 1 != 0 {
                 // The mod-data table. `codec-spec.csv` has no row for it; it is
                 // read first because every other payload follows in ascending
@@ -1401,6 +1406,19 @@ impl ItemRecord {
                 cursor.entity_block()?;
                 layout.entity = Some((from, cursor.at));
             }
+            layout.track_at = Some(cursor.at);
+            if bits & 0x0800_0000 != 0 {
+                // AnimalTracks.save: group, type, square, optional direction, timestamp and discovery.
+                cursor.utf()?;
+                cursor.utf()?;
+                cursor.skip(8)?;
+                match cursor.u8()? {
+                    0 => (),
+                    1 => cursor.skip(4)?,
+                    _ => return None,
+                }
+                cursor.skip(9)?;
+            }
             if bits & 0x1000_0000 != 0 {
                 cursor.utf()?; // texture
             }
@@ -1414,6 +1432,28 @@ impl ItemRecord {
         }
         layout.tail = cursor.at;
         Some(layout)
+    }
+
+    /// Attach the exact AnimalTracks.save body used by the discovery packet.
+    pub fn with_animal_track(&self, body: &[u8]) -> Option<Self> {
+        const TRACK: u32 = 0x0800_0000;
+        let layout = self.layout()?;
+        if layout.bits & TRACK != 0 {
+            return None;
+        }
+        let mut result = self.clone();
+        let mut at = layout.track_at.unwrap_or(layout.tail);
+        if let Some(bits) = layout.bits_at {
+            result.bytes[bits..bits + 4].copy_from_slice(&(layout.bits | TRACK).to_be_bytes());
+        } else {
+            result.bytes[ID_OFFSET + 4] |= 64;
+            result.bytes.splice(at..at, TRACK.to_be_bytes());
+            at += 4;
+        }
+        result.bytes.splice(at..at, body.iter().copied());
+        let end = result.tail_offset()?;
+        (end == layout.tail + body.len() + if layout.bits_at.is_none() { 4 } else { 0 })
+            .then_some(result)
     }
 
     pub fn model_index(&self) -> Option<i32> {
@@ -1938,6 +1978,7 @@ struct Layout {
     stash_map: Option<String>,
     header: u8,
     visual: Option<(usize, usize)>,
+    track_at: Option<usize>,
     bits_at: Option<usize>,
     bits: u32,
     byte_data: Option<(usize, usize)>,
@@ -2477,6 +2518,22 @@ mod tests {
     }
 
     #[test]
+    fn unpaginated_read_completion_preserves_the_stock_sentinel() {
+        let fresh = ItemRecord::fresh_literature(528, 77, &LiteratureTail::new(-1, false));
+        let read = fresh.with_read_pages(-1).unwrap();
+        assert_eq!(read.literature().unwrap().already_read_pages, -1);
+        assert_eq!(read.with_read_pages(0).unwrap(), fresh);
+        assert!(fresh.with_read_pages(-2).is_none());
+        assert!(fresh.with_read_pages(1).is_none());
+        let paged = ItemRecord::fresh_literature(528, 77, &LiteratureTail::new(220, false));
+        assert!(paged.with_read_pages(-1).is_none());
+        // Stock 42.23.0 stock115-reading, book1 frame 240, SyncItemFields.
+        let player = crate::inventory::ContainerId::PlayerInventory { player: 0 };
+        let fields = read.literature_field_sync(0, &player, 10, 1.0).unwrap();
+        assert_eq!(&fields[63..67], &(-1_i32).to_be_bytes());
+    }
+
+    #[test]
     fn literature_field_sync_matches_stock_page_110_and_retains_written_pages() {
         let container = crate::inventory::ContainerId::PlayerInventory { player: 0 };
         let sync = |tail: &LiteratureTail| {
@@ -2747,6 +2804,34 @@ mod tests {
             .into_bytes();
         bytes[at..at + 4].copy_from_slice(&1i32.to_be_bytes());
         assert_eq!(ItemRecord::from_bytes(bytes).unwrap().tail_offset(), None);
+    }
+
+    #[test]
+    fn animal_tracks_precede_rotation_and_preserve_the_item_tail() {
+        for directional in [false, true] {
+            let mut body = Vec::from(b"\x00\x04deer\x00\x04poop" as &[u8]);
+            body.extend(11842_i32.to_be_bytes());
+            body.extend(9436_i32.to_be_bytes());
+            body.push(u8::from(directional));
+            if directional {
+                body.extend(2_i32.to_be_bytes());
+            }
+            body.extend(123456_i64.to_be_bytes());
+            body.push(1);
+            let mut item = ItemRecord::plain(17, 44);
+            item.bytes.extend([0x11, 0x22]);
+            for rotated in [false, true] {
+                if rotated {
+                    item.set_world_z_rotation(42.0).unwrap();
+                }
+                let marked = item.with_animal_track(&body).unwrap();
+                assert_eq!(&marked.as_bytes()[marked.tail_offset().unwrap()..], &[0x11, 0x22]);
+                assert_eq!(&marked.as_bytes()[12..12 + body.len()], &body);
+                assert!(marked.with_animal_track(&body).is_none());
+                assert!(item.with_animal_track(&body[..body.len() - 1]).is_none());
+                assert_eq!(marked.id(), 44);
+            }
+        }
     }
 
     #[test]

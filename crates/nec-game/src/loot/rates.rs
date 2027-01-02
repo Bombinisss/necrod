@@ -277,9 +277,19 @@ impl Policy {
         let Some(rates) = &self.cached else {
             return 1.;
         };
-        let Some(info) = catalog.lookup(name).and_then(|id| catalog.info(id)) else {
+        let lookup = if catalog.lookup(name).is_some() {
+            name
+        } else {
+            name.strip_suffix("Empty").unwrap_or(name)
+        };
+        let Some(info) = catalog.lookup(lookup).and_then(|id| catalog.info(id)) else {
             return rates[Category::Other as usize];
         };
+        if self.removed.contains(lookup)
+            || self.removed.contains(lookup.split_once('.').map_or(lookup, |(_, short)| short))
+        {
+            return 0.;
+        }
         match category(&info.full_type, &info.script) {
             Category::Generator => self.generator,
             kind => rates[kind as usize],
@@ -399,6 +409,44 @@ mod tests {
         assert!(policy.density_bonus(Some(0), &mut rng) < 2.);
         policy.configure(&sandbox.overridden_by("VERSION = 6, Zombies = 6,"), false);
         assert_eq!(policy.density_bonus(Some(0), &mut rng), 160.);
+    }
+
+    #[test]
+    fn all_stock_loot_sliders_cache_until_reload_but_generator_factors_are_live() {
+        let scripts = crate::scripts::scan(
+            &Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/scripts"),
+        ).unwrap();
+        let catalog = ItemCatalog::from_scripts(&scripts);
+        let mut sample = std::collections::BTreeMap::new();
+        for (name, script) in scripts.items.iter().zip(&scripts.item_scripts) {
+            let full = format!("{}.{}", name.module, name.name);
+            if catalog.lookup(&full).is_some() {
+                sample.entry(format!("{:?}", category(&full, script))).or_insert(full);
+            }
+        }
+        let mut policy = Policy::default();
+        for key in OPTIONS {
+            let kind = key.strip_suffix("LootNew").or_else(|| key.strip_suffix("Loot")).unwrap();
+            let name = &sample[kind];
+            let mut sandbox = Sandbox::parse(&format!("VERSION = 6, {key} = 4,"));
+            policy.configure(&sandbox, true);
+            assert_eq!(policy.story_modifier(&catalog, name), 4., "{key} {name}");
+            assert_eq!(policy.chance(&catalog, name, 1., false, 0.), 400., "{key}");
+            assert_eq!(policy.chance(&catalog, name, 1., true, 0.), 140., "{key}");
+            sandbox = sandbox.overridden_by(&format!("{key} = 0,"));
+            policy.configure(&sandbox, false);
+            assert_eq!(policy.story_modifier(&catalog, name), 4., "{key}");
+            policy.configure(&sandbox, true);
+            assert_eq!(policy.chance(&catalog, name, 1., false, 160.), 0., "{key}");
+            assert_eq!(policy.chance(&catalog, name, 1., true, 160.), 0., "{key}");
+        }
+        for (index, (key, _, max)) in FACTORS.iter().enumerate() {
+            let sandbox = Sandbox::parse(&format!("GeneratorSpawning = {}, {key} = {max},", index + 2));
+            policy.configure(&sandbox, false);
+            assert_eq!(policy.story_modifier(&catalog, "Base.Generator"), *max as f32, "{key}");
+        }
+        policy.configure(&Sandbox::parse("GeneratorSpawning = 1,"), false);
+        assert_eq!(policy.story_modifier(&catalog, "Base.Generator"), 0.);
     }
 
     #[test]

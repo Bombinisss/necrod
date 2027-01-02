@@ -405,6 +405,7 @@ mod tests {
                     | "lua/server/Vehicles/ProfessionVehicles.lua"
                     | "lua/shared/Definitions/MakeUpDefinitions.lua"
                     | "lua/shared/Definitions/animal/MigrationGroupDefinitions.lua"
+                    | "lua/server/metazones/AnimalsPathConfig.lua"
                     | "lua/shared/Definitions/SmashedCarDefinitions.lua"
                     | "lua/shared/RecordedMedia/recorded_media.lua"
                     | "lua/shared/RadioCom/ISRadioInteractions.lua"
@@ -420,6 +421,6 @@ mod tests {
             }
         }
         assert_eq!(groups.len(), 19);
-        assert_eq!(counts, [90, 100, 1, 24]);
+        assert_eq!(counts, [90, 100, 1, 25]);
     }
 }

@@ -196,6 +196,7 @@ impl Game {
         self.reset_redistribution_collision();
         self.vehicles.clear_road_water();
         self.discovery = Default::default();
+        self.replenishment = Default::default();
         self.map = Some(world);
     }
 

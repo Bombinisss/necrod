@@ -671,6 +671,37 @@ impl Game {
             .user_fields(info.is_some_and(|info| info.script.sharpness.is_some()))
             .ok();
         let mut changed = item.clone();
+        // CombatManager rolls damageCheck on the owner. Stock packet 149
+        // carries absolute condition and head condition, sometimes twice for
+        // one strike. Accept only downward steps on the held weapon. Never
+        // import ammunition, repairs or an increase from this client path.
+        if user_fields.is_some()
+            && self.hands.get(&actor).is_some_and(|h| h.0 == item.id() || h.1 == item.id())
+        {
+            if let Some(info) = info.filter(|info| info.script.kind == "weapon") {
+                let current = item.condition().unwrap_or(info.script.condition_max);
+                let mut next = current;
+                if current > 0 && fields.condition == i32::from(current - 1) {
+                    next -= 1;
+                }
+                if let Some(mut attrs) = item.weapon_attributes() {
+                    if let Some((_, value)) = attrs.iter_mut().find(|(id, _)| *id == 1) {
+                        let head = i32::from_be_bytes(*value);
+                        if head > 0 && fields.head_condition == head - 1 {
+                            *value = fields.head_condition.to_be_bytes();
+                            if fields.head_condition == 0 {
+                                next = 0;
+                            }
+                            let Some(updated) = changed.with_weapon_attributes(&attrs) else { return };
+                            changed = updated;
+                        }
+                    }
+                }
+                if next != current && changed.set_condition(next).is_none() {
+                    return;
+                }
+            }
+        }
         // Stock applies the owning client's footwear wear from reduceCondition.
         // Accept a single decrement. The owner can unwear a broken shoe before
         // this packet arrives, so resolve the owned item rather than its worn slot.
@@ -986,6 +1017,43 @@ mod tests {
         utf(&mut body, model);
         body.extend([0; 6]);
         body
+    }
+
+    #[test]
+    fn held_weapon_wear_is_owner_only_monotonic_and_atomic() {
+        let (store, fail) = fixtures::store_with_failure_injection(Box::new(MemoryStore::new()));
+        let mut game = stock_game(store);
+        join(&mut game, ACTOR, "wearer");
+        join(&mut game, 2, "other");
+        let hammer = give(&mut game, "Base.Hammer", 200);
+        let input = |condition: i32, head: i32| {
+            let mut payload = field_request(200, -1, "", "");
+            let offset = 2 + WIRE_ROOT.encode().len() + 4;
+            payload[offset..offset+4].copy_from_slice(&condition.to_be_bytes());
+            payload[offset+4..offset+8].copy_from_slice(&head.to_be_bytes());
+            payload
+        };
+        let saved = |game: &mut Game| game.inventory.items_in(&ROOT).unwrap()[0].clone();
+        let wear = input(9, 9);
+        game.on_hotbar_fields(ACTOR, &wear);
+        assert_eq!(saved(&mut game), hammer);
+        equip(&mut game, 200, -1);
+        game.on_hotbar_fields(2, &wear);
+        fail();
+        game.on_hotbar_fields(ACTOR, &wear);
+        assert_eq!(saved(&mut game), hammer);
+        game.on_hotbar_fields(ACTOR, &wear);
+        let changed = saved(&mut game);
+        assert_eq!(changed.condition(), Some(9));
+        assert!(changed.weapon_attributes().unwrap().contains(&(1, 9i32.to_be_bytes())));
+        for packet in [&wear, &input(10,10), &input(0,0)] {
+            game.on_hotbar_fields(ACTOR, packet);
+            assert_eq!(saved(&mut game), changed);
+        }
+        for head in (0..9).rev() {
+            game.on_hotbar_fields(ACTOR, &input(9,head));
+        }
+        assert_eq!(saved(&mut game).condition(), Some(0));
     }
 
     #[test]

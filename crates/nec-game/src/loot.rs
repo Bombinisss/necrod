@@ -16,7 +16,7 @@ use std::collections::HashMap;
 
 use crate::lua_table::{table_after, Table, Value};
 mod shared;
-mod locations;
+pub(crate) mod locations;
 pub use locations::Force;
 pub mod vehicles;
 #[cfg(test)]
@@ -32,6 +32,13 @@ pub struct Roll<'a> {
 }
 
 impl Roll<'_> {
+    fn density(self, dist: &Distribution, rng: &mut Rng) -> f32 {
+        match self.policy {
+            Some((policy, _)) if !dist.ignore_density => policy.density_bonus(self.intensity, rng),
+            _ => 0.,
+        }
+    }
+
     pub fn unmodified(scale: f64) -> Self {
         Self { scale, policy: None, location: None, intensity: None }
     }
@@ -136,6 +143,7 @@ pub struct Distribution {
     pub no_auto_age: bool,
     pub ignore_density: bool,
     pub is_trash: bool,
+    pub is_worn: bool,
     pub cook_food: bool,
     pub can_burn: bool,
     /// `(item name, weight)` in table order.
@@ -466,6 +474,9 @@ impl LootTables {
         counts: Option<&mut HashMap<String, u32>>,
         add: &mut dyn FnMut(&str, &Distribution) -> Spawn,
     ) {
+        // ItemPickerJava.rollItemInternal samples the parent before choosing
+        // a procedural list. The chosen list's own density flag is not consulted.
+        let density = scale.density(dist, rng);
         // A tile match clears earlier requirements, but a later min=1
         // list may still join it (notably the police storage locker).
         let mut required = Vec::new();
@@ -525,7 +536,7 @@ impl LootTables {
             if let Some(junk) = &list.junk {
                 roll(junk, rng, scale, add, true);
             }
-            roll(list, rng, scale, add, false);
+            roll_with_density(list, rng, scale, add, false, density);
         }
     }
 }
@@ -539,13 +550,21 @@ pub(crate) fn roll(
     add: &mut dyn FnMut(&str, &Distribution) -> Spawn,
     junk: bool,
 ) {
+    let density = if junk { 0. } else { scale.density(dist, rng) };
+    roll_with_density(dist, rng, scale, add, junk, density);
+}
+
+fn roll_with_density(
+    dist: &Distribution,
+    rng: &mut Rng,
+    scale: Roll<'_>,
+    add: &mut dyn FnMut(&str, &Distribution) -> Spawn,
+    junk: bool,
+    density: f32,
+) {
     // ItemPickerJava stores rolls as float, multiplies by a sandbox
     // double, then truncates to int and guarantees one pass per list.
     let rolls = ((f64::from(dist.rolls as f32) * scale.scale) as i32).max(1);
-    let density = match scale.policy {
-        Some((policy, _)) if !junk && !dist.ignore_density => policy.density_bonus(scale.intensity, rng),
-        _ => 0.,
-    };
     for _ in 0..rolls {
         for (name, weight) in &dist.items {
             let chance = match scale.policy {
@@ -564,9 +583,11 @@ fn parse_distribution(table: &Table) -> Distribution {
         // ExtractContainersFromLua truncates before applying RollsMultiplier.
         rolls: f64::from(table.number("rolls").unwrap_or(1.0) as i32),
         is_trash: table.boolean("isTrash").unwrap_or(false),
+        is_worn: table.boolean("isWorn").unwrap_or(false),
         cook_food: table.boolean("cookFood").unwrap_or(false),
         can_burn: table.boolean("canBurn").unwrap_or(false),
-        ignore_density: table.boolean("ignoreZombieDensity").unwrap_or(false),
+        // ExtractContainersFromLua returns early for procedural containers.
+        ignore_density: table.boolean("procedural").is_none() && table.boolean("ignoreZombieDensity").unwrap_or(false),
         is_shop: table.boolean("isShop").unwrap_or(false),
         skip_default_inventory: table.boolean("defaultInventoryLoot") == Some(false),
         max_map: table.number("maxMap").unwrap_or_default() as usize,
@@ -707,6 +728,30 @@ ProceduralDistributions.list = {
         }
         assert!(next > 100);
         assert!(multi > 0, "missing multi-child generated records");
+    }
+
+    #[test]
+    fn procedural_density_uses_parent_before_list_selection_and_skips_junk() {
+        let tables = LootTables::parse(
+            &DISTRIBUTIONS.replace("procedural = true", "procedural = true, ignoreZombieDensity = true"),
+            &PROCEDURAL.replace("Tools = { rolls", "Tools = { ignoreZombieDensity = true, rolls")
+                .replace(r#""Nail", 100"#, r#""Nail", 0"#),
+        );
+        assert!(tables.procedural["Tools"].ignore_density);
+        let mut policy = rates::Policy::default();
+        policy.configure(&crate::population::Sandbox::parse("VERSION = 6, ZombiePopLootEffect = 20,"), true);
+        let catalog = crate::inventory::ItemCatalog::default();
+        let scale = Roll { policy: Some((&policy, &catalog)), intensity: Some(255), ..Roll::unmodified(1.) };
+        let mut rng = Rng::new(827);
+        let mut bonus = 0;
+        for _ in 0..10_000 {
+            tables.fill_scaled(None, "shelves", &mut rng, scale, &mut |name, _| {
+                assert_ne!(name, "Nail");
+                bonus += usize::from(name == "Saw");
+                Spawn::Added
+            });
+        }
+        assert!((90..240).contains(&bonus), "{bonus}");
     }
 
     #[test]

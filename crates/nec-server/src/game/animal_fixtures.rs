@@ -671,22 +671,25 @@ impl Game {
         if add == [0, 0] && self.animal_fixtures.hutches.get(&at).is_some_and(|s| s.dirt.is_some()) {
             return;
         }
-        if self.hutch_host(at).is_none() {
-            return;
+        let Some(state) = self.staged_hutch_dirt(at, add) else { return };
+        let Ok(write) = state.write(at) else { return };
+        if self.inventory.apply_item_edits(&[], vec![write]).is_ok() {
+            self.publish_hutch_state(at, state);
         }
+    }
+
+    pub(super) fn staged_hutch_dirt(&self, at: At, add: [u32; 2]) -> Option<Hutch> {
+        self.hutch_host(at)?;
         let mut state = self.hutch_state(at);
         let mut dirt = self.hutch_dirt(at, &state);
         for (value, delta) in dirt.iter_mut().zip(add) {
             *value = (*value + delta as f32).min(100.0);
         }
         if state.dirt == Some(dirt) {
-            return;
+            return None;
         }
         state.dirt = Some(dirt);
-        let Ok(write) = state.write(at) else { return };
-        if self.inventory.apply_item_edits(&[], vec![write]).is_ok() {
-            self.publish_hutch_state(at, state);
-        }
+        Some(state)
     }
 
     pub(super) fn hutch_door_open(&self, at: At) -> bool {

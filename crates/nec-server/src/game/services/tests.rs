@@ -4977,6 +4977,79 @@ fn live_alarm_options_preserve_existing_buildings_across_reload() {
 }
 
 #[test]
+fn disabling_infinite_pumps_and_restoring_power_commit_first_balances_with_settings() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets");
+    let data = nec_game::GameData::load_default(&dir, "Muldraugh, KY").unwrap();
+    let (store, fail) =
+        nec_game::fixtures::store_with_failure_injection(Box::new(MemoryStore::new()));
+    let mut game = Game::new(data.inventory(store, 9));
+    game.set_world(data.world.clone());
+    game.set_vehicle_content(data.vehicles.clone(), Default::default())
+        .unwrap();
+    game.set_sandbox(data.population.sandbox.clone());
+    bind(&mut game, 1, "Alice", "admin");
+    bind(&mut game, 2, "Bob", "user");
+    game.positions.insert(1, (10654.5, 10623.5, 0.));
+    game.positions.insert(2, (10653.5, 10623.5, 0.));
+    let options = |infinite, power, fraction| {
+        let mut p = Vec::new();
+        nec_proto::connection::write_sandbox_options(
+            &mut p,
+            &[
+                ("FuelStationGasInfinite", infinite),
+                ("FuelStationGasMin", fraction),
+                ("FuelStationGasMax", fraction),
+                ("FuelStationGasEmptyChance", "0"),
+                ("ElecShutModifier", power),
+            ],
+            "Apocalypse",
+        );
+        p
+    };
+    let on = options("true", "14", "0.4");
+    let off = options("false", "14", "0.35");
+    let key = "m8:pump:10654:10623:0:1";
+    game.on_sandbox_options(1, &on).unwrap();
+    let (wx, wy) = (10654 / 8, 10623 / 8);
+    let terrain = data.world.chunk(wx, wy).unwrap();
+    game.dynamic_chunk_objects(wx, wy, &terrain);
+    assert!(game.inventory.store().meta(key).is_none());
+    game.outbox.clear();
+    assert!(game.on_sandbox_options(2, &off).is_none());
+    fail();
+    assert!(game.on_sandbox_options(1, &off).is_none());
+    assert!(game.sandbox.pump.infinite);
+    assert!(game.inventory.store().meta(key).is_none());
+    assert!(game.outbox.is_empty());
+    game.on_sandbox_options(1, &off).unwrap();
+    let old = game.inventory.store().meta(key).unwrap();
+    assert_eq!(&old[4..], &7000_f32.to_be_bytes());
+    for id in [1, 2] {
+        assert!(game
+            .outbox
+            .iter()
+            .any(|m| m.kind == PacketType::ObjectModData
+                && m.target == Target::Player(id)
+                && m.payload.ends_with(&7000_f64.to_be_bytes())));
+    }
+    game.on_sandbox_options(1, &on).unwrap();
+    game.dynamic_chunk_objects(wx, wy, &terrain);
+    game.on_sandbox_options(1, &options("false", "0", "0.25"))
+        .unwrap();
+    let next = "m8:pump:10654:10629:0:1";
+    let adjacent = data.world.chunk(wx, wy + 1).unwrap();
+    game.dynamic_chunk_objects(wx, wy + 1, &adjacent);
+    assert!(game.inventory.store().meta(next).is_none());
+    game.on_sandbox_options(1, &options("false", "14", "0.25"))
+        .unwrap();
+    assert_eq!(
+        &game.inventory.store().meta(next).unwrap()[4..],
+        &5000_f32.to_be_bytes()
+    );
+    assert_eq!(game.inventory.store().meta(key).unwrap(), old);
+}
+
+#[test]
 fn live_sandbox_utility_cutoffs_reach_mapped_appliances_and_piped_water() {
     use crate::game::medical::cleaning::Water;
     use nec_proto::timed_action::ObjectRef;
@@ -5291,6 +5364,12 @@ fn teleport_commands_bind_permissions_to_argument_count_and_reply_privately() {
     }
     game.on_receive_command(3, &strings(&["/teleport \"DANA\""]));
     assert_eq!(game.positions[&3], game.positions[&1]);
+    let reply = game.outbox.iter().find(|m| m.kind == PacketType::ChatMessageToPlayer).unwrap();
+    assert_eq!(reply.target, Target::Player(3));
+    let mut reader = nec_proto::Reader::new(&reply.payload);
+    reader.i32().unwrap();
+    assert_eq!(reader.utf().unwrap(), "Server");
+    assert_eq!(reader.utf().unwrap(), "teleported to Dana");
     game.outbox.clear();
     game.on_receive_command(1, &strings(&["/tpp \"BOB\" jen"]));
     let tp = game.outbox.iter().find(|m| m.kind == PacketType::Teleport).unwrap();
@@ -6528,6 +6607,58 @@ fn loot_rate_edits_are_atomic_and_reopen_with_the_saved_categories() {
 }
 
 #[test]
+fn first_visit_settings_keep_the_last_valid_admin_snapshot_across_restart() {
+    let mut game = game();
+    bind(&mut game, 1, "Alice", "admin");
+    bind(&mut game, 2, "Bob", "user");
+    let packet = |locks, maps, rooms| {
+        let mut bytes = Vec::new();
+        nec_proto::connection::write_sandbox_options(
+            &mut bytes,
+            &[
+                ("LockedHouses", locks),
+                ("AnnotatedMapChance", maps),
+                ("MaximumLootedBuildingRooms", rooms),
+            ],
+            "",
+        );
+        bytes
+    };
+    let initial = packet("1", "1", "0");
+    assert!(game.on_sandbox_options(2, &initial).is_none());
+    game.on_sandbox_options(1, &initial).unwrap();
+    let first = game.sandbox.clone();
+    assert_eq!(first.locked_houses, 1);
+    assert_eq!(first.annotated_map_chance, 1);
+    assert_eq!(first.maximum_looted_building_rooms, 0);
+    for invalid in [
+        packet("0", "6", "200"),
+        packet("7", "6", "200"),
+        packet("6", "0", "200"),
+        packet("6", "7", "200"),
+        packet("6", "6", "-1"),
+        packet("6", "6", "201"),
+    ] {
+        assert!(game.on_sandbox_options(1, &invalid).is_none());
+        assert_eq!(game.sandbox, first);
+    }
+    game.on_sandbox_options(1, &packet("6", "6", "200")).unwrap();
+    let check = |server: &Game| {
+        assert_eq!(server.sandbox.locked_houses, 6);
+        assert_eq!(server.sandbox.annotated_map_chance, 6);
+        assert_eq!(server.sandbox.maximum_looted_building_rooms, 200);
+        let wire = server.sandbox_wire().unwrap();
+        assert!(wire.contains(&("LockedHouses", "6")));
+        assert!(wire.contains(&("AnnotatedMapChance", "6")));
+        assert!(wire.contains(&("MaximumLootedBuildingRooms", "200")));
+    };
+    check(&game);
+    let mut reopened = Game::new(game.inventory);
+    reopened.load_services().unwrap();
+    check(&reopened);
+}
+
+#[test]
 fn story_loot_admin_edits_preserve_csv_and_reject_invalid_snapshots_atomically() {
     let mut game = game();
     game.set_sandbox(nec_game::population::Sandbox::parse("CannedFoodLootNew = 0,"));
@@ -6945,6 +7076,41 @@ fn warning_point_reply_has_a_bound_actor_and_updates_the_same_durable_record() {
 }
 
 #[test]
+fn nutrition_edits_gate_server_metabolism_without_resetting_the_body() {
+    let mut game = game();
+    game.load_services().unwrap();
+    bind(&mut game, 1, "Alice", "admin");
+    bind(&mut game, 2, "Bob", "user");
+    game.bodies.get_mut(&2).unwrap().condition.nutrition = [0., 1., 1., 1., 80.];
+    let mut now = game.now_ms();
+    game.last_condition_ms = now;
+    for enabled in [false, true, false, true] {
+        let mut packet = vec![];
+        let changes = [
+            ("Nutrition", if enabled { "true" } else { "false" }),
+            ("DayLength", "4"),
+        ];
+        nec_proto::connection::write_sandbox_options(&mut packet, &changes, "");
+        let before = game.bodies[&2].condition.nutrition;
+        assert!(game.on_sandbox_options(2, &packet).is_none());
+        game.on_sandbox_options(1, &packet).unwrap();
+        assert_eq!(game.bodies[&2].condition.nutrition, before);
+        now += 1000;
+        game.advance_condition(now);
+        let after = game.bodies[&2].condition.nutrition;
+        if enabled {
+            assert!(after[0] < before[0]);
+            for i in 1..=3 {
+                let rate = [0., 0.00086, 0.00113, 0.0035][i];
+                assert!((before[i] - after[i] - rate * 16.).abs() < 0.000001);
+            }
+        } else {
+            assert_eq!(after, before);
+        }
+    }
+}
+
+#[test]
 fn body_weight_command_requires_current_permission_and_survives_nutrition_updates() {
     use nec_proto::table::{Command, Value};
     let mut game = game();
@@ -7045,7 +7211,10 @@ fn coordinate_teleport_checks_exact_self_before_case_insensitive_lookup() {
     assert_eq!(game.positions[&2], (3.75, -1.25, 0.0));
     let reply = game.outbox.iter().find(|m| m.kind == PacketType::ChatMessageToPlayer).unwrap();
     assert_eq!(reply.target, Target::Player(1));
-    assert!(String::from_utf8_lossy(&reply.payload).contains("bOB teleported to 3,-2,0 please wait"));
+    let mut reader = nec_proto::Reader::new(&reply.payload);
+    reader.i32().unwrap();
+    assert_eq!(reader.utf().unwrap(), "Server");
+    assert_eq!(reader.utf().unwrap(), "bOB teleported to 3,-2,0");
     assert_eq!(game.console_command("tpto 3,4,0"), "Error");
 }
 
@@ -7255,6 +7424,7 @@ fn vehicle_sandbox_wire_only_applies_after_commit_and_survives_restart() {
         ("InitialGas", "1"), ("ChanceHasGas", "3"), ("CarAlarm", "6"),
         ("VehicleStoryChance", "1"), ("CarGeneralCondition", "2"), ("LockedCar", "6"),
         ("RecentlySurvivorVehicles", "2"), ("TrafficJam", "false"), ("ZombieAttractionMultiplier", "2.5"),
+        ("CarGasConsumption", "17.5"), ("SirenShutoffHours", "0.25"), ("SirenEffectsZombies", "false"),
     ];
     let mut packet = vec![];
     nec_proto::connection::write_sandbox_options(&mut packet, &changes, "Apocalypse");
@@ -7269,6 +7439,166 @@ fn vehicle_sandbox_wire_only_applies_after_commit_and_survives_restart() {
     let mut restored = new_game(db());
     restored.load_services().unwrap();
     assert_eq!(restored.vehicle_sandbox_options(), after);
+    drop(restored);
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn night_length_is_a_stored_enum_without_changing_the_climate_clock() {
+    let mut game = game();
+    game.load_services().unwrap();
+    bind(&mut game, 1, "Alice", "admin");
+    let mut snapshot = None;
+    let original = game.clock();
+    for value in ["1", "2", "3", "4", "5", "0", "6"] {
+        let mut packet = vec![];
+        nec_proto::connection::write_sandbox_options(&mut packet, &[("NightLength", value)], "");
+        let valid = !matches!(value, "0" | "6");
+        assert_eq!(game.on_sandbox_options(1, &packet).is_some(), valid);
+        if valid {
+            snapshot = Some(packet);
+        }
+        assert_eq!(game.sandbox_setting("NightLength"), Some(if valid { value } else { "5" }));
+        assert_eq!(game.inventory.store().meta("m7:sandbox:v1"), snapshot);
+        assert_eq!(game.clock().time_of_day, original.time_of_day);
+        assert_eq!(game.clock().multiplier, original.multiplier);
+    }
+}
+
+#[test]
+fn erosion_edits_keep_the_world_unit_and_only_change_subsequent_ticks() {
+    // Stock111 starts at noon with a fast 28-tick unit and a month of prior growth.
+    let start = nec_game::population::Sandbox::parse(
+        "StartTime = 3,\nTimeSinceApo = 2,\nErosionSpeed = 1,\nErosionDays = 0,",
+    );
+    let (store, fail) = nec_game::fixtures::store_with_commit_failure_on(
+        Box::new(MemoryStore::new()), nec_persist::Key::Meta("m7:sandbox:v1".into()),
+    );
+    let mut game = new_game(store);
+    game.load_world_start(&start).unwrap();
+    game.set_sandbox(start);
+    game.load_services().unwrap();
+    bind(&mut game, 1, "Alice", "admin");
+    bind(&mut game, 2, "Bob", "user");
+    let edit = |game: &mut Game, id, fields: &[(&str, &str)]| {
+        let mut packet = vec![];
+        nec_proto::connection::write_sandbox_options(&mut packet, fields, "");
+        game.on_sandbox_options(id, &packet)
+    };
+    assert_eq!(game.erosion_time(), [28, 1, 100, 0]);
+    game.world_age = 5.75;
+    edit(&mut game, 1, &[("ErosionSpeed", "5"), ("Temperature", "5")]).unwrap();
+    assert_eq!(game.erosion_time(), [28, 5, 100, 0]);
+    game.world_age = 6.25;
+    let custom = [("ErosionDays", "1")];
+    assert!(edit(&mut game, 2, &custom).is_none());
+    fail();
+    assert!(edit(&mut game, 1, &custom).is_none());
+    assert_eq!(game.sandbox().erosion_days, 0);
+    assert_eq!(game.erosion_time(), [28, 8, 100, 0]);
+    edit(&mut game, 1, &custom).unwrap();
+    assert_eq!(game.erosion_time(), [28, 8, 100, 0]);
+    game.world_age = 7.0;
+    assert_eq!(game.erosion_time(), [28, 13, 9, 0]);
+    edit(&mut game, 1, &[("ErosionDays", "-1")]).unwrap();
+    assert_eq!(game.erosion_time(), [28, 13, 9, 0]);
+    game.world_age = 7.4;
+    assert_eq!(game.erosion_time(), [28, 13, 0, 0]);
+    edit(&mut game, 1, &[("ErosionDays", "0")]).unwrap();
+    game.world_age = 7.75;
+    assert_eq!(game.erosion_time(), [28, 15, 0, 0]);
+    edit(&mut game, 1, &[("ErosionDays", "2")]).unwrap();
+    game.world_age = 10.1;
+    assert_eq!(game.erosion_time(), [28, 29, 10, 0]);
+    edit(&mut game, 1, &[("ErosionDays", "0"), ("TimeSinceApo", "1")]).unwrap();
+    assert_eq!(game.erosion_time(), [28, 29, 10, 0]);
+    game.world_age = 10.25;
+    assert_eq!(game.erosion_time(), [28, 0, 11, 0]);
+    game.world_age = 17.0;
+    assert_eq!(game.erosion_time(), [28, 13, 12, 1]);
+}
+
+#[test]
+fn erosion_reopens_from_the_mode_boundary_and_saved_age() {
+    let path = std::env::temp_dir().join(format!("necrod-erosion-{}.db", crate::server_nanos()));
+    let db = || Box::new(nec_persist::SqliteStore::open(&path).unwrap());
+    let initial = nec_game::population::Sandbox::parse(
+        "StartTime = 3,\nTimeSinceApo = 2,\nErosionSpeed = 1,\nErosionDays = 0,",
+    );
+    let mut game = new_game(db());
+    game.load_world_start(&initial).unwrap();
+    game.set_sandbox(initial.clone());
+    game.load_services().unwrap();
+    bind(&mut game, 1, "Alice", "admin");
+    let edit = |game: &mut Game, days: &str| {
+        let changes = [("ErosionSpeed", "5"), ("ErosionDays", days)];
+        let mut packet = vec![];
+        nec_proto::connection::write_sandbox_options(&mut packet, &changes, "");
+        game.on_sandbox_options(1, &packet).unwrap();
+    };
+    game.world_age = 6.25;
+    edit(&mut game, "1");
+    game.world_age = 7.0;
+    edit(&mut game, "-1");
+    game.world_age = 7.4;
+    edit(&mut game, "0");
+    game.world_age = 7.75;
+    edit(&mut game, "2");
+    game.world_age = 10.1;
+    edit(&mut game, "0");
+    game.world_age = 17.0;
+    assert_eq!(game.erosion_time(), [28, 13, 12, 1]);
+    let sample = game.world_age_write();
+    game.inventory.store_mut().commit(&[sample]).unwrap();
+    drop(game);
+    let mut game = new_game(db());
+    game.load_world_start(&initial).unwrap();
+    game.set_sandbox(initial);
+    game.load_services().unwrap();
+    assert_eq!(game.world_age, 17.0);
+    assert_eq!(game.sandbox().erosion_speed, 5);
+    assert_eq!(game.erosion_time(), [28, 14, 12, 0]);
+    game.load_services().unwrap();
+    assert_eq!(game.erosion_time(), [28, 14, 12, 0]);
+    game.world_age += 14.0 / 6.0;
+    assert_eq!(game.erosion_time(), [28, 0, 13, 0]);
+    drop(game);
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn climate_cycle_sandbox_rejects_failed_edits_and_reopens() {
+    let path = std::env::temp_dir().join(format!("necrod-cycles-{}.db", crate::server_nanos()));
+    let db = || Box::new(nec_persist::SqliteStore::open(&path).unwrap());
+    let (store, fail) = nec_game::fixtures::store_with_commit_failure_on(
+        db(), nec_persist::Key::Meta("m7:sandbox:v1".into()),
+    );
+    let mut game = new_game(store);
+    game.load_services().unwrap();
+    bind(&mut game, 1, "Alice", "admin");
+    bind(&mut game, 2, "Bob", "user");
+    let changes = [("ClimateCycle", "6"), ("DayNightCycle", "3"), ("FogCycle", "2")];
+    let mut packet = vec![];
+    nec_proto::connection::write_sandbox_options(&mut packet, &changes, "Apocalypse");
+    assert!(game.on_sandbox_options(2, &packet).is_none());
+    fail();
+    assert!(game.on_sandbox_options(1, &packet).is_none());
+    assert_eq!(game.sandbox().climate_cycle, 1);
+    game.on_sandbox_options(1, &packet).unwrap();
+    let check = |game: &mut Game| {
+        game.world_age = 4.5;
+        assert_eq!(game.sandbox().day_night_cycle, 3);
+        assert!(game.drying_snow());
+        assert!(game.precipitation() >= 0.5);
+        let (values, _, _) = game.queue_weather();
+        assert!(values[0] < 0.);
+        assert_eq!((values[2], values[5]), (0., 0.));
+    };
+    check(&mut game);
+    drop(game);
+    let mut restored = new_game(db());
+    restored.load_services().unwrap();
+    check(&mut restored);
     drop(restored);
     std::fs::remove_file(path).unwrap();
 }

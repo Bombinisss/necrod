@@ -121,7 +121,7 @@ impl Game {
     }
 
     fn grass_seconds(&self) -> i32 {
-        (Self::calendar_ms_for_month(self.world_age, self.start_month) / 1000) as i32
+        (self.calendar_ms(self.world_age) / 1000) as i32
     }
 
     pub(super) fn can_graze(&self, a: &Record, species: &Species) -> bool {

@@ -6,6 +6,7 @@ mod eggs;
 mod idle;
 mod encounters;
 mod pens;
+mod predator;
 pub(super) mod field_tools;
 mod ranch;
 mod roadside;
@@ -13,6 +14,8 @@ mod rivalry;
 mod mating;
 mod maturity;
 mod migration;
+mod tracks;
+use tracks::TraceKind;
 mod needs;
 mod fleece;
 mod dairy;
@@ -211,6 +214,8 @@ pub(super) struct Record {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     unloaded_hour: Option<u8>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pen_left_hour: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     shelter_unloaded_at: Option<f64>,
     #[serde(default)]
     promoted: bool,
@@ -298,6 +303,7 @@ impl Record {
             domesticated: false,
             age_bonus: None,
             unloaded_hour: None,
+            pen_left_hour: None,
             shelter_unloaded_at: None,
             promoted: false,
             body_size: None,
@@ -395,6 +401,7 @@ impl Record {
         self.trapped.as_ref().map_or(self.body_weight.unwrap_or(species.weight), |trapped| trapped.weight)
     }
 
+    #[cfg(test)]
     fn view<'a>(
         &'a self,
         id: i16,
@@ -402,6 +409,18 @@ impl Record {
         location: Location,
         age: f64,
         moving: bool,
+    ) -> Animal<'a> {
+        self.view_at(id, species, location, age, moving, super::health::WorldStart::DEFAULT)
+    }
+
+    fn view_at<'a>(
+        &'a self,
+        id: i16,
+        species: &'a Species,
+        location: Location,
+        age: f64,
+        moving: bool,
+        start: super::health::WorldStart,
     ) -> Animal<'a> {
         Animal {
             online_id: id,
@@ -430,7 +449,7 @@ impl Record {
             producing_milk: self.producing_milk(species),
             milk: self.milk,
             milk_removed: self.lactation.map_or(0, |state| i32::from(state.removed)),
-            last_milk_millis: self.lactation.map_or(0, |state| Game::world_calendar_ms(state.last)),
+            last_milk_millis: self.lactation.map_or(0, |state| Game::calendar_ms_from(state.last, start)),
             max_milk: self.lactation.map_or(if self.milk > 0. { species.milk } else { 0. }, |state| state.capacity),
             show_milk_capacity: false,
             eggs: species.eggs.as_ref().map(|_| self.eggs),
@@ -456,6 +475,10 @@ impl Record {
 
 #[derive(Clone, Deserialize, Serialize)]
 struct Track {
+    #[serde(default)]
+    kind: TraceKind,
+    #[serde(default)]
+    item: Option<i32>,
     at: At,
     direction: u8,
     animal: String,
@@ -478,19 +501,22 @@ impl Track {
         (x - dx..=x + dx).flat_map(move |a| (y - dy..=y + dy).map(move |b| (a, b, 0)))
     }
 
-    fn encode(&self, out: &mut Vec<u8>, month: u8) {
+    fn encode(&self, out: &mut Vec<u8>, start: super::health::WorldStart) {
         put_utf(out, &self.animal);
-        put_utf(out, "footstep");
+        put_utf(out, self.kind.name());
         put_i32(out, self.at.0);
         put_i32(out, self.at.1);
-        out.push(1);
-        put_i32(out, i32::from(self.direction));
-        put_i64(out, Game::calendar_ms_for_month(self.age, month));
+        out.push(u8::from(self.kind == TraceKind::Footstep));
+        if self.kind == TraceKind::Footstep {
+            put_i32(out, i32::from(self.direction));
+        }
+        put_i64(out, Game::calendar_ms_from(self.age, start));
         out.push(u8::from(self.revealed));
     }
 }
 
 struct Footstep {
+    walking: tracks::Walking,
     chance_to_find: f32,
     minimum_skill: u8,
     sprites: [String; 8],
@@ -538,6 +564,7 @@ impl Footstep {
             return None;
         }
         Some(Self {
+            walking: tracks::Walking::load(&field)?,
             chance_to_find: chance(foot)? + chance(deer)?,
             minimum_skill: field(&format!("{foot}.minskill"))?.parse().ok()?,
             sprites,
@@ -545,7 +572,11 @@ impl Footstep {
     }
 
     fn discovery_odds(&self, level: u8, distance: f32) -> u32 {
-        let chance = self.chance_to_find * 0.7 / (f32::from(level) + 1.0);
+        Self::odds(self.chance_to_find, level, distance)
+    }
+
+    fn odds(total: f32, level: u8, distance: f32) -> u32 {
+        let chance = total * 0.7 / (f32::from(level) + 1.0);
         // The stock branch reuses the normalized distance for its close-range bonus.
         if distance < 20.0 {
             (chance / ((20.0 - distance) / 20.0 + 2.0) / 20.0).max(1.0) as u32
@@ -555,17 +586,19 @@ impl Footstep {
     }
 }
 
-fn track_experience(rng: &mut Rng, min: f32, max: f32) -> f32 {
+fn animal_random_range(rng: &mut Rng, min: f32, max: f32) -> f32 {
     min + (max - min) * rng.below(1 << 16) as f32 / (1 << 16) as f32
 }
 
 pub struct AnimalRules {
     age_rate: u32,
     track_chance: u8,
+    path_chance: u8,
     stats: f32,
     meta_stats: f32,
     tick_seasons: bool,
     sound_attracts: bool,
+    meta_predator: bool,
 }
 
 impl Default for AnimalRules {
@@ -573,17 +606,24 @@ impl Default for AnimalRules {
         Self {
             age_rate: 1,
             track_chance: 4,
+            path_chance: 4,
             stats: 1.0,
             meta_stats: 1.0,
             tick_seasons: true,
             sound_attracts: true,
+            meta_predator: false,
         }
     }
 }
 
 impl AnimalRules {
     pub fn overlay(mut self, lua: &str) -> Self {
-        for (key, value) in nec_game::population::sandbox_options(lua) {
+        self.apply(nec_game::population::sandbox_options(lua));
+        self
+    }
+
+    fn apply<'a>(&mut self, values: impl Iterator<Item = (&'a str, &'a str)>) {
+        for (key, value) in values {
             match key {
                 "AnimalAgeModifier" => {
                     self.age_rate = match value {
@@ -594,17 +634,26 @@ impl AnimalRules {
                         _ => self.age_rate,
                     }
                 }
+                "AnimalPathChance" => {
+                    self.path_chance = value.parse().unwrap_or(self.path_chance).clamp(1, 6)
+                }
                 "AnimalTrackChance" => {
                     self.track_chance = value.parse().unwrap_or(self.track_chance).clamp(1, 6)
                 }
                 "AnimalStatsModifier" => self.stats = needs::modifier(value),
                 "AnimalMetaStatsModifier" => self.meta_stats = needs::modifier(value),
+                "AnimalMetaPredator" => self.meta_predator = value == "true",
                 "AnimalMatingSeason" => self.tick_seasons = value == "true",
                 "AnimalSoundAttractZombies" => self.sound_attracts = value == "true",
                 _ => {}
             }
         }
-        self
+    }
+}
+
+impl Game {
+    pub(super) fn apply_animal_options(&mut self, options: &std::collections::BTreeMap<String, String>) {
+        self.animals.rules.apply(options.iter().map(|(k, v)| (k.as_str(), v.as_str())));
     }
 }
 
@@ -703,6 +752,7 @@ pub(super) struct Animals {
     ranches: HashMap<(i32, i32), Vec<ranch::Ranch>>,
     pending_ranch_bodies: std::collections::BTreeSet<i16>,
     migration: HashMap<(i32,i32), Vec<migration::Group>>,
+    paths: migration::generated::Generator,
     spawns: HashMap<(i32, i32), Vec<Spawn>>,
     founder_spawns: HashMap<String, String>,
     spawned: HashSet<String>,
@@ -1451,7 +1501,8 @@ impl Game {
             );
             self.animals.vermin.clear();
             self.animals.ranches.clear();
-            self.animals.migration = migration::load(media, maps, self.zombie_seed);
+            (self.animals.migration, self.animals.paths) =
+                migration::load(media, maps, self.zombie_seed, self.map_seed())?;
             self.animals.spawns = zone_spawns(media, maps, &mut self.animals.vermin, &mut self.animals.ranches);
             self.animals.founder_spawns = self
                 .animals
@@ -1692,6 +1743,9 @@ impl Game {
     pub fn animal_chunk(&mut self, actor: i16, wx: i32, wy: i32) {
         self.note_animal_chunk(actor, wx, wy);
         self.inventory.discover_floor_incubation(wx, wy);
+        if let Err(error) = self.generate_animal_paths((wx.div_euclid(32), wy.div_euclid(32))) {
+            eprintln!("m8: delaying animal path generation at {wx},{wy}: {error}");
+        }
         if let Some(groups) = self.animals.migration.remove(&(wx, wy)) {
             for group in groups {
                 if let Err(error) = group.populate(self) {
@@ -1762,6 +1816,7 @@ impl Game {
                 domesticated: false,
                 age_bonus: None,
                 unloaded_hour: None,
+                pen_left_hour: None,
                 shelter_unloaded_at: None,
                 promoted: false,
                 body_size: None,
@@ -1894,6 +1949,7 @@ impl Game {
             record.hutch_slot = None;
             record.shelter_unloaded_at = None;
             record.unloaded_hour = None;
+            record.pen_left_hour = None;
             writes.push(record.write()?);
             released.push((id, record));
         }
@@ -1944,6 +2000,7 @@ impl Game {
         if self.animals.records.get(&id).is_some_and(|old| old.place != record.place) {
             record.shelter_unloaded_at = None;
             record.unloaded_hour = None;
+            record.pen_left_hour = None;
             record.pen_midnight = None;
         }
         if !matches!(record.place, Place::Hutch(_)) || record.health <= 0. {
@@ -2125,14 +2182,11 @@ impl Game {
                     lead_baselines.push((id, owner));
                 }
             }
-            let mut view = record.view(id, species, location, self.world_age, false);
+            let mut view = record.view_at(id, species, location, self.world_age, false, self.start);
             view.acceptance = self.receiver_acceptance(actor, id, record, staff);
             self.animal_detail_flags(&mut view, staff, husbandry);
             view.mother_online_id = self.animal_mother_online_id(record);
             view.eating = self.animals.nursing.get(&id).is_some_and(|visit| visit.eating);
-            if let Some(state) = record.lactation {
-                view.last_milk_millis = Self::calendar_ms_for_month(state.last, self.start_month);
-            }
             if matches!(location, Location::Ground) {
                 if let Some(idle) = self.animals.idle.get(&id) {
                     view.sitting = idle.sitting;
@@ -2159,14 +2213,11 @@ impl Game {
         put_i32(&mut out, deltas.len() as i32);
         for (id, record, species, location) in deltas {
             put_i16(&mut out, id);
-            let mut view = record.view(id, species, location, self.world_age, true);
+            let mut view = record.view_at(id, species, location, self.world_age, true, self.start);
             view.acceptance = self.receiver_acceptance(actor, id, record, staff);
             self.animal_detail_flags(&mut view, staff, husbandry);
             view.mother_online_id = self.animal_mother_online_id(record);
             view.eating = self.animals.nursing.get(&id).is_some_and(|visit| visit.eating);
-            if let Some(state) = record.lactation {
-                view.last_milk_millis = Self::calendar_ms_for_month(state.last, self.start_month);
-            }
             if matches!(location, Location::Ground) {
                 if let Some(idle) = self.animals.idle.get(&id) {
                     view.sitting = idle.sitting;
@@ -2518,6 +2569,8 @@ impl Game {
             .flat_map(|first| first..i32::MAX);
         let mut rows = BTreeMap::new();
         let mut replies = Vec::new();
+        let mut edits = Vec::new();
+        let mut drops = BTreeMap::<At, Vec<_>>::new();
         let mut all = self.animals.tracks.clone();
         let mut xp = 0.0;
         for track in &mut all {
@@ -2530,16 +2583,44 @@ impl Game {
             {
                 continue;
             }
-            if !track.revealed && (!new_search || skill < footstep.minimum_skill) {
+            let evidence = footstep.walking.item(track);
+            let minimum = evidence.map_or(footstep.minimum_skill, |e| e.minimum);
+            if !track.revealed && (!new_search || skill < minimum) {
                 continue;
             }
-            if !track.revealed && rng.below(footstep.discovery_odds(skill, range)) != 0 {
+            let odds = evidence.map_or_else(|| footstep.discovery_odds(skill, range),
+                |e| Footstep::odds(e.chance, skill, range));
+            if !track.revealed && rng.below(odds) != 0 {
                 if rng.below(10) == 0 {
-                    xp += track_experience(&mut rng, 2.0, 4.0);
+                    xp += animal_random_range(&mut rng, 2.0, 4.0);
                 }
                 continue;
             }
-            if !track.revealed {
+            if let Some(evidence) = evidence {
+                if !track.revealed {
+                    if self.site(track.at).is_none() {
+                        continue;
+                    }
+                    let Some(reg) = self.inventory.catalog().lookup(&evidence.item) else { continue };
+                    let id = self.inventory.allocate_container_id();
+                    track.revealed = true;
+                    track.item = Some(id);
+                    let mut bytes = vec![];
+                    track.encode(&mut bytes, self.start);
+                    let Some(item) = self.inventory.build_item(reg, id)
+                        .and_then(|item| item.with_animal_track(&bytes)) else { return };
+                    drops.entry(track.at).or_default().push(item);
+                    xp += animal_random_range(&mut rng, 7.0, 15.0);
+                } else {
+                    let (x, y, z) = track.at;
+                    let floor = ContainerId::Floor { x, y, z: z as i8, squares: vec![] };
+                    if !self.inventory.items_in(&floor).is_ok_and(|items| {
+                        items.iter().any(|i| Some(i.id()) == track.item)
+                    }) {
+                        continue;
+                    }
+                }
+            } else if !track.revealed {
                 let Some(sprite) = footstep
                     .sprites
                     .get(usize::from(track.direction))
@@ -2561,7 +2642,7 @@ impl Game {
                     let Some(id) = ids.next() else { break };
                     track.revealed = true;
                     let mut bytes = Vec::new();
-                    track.encode(&mut bytes, self.start_month);
+                    track.encode(&mut bytes, self.start);
                     square.push(Object {
                         id,
                         name: "IsoAnimalTrack".to_owned(),
@@ -2580,11 +2661,11 @@ impl Game {
                 if !placed {
                     continue;
                 }
-                xp += track_experience(&mut rng, 7.0, 15.0);
+                xp += animal_random_range(&mut rng, 7.0, 15.0);
             }
             replies.push(track.clone());
         }
-        if rows.is_empty() && xp == 0.0 {
+        if rows.is_empty() && drops.is_empty() && xp == 0.0 {
             self.send_track_replies(actor, replies);
             return;
         }
@@ -2599,8 +2680,19 @@ impl Game {
             };
             records.push(write);
         }
-        if self.commit_topologies(rows.into_iter().collect(), &[], records).is_err() {
+        let mut announcements = Vec::new();
+        for (pos, items) in drops {
+            let Some(site) = self.site(pos) else { return };
+            let count = site.sprites.len() + rows.get(&pos)
+                .map_or_else(|| self.objects_on_site(pos).len(), Vec::len);
+            let Ok(first) = self.append_topology_drops(pos, count, &items, &mut edits) else { return };
+            announcements.push((pos, first, items));
+        }
+        if self.commit_topologies(rows.into_iter().collect(), &edits, records).is_err() {
             return;
+        }
+        for (pos, first, items) in announcements {
+            self.tell_topology_drops(pos, first, items);
         }
         self.animals.tracks = all;
         self.send_track_replies(actor, replies);
@@ -2614,10 +2706,17 @@ impl Game {
     fn send_track_replies(&mut self, actor: i16, replies: Vec<Track>) {
         for track in replies {
             let mut reply = actor.to_be_bytes().to_vec();
-            track.encode(&mut reply, self.start_month);
+            track.encode(&mut reply, self.start);
+            if let Some(item) = track.item {
+                put_i32(&mut reply, item);
+            }
             // AnimalTracksPacket keeps the searcher's ID for nearby clients.
             for recipient in self.m8_recipients(track.at, 88.0) {
-                self.push(Target::Player(recipient), PacketType::AnimalTracks, reply.clone());
+                // The native OnAnimalTracks callback dereferences the searcher.
+                // Keep physical drops public even when their finder is invisible.
+                if recipient == actor || self.can_see_player(recipient, actor) {
+                    self.push(Target::Player(recipient), PacketType::AnimalTracks, reply.clone());
+                }
             }
         }
     }
@@ -2641,7 +2740,7 @@ impl Game {
     fn debug_animal_track(&mut self, track: &Track, added: bool) {
         let mut body = vec![u8::from(added)];
         if added {
-            track.encode(&mut body, self.start_month);
+            track.encode(&mut body, self.start);
         } else {
             put_i32(&mut body, track.at.0);
             put_i32(&mut body, track.at.1);
@@ -3027,15 +3126,13 @@ impl Game {
                     })
                 {
                     record.position = [next.0 as f32 + 0.5, next.1 as f32 + 0.5, next.2 as f32];
-                    if record.is_wild(&species) && !vermin::rat(&record.kind) && hash % 10 < u64::from(self.animals.rules.track_chance) {
-                        track = Some(Track {
-                            at: now_at,
-                            direction: record.direction,
-                            animal: record.migration().unwrap_or("deer").to_owned(),
-                            age,
-                            revealed: false,
-                            stock_direction: true,
-                        });
+                    if record.is_wild(&species) && !vermin::rat(&record.kind) {
+                        let group = record.migration().unwrap_or("deer");
+                        if let Some(def) = &self.animals.footstep {
+                            let mut roll = Rng::new(hash ^ self.zombie_seed ^ 0x747261636b);
+                            track = def.walking.roll(group, self.animals.rules.track_chance, &mut roll)
+                                .map(|kind| Track::moving(kind, group, now_at, record.direction, age, &mut roll));
+                        }
                     }
                 }
             }
@@ -3047,6 +3144,7 @@ impl Game {
                 self.hutch_exposure(&mut record, elapsed);
             }
             let mut trailer_edits = Vec::new();
+            let mut exposure = self.predator_hours(&mut record, &species, observed, age);
             if record.health > 0.0 {
                 let meals = if observed && matches!(record.place, Place::Trailer(_)) {
                     self.trailer_meals(&mut record, &species, speed, age, mother.is_some())
@@ -3054,9 +3152,20 @@ impl Game {
                     None
                 };
                 if let Some(edits) = meals {
+                    // Food and exposure were processed together hour by hour.
+                    exposure = 0;
                     trailer_edits = edits;
                 } else {
                     self.tick_animal_needs(&mut record, &species, observed, speed, age, idle.sitting);
+                }
+            }
+            if record.health > 0. && self.predator_strikes(&record, &species, age, exposure) {
+                if matches!(record.place, Place::Trailer(_)) {
+                    // Keep the resident and any consumed cargo in one transaction.
+                    record.health = 0.;
+                } else {
+                    let _ = self.commit_predator_death(id, record, age);
+                    continue;
                 }
             }
             if record.health > 0. && record.age_days(age) > record.age_days(record.updated) {
@@ -4493,7 +4602,7 @@ impl Game {
         }
         record.place = Place::Item(item_id);
         record.hutch_slot = None;
-        let view = record.view(id, species, Location::Carried, self.world_age, false);
+        let view = record.view_at(id, species, Location::Carried, self.world_age, false, self.start);
         let mut item = ItemRecord::fresh(registry, item_id).into_bytes();
         item.extend(view.save());
         let item = ItemRecord::from_bytes(item).map_err(|_| "animal item encoding failed")?;
@@ -4905,7 +5014,7 @@ impl Game {
             species,
             record.weight(species),
         ));
-        let view = record.view(id, species, Location::Ground, self.world_age, false);
+        let view = record.view_at(id, species, Location::Ground, self.world_age, false, self.start);
         let appearance = animal::corpse_appearance(
             &view,
             record.skin(species),
@@ -4956,7 +5065,7 @@ impl Game {
                     for &observer in &observers {
                         let record = &self.animals.records[&id];
                         let species = &self.animals.species[&record.kind];
-                        let mut view = record.view(id, species, Location::Carried, self.world_age, false);
+                        let mut view = record.view_at(id, species, Location::Carried, self.world_age, false, self.start);
                         let staff = self.has_capability(observer, "AnimalCheats");
                         let skill = self.bodies.get(&observer)
                             .map_or(0, |b| nec_proto::health::perk_level(b.condition.husbandry_xp, false));
@@ -5836,6 +5945,52 @@ mod tests {
         assert_eq!(game.streamed_recipients(at).collect::<Vec<_>>(), [2]);
     }
 
+    #[test]
+    fn animal_sandbox_edits_only_take_effect_after_commit_and_survive_reopen() {
+        let path = std::env::temp_dir().join(format!("animal-rules-{}.db", crate::server_nanos()));
+        let db = || Box::new(nec_persist::SqliteStore::open(&path).unwrap());
+        let (store, fail) = nec_game::fixtures::store_with_commit_failure_on(
+            db(), nec_persist::Key::Meta("m7:sandbox:v1".into()),
+        );
+        let mut game = hen_in_store(store);
+        game.setup_m7_options("", None, None).unwrap();
+        game.load_services().unwrap();
+        game.login_account(1, std::net::Ipv4Addr::LOCALHOST.into(), &nec_proto::Login {
+            username: "keeper".into(),
+            password: crate::game::services::FIXTURE_VERIFIER.into(),
+            client_version: "42.23.0".into(),
+            auth_type: 1,
+        }).unwrap();
+        game.mark_services_joined(1);
+        let mut packet = vec![];
+        nec_proto::connection::write_sandbox_options(&mut packet, &[
+            ("AnimalAgeModifier", "3"), ("AnimalTrackChance", "1"),
+            ("AnimalStatsModifier", "1"), ("AnimalMetaStatsModifier", "2"),
+            ("AnimalMatingSeason", "false"), ("AnimalSoundAttractZombies", "false"),
+            ("AnimalMetaPredator", "true"), ("AnimalPathChance", "6"),
+        ], "Apocalypse");
+        let params = |g: &Game| {
+            let r = &g.animals.rules;
+            (r.age_rate, r.track_chance, r.stats, r.meta_stats, r.tick_seasons, r.sound_attracts, r.meta_predator, r.path_chance)
+        };
+        let original = params(&game);
+        assert!(game.on_sandbox_options(1, &packet).is_none());
+        game.console_command("setrole keeper admin");
+        fail();
+        assert!(game.on_sandbox_options(1, &packet).is_none());
+        assert_eq!(params(&game), original);
+        game.on_sandbox_options(1, &packet).unwrap();
+        let expected = (5, 1, 4.0, 2.0, false, false, true, 6);
+        assert_eq!(params(&game), expected);
+        drop(game);
+        let mut reopened = hen_in_store(db());
+        reopened.setup_m7_options("", None, None).unwrap();
+        reopened.load_services().unwrap();
+        assert_eq!(params(&reopened), expected);
+        drop(reopened);
+        std::fs::remove_file(path).unwrap();
+    }
+
     pub(super) fn with_hen() -> Game {
         hen_in_store(Box::new(nec_persist::MemoryStore::new()))
     }
@@ -5958,6 +6113,7 @@ mod tests {
             domesticated: false,
             age_bonus: None,
             unloaded_hour: None,
+            pen_left_hour: None,
             shelter_unloaded_at: None,
             promoted: false,
             body_size: None,
@@ -7174,6 +7330,7 @@ mod tests {
             (4, 1, 5), (5, 2, 4), (6, 1, 5), (7, 2, 4),
         ] {
             let track = Track {
+                kind: TraceKind::Footstep, item: None,
                 at: (100, 200, 0), direction, animal: "deer".into(),
                 age: 12.5, revealed: true, stock_direction: true,
             };
@@ -7182,8 +7339,10 @@ mod tests {
             assert_eq!(sites.last(), Some(&(100 + dx, 200 + dy, 0)));
             assert_eq!(sites.len(), ((2 * dx + 1) * (2 * dy + 1)) as usize);
             let mut wire = Vec::new();
-            track.encode(&mut wire, 12);
-            assert_eq!(&wire[wire.len()-9..wire.len()-1], &Game::calendar_ms_for_month(12.5, 12).to_be_bytes());
+            let mut start = super::super::health::WorldStart::DEFAULT;
+            start.month = 12;
+            track.encode(&mut wire, start);
+            assert_eq!(&wire[wire.len()-9..wire.len()-1], &Game::calendar_ms_from(12.5, start).to_be_bytes());
         }
     }
 
@@ -7221,6 +7380,7 @@ mod tests {
         game.outbox.clear();
 
         let track = Track {
+            kind: TraceKind::Footstep, item: None,
             at,
             direction: 6,
             animal: "deer".into(),
@@ -7273,6 +7433,15 @@ mod tests {
         assert_eq!(game.outbox.len(), 2);
         assert!(game.outbox.iter().all(|m| m.kind == PacketType::AnimalTracks));
         assert_eq!(snapshot(&game), prints);
+        for (command, visible) in [("invisible -true", false), ("invisible -false", true)] {
+            game.staff_mode_command(Some(2), command).unwrap();
+            assert_eq!(game.can_see_player(1, 2), visible);
+            game.outbox.clear();
+            game.send_track_replies(2, vec![game.animals.tracks[0].clone()]);
+            assert_eq!(game.outbox.len(), if visible { 2 } else { 1 });
+            assert!(game.outbox.iter().any(|m| m.target == Target::Player(2)));
+            assert_eq!(game.outbox.iter().any(|m| m.target == Target::Player(1)), visible);
+        }
         game.outbox.clear();
         game.world_age += TRACK_LIFETIME - 0.01;
         game.expire_animal_tracks();

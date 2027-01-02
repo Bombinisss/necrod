@@ -250,6 +250,13 @@ mod tests {
             .windows(expected.len())
             .any(|row| row == expected));
         assert_eq!(view.last_milk_millis, Game::world_calendar_ms(12.));
+        let mut start = game.start;
+        start.month = 12;
+        let carried = ewe.view_at(1, &species, nec_proto::animal::Location::Carried, 20., false, start);
+        use chrono::TimeZone;
+        let stamp = chrono::Local.with_ymd_and_hms(1993, 12, 8, 19, 0, 0).latest().unwrap().timestamp_millis();
+        assert_eq!(carried.last_milk_millis, stamp);
+        assert!(carried.save().windows(8).any(|bytes| bytes == stamp.to_be_bytes()));
         let mut first = Vec::new();
         view.network(false, &mut first);
         ewe.milk = 0.75;

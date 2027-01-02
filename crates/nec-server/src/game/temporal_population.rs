@@ -705,8 +705,12 @@ impl Game {
             }
             if self.chunk_needs_zombies(wx, wy) {
                 if let Some(chunk) = map.chunk(wx, wy) {
-                    self.spawn_chunk_zombies(population, wx, wy, &chunk);
                     initialized += 1;
+                    if let Err(error) = self.prepare_trash_vermin(wx, wy, &chunk) {
+                        eprintln!("trash vermin ({wx},{wy}) pending: {error}");
+                        continue;
+                    }
+                    self.spawn_chunk_zombies(population, wx, wy, &chunk);
                 }
             }
         }

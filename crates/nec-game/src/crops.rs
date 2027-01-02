@@ -9,6 +9,7 @@ pub struct Crop {
     pub produce: String,
     pub seed_yield: String,
     pub grow_hours: f64,
+    pub rot_hours: Option<f64>,
     pub harvest: i32,
     pub harvest_level: Option<i32>,
     pub full_grown: i32,
@@ -19,6 +20,7 @@ pub struct Crop {
     pub seed_ratio: f32,
     pub extra_produce: Option<String>,
     pub immune: [bool; 4],
+    pub companion: [bool; 4],
     pub water: i32,
     pub water_max: Option<i32>,
     pub sprites: Vec<String>,
@@ -29,10 +31,15 @@ pub struct Crop {
     pub growing_months: Vec<i32>,
     pub best_months: Vec<i32>,
     pub risk_months: Vec<i32>,
+    pub bad_months: Vec<i32>,
+    pub bad_month_hardy_level: Option<i32>,
+    pub houseplant: bool,
     pub later_water: Option<i32>,
     pub later_water_max: Option<i32>,
     pub cold_hardy: bool,
     pub scythe_harvest: bool,
+    pub flower: bool,
+    pub low_harvest: bool,
 }
 
 fn blocks(text: &str, table: &str) -> Vec<(String, String)> {
@@ -129,6 +136,7 @@ pub fn load(media: &Path) -> HashMap<String, Crop> {
                     seed_items,
                     produce,
                     seed_yield,
+                    rot_hours: field("rotTime").parse().ok(),
                     grow_hours: field("timeToGrow")
                         .parse()
                         .unwrap_or(200.0_f64)
@@ -156,6 +164,9 @@ pub fn load(media: &Path) -> HashMap<String, Crop> {
                         .unwrap_or(0.5),
                     extra_produce: (!field("produceExtra").is_empty())
                         .then(|| string(field("produceExtra"))),
+                    companion: ["mildew", "aphids", "flies", "slugs"].map(|pest| {
+                        pest != "mildew" && field(&format!("{pest}Bane")) == "true"
+                    }),
                     immune: ["mildew", "aphids", "flies", "slugs"].map(|pest| {
                         field(&format!("{pest}Bane")) == "true"
                             || field(&format!("{pest}Proof")) == "true"
@@ -165,10 +176,15 @@ pub fn load(media: &Path) -> HashMap<String, Crop> {
                     growing_months: months("sowMonth"),
                     best_months: months("bestMonth"),
                     risk_months: months("riskMonth"),
+                    bad_months: months("badMonth"),
+                    bad_month_hardy_level: field("badMonthHardyLevel").parse().ok(),
+                    houseplant: field("isHouseplant") == "true",
                     later_water: field("waterLvl").parse().ok(),
                     later_water_max: field("waterLvlMax").parse().ok(),
                     cold_hardy: field("coldHardy") == "true",
                     scythe_harvest: field("scytheHarvest") == "true",
+                    flower: field("isFlower") == "true",
+                    low_harvest: matches!(string(field("harvestPosition")).as_str(), "" | "Low"),
                     ..Crop::default()
                 },
             );
@@ -215,6 +231,7 @@ mod tests {
         let crops = load(&media);
         let broccoli = &crops["Broccoli"];
         assert_eq!(broccoli.grow_hours, 292.0);
+        assert_eq!(broccoli.rot_hours, Some(248.));
         assert_eq!(broccoli.seed_items, ["Base.BroccoliSeed"]);
         assert_eq!(broccoli.sprites.len(), 8);
         let carrots = &crops["Carrots"];

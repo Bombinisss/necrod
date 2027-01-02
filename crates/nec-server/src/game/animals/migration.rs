@@ -1,11 +1,14 @@
 //! Authored Animal zones are migration paths, separate from Ranch designations.
 use super::{animal_chunk_at, ranch, Game, HashMap, Key, Record, Rng, StoreWrite};
 use std::path::Path;
+pub(super) mod generated;
 
 #[derive(Clone, Debug)]
 pub(super) struct Group {
     key: String,
     center: [f32; 2],
+    center_t: f32,
+    points: Vec<[f32; 2]>,
     definition: Definition,
     seed: u64,
 }
@@ -85,14 +88,22 @@ fn definitions(source: &str) -> HashMap<String, Definition> {
 // AnimalZone.getPointOnPolyline samples by arc length, with tile-center
 // coordinates. A polygon closes only if the authored vertices repeat.
 fn point(vertices: &[[f32; 2]], t: f32) -> Option<[f32; 2]> {
+    sample(vertices, t).map(|(pos, _)| pos)
+}
+
+fn sample(vertices: &[[f32; 2]], t: f32) -> Option<([f32; 2], u8)> {
     let length = |pair: &[[f32; 2]]| (pair[1][0] - pair[0][0]).hypot(pair[1][1] - pair[0][1]);
     let mut remaining = vertices.windows(2).map(length).sum::<f32>() * t.clamp(0., 1.);
     for pair in vertices.windows(2) {
         let segment = length(pair);
         if segment > 0. && remaining <= segment {
-            return Some(std::array::from_fn(|i| {
+            let position = std::array::from_fn(|i| {
                 pair[0][i] + 0.5 + (pair[1][i] - pair[0][i]) * remaining / segment
-            }));
+            });
+            // IsoDirections uses N, NW, W, SW, S, SE, E, NE.
+            let angle = (pair[0][0] - pair[1][0]).atan2(pair[0][1] - pair[1][1]);
+            let direction = ((angle / std::f32::consts::FRAC_PI_4).round() as i32).rem_euclid(8);
+            return Some((position, direction as u8));
         }
         remaining -= segment;
     }
@@ -145,8 +156,11 @@ fn routes(source: &str, map: &str, seed: u64, defs: &HashMap<String, Definition>
             };
             let key = format!("m8:migration:{group}:{hash:016x}");
             let mut rng = Rng::new(seed ^ hash);
-            let center = point(&points, rng.below(1 << 24) as f32 / 16777216.)?;
+            let center_t = rng.below(1 << 24) as f32 / 16777216.;
+            let center = point(&points, center_t)?;
             Some(Group {
+                center_t,
+                points,
                 key,
                 center,
                 definition,
@@ -156,19 +170,22 @@ fn routes(source: &str, map: &str, seed: u64, defs: &HashMap<String, Definition>
         .collect()
 }
 
-pub(super) fn load(media: &Path, maps: &str, seed: u64) -> HashMap<(i32, i32), Vec<Group>> {
+type Groups = HashMap<(i32, i32), Vec<Group>>;
+pub(super) fn load(media: &Path, maps: &str, seed: u64, terrain: &str) -> std::io::Result<(Groups, generated::Generator)> {
     let mut result = HashMap::new();
     let Ok(data) = std::fs::read_to_string(
         media.join("lua/shared/Definitions/animal/MigrationGroupDefinitions.lua"),
     ) else {
-        return result;
+        return Ok((result, Default::default()));
     };
     let defs = definitions(&data);
+    let mut generator = generated::Generator::load(media, terrain, &defs)?;
     for map in maps.split(';').map(str::trim) {
         let Ok(data) = std::fs::read_to_string(media.join("maps").join(map).join("objects.lua"))
         else {
             continue;
         };
+        generator.exclude_authored(&data);
         for g in routes(&data, map, seed, &defs) {
             let [x, y] = g.center;
             result
@@ -177,7 +194,7 @@ pub(super) fn load(media: &Path, maps: &str, seed: u64) -> HashMap<(i32, i32), V
                 .push(g);
         }
     }
-    result
+    Ok((result, generator))
 }
 
 impl Record {
@@ -197,6 +214,40 @@ impl Record {
 }
 
 impl Group {
+    fn initial_tracks(&self, level: u8, age: f64) -> Vec<super::Track> {
+        use super::{TraceKind, Track};
+        let group = self.key.split(':').nth(2).unwrap_or_default();
+        if !matches!(group, "deer" | "rabbit") {
+            return vec![];
+        }
+        let mut rng = Rng::new(self.seed ^ 0x747261636b);
+        let count = match level {
+            2 => rng.below(2),
+            3 => 2 + rng.below(2),
+            4 => 2 + rng.below(5),
+            5 => 4 + rng.below(6),
+            6 => 6 + rng.below(6),
+            _ => return vec![],
+        };
+        // A VirtualAnimal chooses a single travel direction for the whole route.
+        let reverse = if self.seed & 1 == 0 { 4 } else { 0 };
+        let direction = |t| (sample(&self.points, t).map_or(0, |(_, dir)| dir) + reverse) % 8;
+        let mut result = vec![];
+        for _ in 0..count {
+            let kind = [TraceKind::Dung, TraceKind::Twigs, TraceKind::Footstep][rng.below(3) as usize];
+            let t = rng.below(1 << 24) as f32 / 16777216.;
+            let Some([x, y]) = point(&self.points, t) else { continue };
+            result.push(Track {
+                kind, animal: group.into(), at: (x.floor() as i32, y.floor() as i32, 0),
+                age: age - 1.0 - f64::from(rng.below(4)), direction: direction(t),
+                item: None, revealed: false, stock_direction: true,
+            });
+        }
+        let at = (self.center[0].floor() as i32, self.center[1].floor() as i32, 0);
+        result.push(Track::moving(TraceKind::Footstep, group, at, direction(self.center_t), age, &mut rng));
+        result
+    }
+
     pub(super) fn populate(&self, game: &mut Game) -> Result<(), &'static str> {
         if game.inventory.store().meta(&self.key).is_some() {
             return Ok(());
@@ -266,10 +317,29 @@ impl Group {
         }
         let mut writes = vec![StoreWrite::put(Key::Meta(self.key.clone()), vec![1])];
         let staged = ranch::stage_founders(game, flock, &mut rng, &mut writes)?;
+        let added = self.initial_tracks(game.animals.rules.track_chance, game.world_age);
+        let mut tracks = game.animals.tracks.clone();
+        let mut removed = Vec::new();
+        if !added.is_empty() {
+            tracks.extend_from_slice(&added);
+            tracks.sort_by(|a, b| a.age.total_cmp(&b.age));
+            removed.extend(tracks.drain(..tracks.len().saturating_sub(2000)));
+            let bytes = serde_json::to_vec(&tracks).map_err(|_| "invalid migration tracks")?;
+            writes.push(StoreWrite::put(Key::Meta(super::TRACK.to_owned()), bytes));
+        }
         game.inventory
             .apply_item_edits(&[], writes)
             .map_err(|_| "migration save failed")?;
         ranch::install_founders(game, staged);
+        if !added.is_empty() {
+            game.animals.tracks = tracks;
+            for old in &removed {
+                game.debug_animal_track(old, false);
+            }
+            for new in &added {
+                game.debug_animal_track(new, true);
+            }
+        }
         Ok(())
     }
 }
@@ -280,7 +350,8 @@ mod tests {
     #[test]
     fn animal_geometry_uses_segment_length_and_filters_nonspawning_paths() {
         let points = [[0., 0.], [3., 0.], [3., 9.]];
-        assert_eq!(point(&points, 0.5), Some([3.5, 3.5]));
+        assert_eq!(sample(&points, 0.5), Some(([3.5, 3.5], 4)));
+        assert_eq!(sample(&points, 0.), Some(([0.5, 0.5], 6)));
         assert_eq!(point(&points, 1.), Some([3.5, 9.5]));
         assert_eq!(point(&[[9., 9.], [9., 9.]], 0.5), None);
         let media = nec_game::find_media_dir().unwrap();
@@ -290,7 +361,21 @@ mod tests {
         .unwrap();
         let defs = definitions(&data);
         let row="\n  { name = \"\", type = \"Animal\", z = 0, geometry = \"polygon\", points = { 0, 0, 3, 0, 3, 9 }, properties = { AnimalType = \"large\", Action = \"Follow\" } },";
-        assert_eq!(routes(row, "test", 1, &defs).len(), 1);
+        let groups = routes(row, "test", 1, &defs);
+        assert_eq!(groups.len(), 1);
+        let mut group = groups[0].clone();
+        for seed in 1..=512 {
+            group.seed = seed;
+            for (level, min, max) in [(1,0,0), (2,1,2), (3,3,4), (4,3,7), (5,5,10), (6,7,12)] {
+                let tracks = group.initial_tracks(level, 12.);
+                assert!((min..=max).contains(&tracks.len()));
+                if let Some((latest, older)) = tracks.split_last() {
+                    assert_eq!(latest.kind, super::super::TraceKind::Footstep);
+                    assert_eq!(latest.age, 12.);
+                    assert!(older.iter().all(|t| (8.0..=11.0).contains(&t.age)));
+                }
+            }
+        }
         for skip in [
             row.replace("Animal\"", "Ranch\""),
             row.replace("Follow", "Sleep"),
@@ -335,6 +420,7 @@ mod tests {
             .populate(&mut game)
             .is_err());
         assert!(game.animals.records.is_empty());
+        assert!(game.animals.tracks.is_empty());
         for (chunk, rows) in groups {
             for group in rows {
                 let d = &group.definition;
@@ -380,6 +466,9 @@ mod tests {
                 .collect::<HashMap<_, _>>()
         };
         let original = identities(&game);
+        let evidence = serde_json::to_vec(&game.animals.tracks).unwrap();
+        assert!(!game.animals.tracks.is_empty());
+        assert!(game.animals.tracks.windows(2).all(|p| p[0].age <= p[1].age));
         drop(game);
         let store = Box::new(nec_persist::SqliteStore::open(&path).unwrap());
         let mut reopened = Game::new(data.inventory(store, 41));
@@ -399,6 +488,7 @@ mod tests {
             group.populate(&mut reopened).unwrap();
         }
         assert_eq!(identities(&reopened), original);
+        assert_eq!(serde_json::to_vec(&reopened.animals.tracks).unwrap(), evidence);
         drop(reopened);
         std::fs::remove_file(path).unwrap();
     }

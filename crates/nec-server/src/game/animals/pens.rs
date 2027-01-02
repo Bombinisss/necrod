@@ -430,6 +430,41 @@ mod tests {
         data
     }
     #[test]
+    fn pen_predators_replay_whole_hours_once_on_return_and_leave_a_ground_carcass() {
+        use super::super::{tests::with_hen, Place, Record};
+        let mut game = with_hen();
+        let hen = game.animals.species["hen"].clone();
+        let mut bird = game.animals.records[&1].clone();
+        bird.updated = 7.5;
+        assert_eq!(game.predator_hours(&mut bird, &hen, false, 8.), 0);
+        assert!(bird.pen_left_hour.is_none());
+        let (key, zone) = Pen::parse(&pen(1., 9, 9)).unwrap();
+        game.animals.pens.insert(key, zone.unwrap());
+        assert_eq!(game.predator_hours(&mut bird, &hen, false, 8.), 0);
+        bird.updated = 20.;
+        assert_eq!(game.predator_hours(&mut bird, &hen, false, 30.), 0);
+        let mut loaded: Record = serde_json::from_slice(&serde_json::to_vec(&bird).unwrap()).unwrap();
+        assert_eq!(game.predator_hours(&mut loaded, &hen, true, 55.25), 48);
+        assert_eq!(game.predator_hours(&mut loaded, &hen, true, 56.), 0);
+        game.animals.rules.meta_predator = true;
+        game.zombie_seed = (0..1000).find(|&seed| {
+            game.zombie_seed = seed;
+            game.predator_strikes(&loaded, &hen, 55.25, 48)
+        }).unwrap();
+        game.world_age = 55.25;
+        game.commit_animal(1, bird, &[], vec![]).unwrap();
+        game.animals.known.entry(1).or_default().insert(1);
+        game.advance_herd(super::super::AnimalPass {
+            now: 1000, age: game.world_age, speed: game.animal_speed(), attempted: Default::default(),
+            remaining: vec![(1, game.animals.records[&1].clone())].into_iter(),
+            released: Default::default(), encounters: vec![], nursing: vec![],
+        });
+        assert_eq!(game.animals.records[&1].place, Place::Dead);
+        assert_eq!(game.inventory.corpses_on(10, 10, 0), 1);
+        assert_eq!(game.floor_blood_splats(1, 1).len(), 20);
+    }
+
+    #[test]
     fn rabbit_dung_uses_daily_rolls_size_and_connected_pen_density() {
         use super::super::{Record, Place, populate_species};
         let media = nec_game::find_media_dir().unwrap();

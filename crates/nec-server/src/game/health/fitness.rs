@@ -165,7 +165,7 @@ impl Game {
             &mut body,
             job.index,
             load,
-            Self::world_calendar_ms(self.world_age),
+            self.calendar_ms(self.world_age),
             &self.experience,
         );
         let write = self

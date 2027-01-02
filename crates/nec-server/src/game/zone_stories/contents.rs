@@ -31,9 +31,8 @@ impl Plan<'_> {
         bag.contents.explored = true;
         for _ in 0..self.n(min, end) {
             let kind = self.pick(pool);
-            if !game.inventory.story_item_allowed(&game.sandbox, kind) {
-                continue;
-            }
+            // The zone scripts use ItemContainer.AddItem directly. Only the
+            // outer placement and subsequent random fill consult loot settings.
             let Some(reg) = game.inventory.catalog().lookup(kind) else {
                 continue;
             };

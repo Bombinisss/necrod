@@ -117,14 +117,14 @@ impl Game {
                 pests: [0.0; 4],
                 last_water: self.world_age.floor(),
                 next_grow: self.world_age.floor()
-                    + (growth_interval(def, self.farming.rules) + f64::from(rng.below(25)) - 12.0)
-                        .max(1.0),
+                    + growth_delay(growth_interval(def, self.farming.rules), rng.below(25)),
                 last_update: self.world_age,
                 moisture_tick: Some(moisture_tick(self.world_age)),
                 exterior: site.room.is_none(),
                 weeds: false,
                 owner: -1,
                 owner_profile: None,
+                seed_slot: None,
                 harvest_cycle: 0,
                 harvested: false,
                 destroyed: false,

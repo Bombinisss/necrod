@@ -853,23 +853,29 @@ impl Plan<'_> {
                 let index = self.out.edits.len();
                 self.pile_item(game, self.origin, "Base.Bag_PicnicBasket");
                 let ring = "Base.Ring_Left_RingFinger_GoldDiamond";
-                if game.inventory.story_item_allowed(&game.sandbox, ring) {
-                    if let (Some(basket), Some(reg)) = (
-                        self.out
-                            .edits
-                            .get_mut(index)
-                            .and_then(|e| e.insert.as_mut()),
-                        game.inventory.catalog().lookup(ring),
-                    ) {
-                        let id = game.inventory.allocate_container_id();
-                        if let (Some(mut bag), Some(item)) =
-                            (basket.bag(), game.inventory.build_table_item(reg, id))
-                        {
-                            bag.contents.items.push(item);
-                            bag.contents.explored = true;
-                            if let Some(updated) = basket.with_bag(&bag) {
-                                *basket = updated;
+                if let (Some(basket), Some(reg)) = (
+                    self.out
+                        .edits
+                        .get_mut(index)
+                        .and_then(|e| e.insert.as_mut()),
+                    game.inventory.catalog().lookup(ring),
+                ) {
+                    let id = game.inventory.allocate_container_id();
+                    if let (Some(mut bag), Some(item)) =
+                        (basket.bag(), game.inventory.build_table_item(reg, id))
+                    {
+                        // TragicPicnic explicitly rolls the basket again, then
+                        // adds the ring directly, outside the loot modifier.
+                        use nec_game::inventory::SceneBag;
+                        if let Some(fill) = self.out.bag_fills.get_mut(&basket.id()) {
+                            if let SceneBag::Ground(pos) = *fill {
+                                *fill = SceneBag::DoubleThenAppend(pos);
                             }
+                        }
+                        bag.contents.items.push(item);
+                        bag.contents.explored = true;
+                        if let Some(updated) = basket.with_bag(&bag) {
+                            *basket = updated;
                         }
                     }
                 }

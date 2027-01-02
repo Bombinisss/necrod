@@ -37,6 +37,38 @@ pub(in crate::game) struct Job {
 }
 
 impl Game {
+    // ISFarmingMenu.canDigHereSquare uses isFree(false) and the same
+    // first matching ground material as ISShovelGroundCursor.
+    pub(in crate::game) fn plowable_ground(
+        &self,
+        at: At,
+        site: &nec_world::ChunkSquare,
+        allow_other_levels: bool,
+    ) -> bool {
+        if at.2 != 0 && !allow_other_levels {
+            return false;
+        }
+        let Some(map) = self.map.as_ref() else { return false };
+        let tiles = map.tiles();
+        let objects = self.object_rows(at);
+        if objects.iter().any(|o| matches!(o.form, Form::Grave(_))) {
+            return false;
+        }
+        let shovelled = self.topology.floors.get(&at).is_some_and(Floor::shovelled);
+        let mut ground = None;
+        let (mut floor, mut blocked, mut stairs) = (false, false, false);
+        for id in site.sprites.iter().copied().chain(objects.iter().map(Object::visible_sprite)) {
+            let is_floor = tiles.is_floor(id);
+            floor |= is_floor;
+            blocked |= tiles.blocks_foot_traffic(id) || tiles.is_solid_trans(id);
+            stairs |= tiles.is_stair(id);
+            if ground.is_none() && !(shovelled && is_floor) {
+                ground = tiles.sheet_of(id).and_then(|(sheet, n)| bag_for(sheet, n));
+            }
+        }
+        (stairs || floor && !blocked) && ground == Some("Base.Dirtbag")
+    }
+
     pub(in crate::game) fn prepare_soil(
         &mut self,
         actor: i16,
@@ -446,6 +478,23 @@ mod tests {
         assert_eq!(job.duration, 2000);
         let before = game.inventory.items_in(&root).unwrap();
         let initial = game.site(at).unwrap();
+        assert!(!game.plowable_ground(at, &initial, true)); // sand
+        let mut dirt = initial.clone();
+        let tiles = data.world.tiles();
+        dirt.sprites = vec![tiles.sprite_id(BARE).unwrap()];
+        dirt.room = Some("greenhouse".into());
+        assert!(game.plowable_ground(at, &dirt, false));
+        for z in [-1, 1] {
+            let upper = (at.0, at.1, z);
+            dirt.z = z;
+            assert!(!game.plowable_ground(upper, &dirt, false));
+            assert!(game.plowable_ground(upper, &dirt, true));
+        }
+        for name in ["blends_natural_01_96", "floors_exterior_natural_01_13"] {
+            dirt.sprites.insert(0, tiles.sprite_id(name).unwrap());
+            assert!(!game.plowable_ground(at, &dirt, true));
+            dirt.sprites.remove(0);
+        }
         let denied = game.prepare_soil(4, &chum).unwrap();
         assert_eq!(denied.duration, 4000);
         assert!(game.finish_soil(4, denied).is_err());
@@ -459,6 +508,7 @@ mod tests {
         assert_eq!(game.site(at).unwrap(), initial);
         assert!(game.outbox.is_empty());
         game.finish_soil(4, job.clone()).unwrap();
+        assert!(!game.plowable_ground(at, &game.site(at).unwrap(), true));
         assert!(game.finish_soil(4, job).is_err());
         let filled = game.hands[&4].1;
         assert_ne!(filled, sack);

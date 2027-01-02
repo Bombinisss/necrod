@@ -401,16 +401,24 @@ impl Game {
         self.services.tickets = load(store, admin::TICKETS_KEY)?.unwrap_or_default();
         if let Some((sandbox, wire)) = sandbox {
             self.apply_vehicle_options(&wire);
+            self.apply_farm_options(&wire);
+            self.apply_animal_options(&wire);
             self.services.sandbox_wire = Some(wire);
             self.set_sandbox(sandbox);
         }
+        let mut writes = Vec::new();
+        let erosion = self.restore_erosion_clock(&mut writes)?;
         self.inventory
-            .save_food_storage_settings(&self.sandbox, Vec::new())
+            .save_food_storage_settings(&self.sandbox, writes)
             .map_err(|error| {
                 io::Error::other(format!(
                     "could not restore food storage settings: {error:?}"
                 ))
             })?;
+        self.erosion_clock = Some(erosion);
+        if let Some(map) = &self.map {
+            map.set_growth_tick(self.erosion_time()[2]);
+        }
         if let Some(value) = self
             .services
             .sandbox_wire

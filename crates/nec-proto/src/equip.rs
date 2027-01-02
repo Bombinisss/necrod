@@ -131,6 +131,7 @@ pub struct HotbarFields<'a> {
     pub container: ContainerId,
     pub item: i32,
     pub condition: i32,
+    pub head_condition: i32,
     pub attachment: ItemAttachment,
     pub remote_control_id: i32,
     pub custom_name: Option<String>,
@@ -149,7 +150,7 @@ impl<'a> HotbarFields<'a> {
         let container = ContainerId::read(&mut reader)?;
         let item = reader.i32()?;
         let condition = reader.i32()?;
-        reader.i32()?; // head condition
+        let head_condition = reader.i32()?;
         let remote_control_id = reader.i32()?;
         reader.take(3 * 4)?; // uses, ammo, repairs
         reader.bool()?; // tainted water
@@ -174,6 +175,7 @@ impl<'a> HotbarFields<'a> {
             container,
             item,
             condition,
+            head_condition,
             attachment,
             remote_control_id,
             custom_name,

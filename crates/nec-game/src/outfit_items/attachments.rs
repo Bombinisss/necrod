@@ -1,7 +1,7 @@
 use super::{weighted_pick, OutfitAppearance, OutfitAttachment, OutfitItems, OutfitRng};
 use crate::inventory::ItemCatalog;
 use crate::lua_table::{table_after, Table, Value};
-use nec_proto::join::GameClock;
+use crate::inventory::Inventory;
 use std::collections::{BTreeMap, HashMap};
 
 const PREFIX: &str = "AttachedWeaponDefinitions.";
@@ -101,17 +101,26 @@ impl Definitions {
 }
 
 impl Attachment {
-    fn applies_to(&self, outfit: &str) -> bool {
-        self.day_survived <= GameClock::START.nights_survived
-            && (self.outfits.is_empty() || self.outfits.iter().any(|name| name == outfit))
+    fn applies_to(&self, outfit: &str, age_days: f32) -> bool {
+        if self.day_survived > 0 {
+            age_days > self.day_survived as f32
+        } else {
+            self.outfits.is_empty() || self.outfits.iter().any(|name| name == outfit)
+        }
     }
+}
+
+pub(super) struct Rules<'a> {
+    pub chance: u8,
+    pub age_days: f32,
+    pub filter: Option<&'a Inventory>,
 }
 
 impl OutfitItems {
     pub(super) fn roll_attachments(
         &self,
         outfit: &str,
-        global_chance: u8,
+        rules: Rules<'_>,
         catalog: &ItemCatalog,
         appearance: &mut OutfitAppearance,
         rng: &mut OutfitRng,
@@ -128,31 +137,32 @@ impl OutfitItems {
                     candidates
                         .iter()
                         .enumerate()
-                        .filter(|(_, entry)| entry.applies_to(outfit))
+                        .filter(|(_, entry)| entry.applies_to(outfit, rules.age_days))
                         .map(|(index, entry)| (index, entry.chance)),
                     rng,
                 ) else {
                     break;
                 };
                 let definition = candidates.remove(index);
-                self.add_attachment(definition, catalog, appearance, rng);
+                self.add_attachment(definition, catalog, rules.filter, appearance, rng);
                 selected += 1;
             }
-            if !appearance.attachments.is_empty() {
+            // A filtered custom selection still spends its roll.
+            if selected > 0 {
                 return;
             }
         }
-        if rng.below(100) >= usize::from(global_chance) {
+        if rng.below(100) >= usize::from(rules.chance) {
             return;
         }
         let candidates = self
             .attachments
             .global
             .values()
-            .filter(|entry| entry.applies_to(outfit));
+            .filter(|entry| entry.applies_to(outfit, rules.age_days));
         if let Some(definition) = weighted_pick(candidates.map(|entry| (entry, entry.chance)), rng)
         {
-            self.add_attachment(definition, catalog, appearance, rng);
+            self.add_attachment(definition, catalog, rules.filter, appearance, rng);
         }
     }
 
@@ -160,6 +170,7 @@ impl OutfitItems {
         &self,
         definition: &Attachment,
         catalog: &ItemCatalog,
+        filter: Option<&Inventory>,
         appearance: &mut OutfitAppearance,
         rng: &mut OutfitRng,
     ) {
@@ -167,6 +178,9 @@ impl OutfitItems {
             return;
         };
         let full_type = &definition.weapons[weapon];
+        if filter.is_some_and(|inventory| !inventory.zombie_attachment_allowed(full_type)) {
+            return;
+        }
         let Some(info) = catalog.lookup(full_type).and_then(|id| catalog.info(id)) else {
             return;
         };
@@ -204,6 +218,59 @@ impl OutfitItems {
             })
         {
             appearance.garments.extend(self.roll_asset(stem, 1.0, rng));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{loot::Rng, population::Sandbox};
+
+    #[test]
+    fn positive_day_gate_precedes_outfit_and_requires_strictly_greater_age() {
+        let mut def = Attachment {
+            chance: 1,
+            day_survived: 30,
+            outfits: vec!["Police".into()],
+            weapons: vec![],
+            locations: vec![],
+            ensure_item: None,
+        };
+        assert!(!def.applies_to("Police", 30.));
+        assert!(def.applies_to("Generic01", 30.01));
+        def.day_survived = 0;
+        assert!(def.applies_to("Police", 0.));
+        assert!(!def.applies_to("Generic01", 31.));
+    }
+
+    #[test]
+    fn zombie_loot_filter_skips_the_selected_attachment_and_its_corpse_link() {
+        let media = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets");
+        let data = crate::GameData::load(&media, "Muldraugh, KY").unwrap();
+        let mut inventory = data.inventory(Box::new(nec_persist::MemoryStore::new()), 43);
+        let id = inventory.catalog().lookup("Base.Machete").unwrap();
+        for (remove, list, rate, allowed) in [
+            (false, "Base.Machete", 0, true),
+            (true, "Base.Machete", 1, false),
+            (true, "Base.Fork, Machete", 1, false),
+            (true, "Base.Fork", 0, false),
+            (true, "Base.Fork", 1, true),
+        ] {
+            let sandbox = Sandbox::parse(&format!(
+                "RemoveZombieLoot = {remove},\nLootItemRemovalList = \"{list}\",\nFarmingLootNew = {rate},\nZombieLore = {{ ChanceOfAttachedWeapon = 100, }},"
+            ));
+            assert_eq!(sandbox.remove_zombie_loot, remove);
+            assert_eq!(sandbox.chance_of_attached_weapon, 100);
+            inventory.configure_loot(&sandbox, true);
+            let look = data.outfit_items.live_appearance(
+                ("HockeyPsycho", false, 1_195_591_200),
+                &inventory, &sandbox, 0., &mut Rng::new(1),
+            );
+            assert_eq!(look.attachments.len(), usize::from(allowed), "{remove} {list} {rate}");
+            let corpse = inventory.dress_outfit(look.garments, look.attachments);
+            assert_eq!(corpse.attached.len(), usize::from(allowed));
+            assert_eq!(corpse.container.items.iter().any(|item| item.registry_id() == id), allowed);
         }
     }
 }

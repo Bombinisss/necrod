@@ -1117,7 +1117,7 @@ impl Game {
                         next
                     }
                 };
-                let flame = camp.flame_body(id, Self::world_calendar_ms(self.world_age));
+                let flame = camp.flame_body(id, self.calendar_ms(self.world_age));
                 camp.flame = Some(id);
                 if flame_offset.is_none() {
                     camp.flame_started = Some(self.world_age);

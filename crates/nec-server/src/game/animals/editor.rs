@@ -1303,8 +1303,13 @@ impl Game {
             let _ = self.commit_animal_body(id, animal, -1, None, vec![]);
             return;
         }
+        if self.predator_strikes(&animal, species, now, 24) {
+            let _ = self.commit_predator_death(id, animal, now);
+            return;
+        }
         animal.updated = now;
         animal.unloaded_hour = None;
+        animal.pen_left_hour = None;
         let boundary = growth_day(now, animal.born);
         animal.eggs = 0;
         animal.egg_day = Some(boundary);

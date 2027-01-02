@@ -204,6 +204,25 @@ impl Game {
         breed: &str,
         rng: &mut Rng,
     ) -> Result<(i16, Record, super::Species, BTreeMap<String, f32>), &'static str> {
+        let id = self
+            .animals
+            .next
+            .checked_add(1)
+            .ok_or("animal IDs exhausted")?;
+        let (record, species, parameters) = self.random_animal_record(id, at, kind, breed, rng)?;
+        Ok((id, record, species, parameters))
+    }
+
+    // A chunk can create several animals in one ordered transaction. The
+    // caller reserves consecutive IDs without advancing the live cursor.
+    pub(super) fn random_animal_record(
+        &self,
+        id: i16,
+        at: At,
+        kind: &str,
+        breed: &str,
+        rng: &mut Rng,
+    ) -> Result<(Record, super::Species, BTreeMap<String, f32>), &'static str> {
         let species = self
             .animals
             .species
@@ -214,11 +233,6 @@ impl Game {
             .trapping
             .as_ref()
             .ok_or("missing caught animal life history")?;
-        let id = self
-            .animals
-            .next
-            .checked_add(1)
-            .ok_or("animal IDs exhausted")?;
         let genome = data
             .gene_rosters
             .get(breed)
@@ -254,7 +268,7 @@ impl Game {
             size: grown(data.size, "maxsize"),
         });
         record.genome = genome;
-        Ok((id, record, species, parameters))
+        Ok((record, species, parameters))
     }
 
     pub(in crate::game) fn stage_caught_animal(
@@ -329,7 +343,7 @@ impl Game {
             let mut carcass = butchery::Carcass::new(id, container, self.world_age, &species, record.weight(&species));
             carcass.inventory = Some(inventory.encode());
             record.carcass = Some(carcass);
-            let view = record.view(id, &species, Location::Ground, self.world_age, false);
+            let view = record.view_at(id, &species, Location::Ground, self.world_age, false, self.start);
             let fields = record.butchery_data(&species, self.world_age);
             let skin = data.skins.get(breed).unwrap_or(&species.texture);
             let appearance = animal::corpse_appearance(

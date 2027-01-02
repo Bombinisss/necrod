@@ -685,10 +685,12 @@ impl Game {
             return None;
         }
         let saved = sandbox_snapshot(&options, &preset);
-        let writes = vec![nec_persist::StoreWrite::put(
+        let mut writes = vec![nec_persist::StoreWrite::put(
             nec_persist::Key::Meta("m7:sandbox:v1".into()),
             saved.clone(),
         )];
+        let erosion = self.prepare_erosion_edit(&merged, &mut writes).ok()?;
+        let pumps = self.stage_sandbox_pumps(&merged, &mut writes);
         let previous = self.generator_rules();
         let mut power_rules = merged.generator;
         if !self.topology.generator_sites.is_empty() {
@@ -699,7 +701,6 @@ impl Game {
             || self.sandbox.pump.electricity_shut != merged.pump.electricity_shut
             || self.sandbox.time_since_apocalypse != merged.time_since_apocalypse
         {
-            let mut writes = writes;
             super::super::generators::ensure_clock_write(self, &mut writes);
             let coverage = super::super::generators::generator_coverage(
                 power_rules,
@@ -733,7 +734,9 @@ impl Game {
         {
             self.configure_fish_abundance(value);
         }
-        self.apply_vehicle_options(&options);
+        self.edit_vehicle_options(&options);
+        self.apply_farm_options(&options);
+        self.apply_animal_options(&options);
         self.experience.apply_sandbox_options(&options);
         self.retain_population_config();
         self.services.sandbox_preset = preset;
@@ -744,7 +747,10 @@ impl Game {
             self.topology.retry_generator_range = false;
         }
         // Stock applies the temperature setting when ErosionSeason is initialized.
+        self.erosion_clock = erosion;
         self.apply_sandbox(merged, false);
+        // Seed the object fields while the client still sees the override.
+        self.publish_sandbox_pumps(pumps);
         self.push(Target::Near, PacketType::SandboxOptions, body);
         Some(())
     }

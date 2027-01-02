@@ -682,7 +682,7 @@ impl Game {
         }
         let (container, death) = (c.container, c.death_age);
         let Some(species) = self.animals.species.get(&record.kind) else { return };
-        let view = record.view(id, species, animal::Location::Ground, death, false);
+        let view = record.view_at(id, species, animal::Location::Ground, death, false, self.start);
         let appearance = animal::corpse_appearance(
             &view, record.skin(species), record.corpse_textures(species), body,
             container, death as f32, baseline, &record.butchery_data(species, self.world_age),
@@ -843,7 +843,7 @@ impl Game {
         let name = self.animals.display_names.get("IGUI_Item_AnimalCorpse")
             .map_or_else(|| format!("Animal carcass ({label})"), |template| template.replace("%1", &label));
         let weight = record
-            .view(id, species, animal::Location::Ground, self.world_age, false)
+            .view_at(id, species, animal::Location::Ground, self.world_age, false, self.start)
             .weight;
         let registry = self
             .inventory
@@ -1051,7 +1051,7 @@ impl Game {
             .inventory
             .corpse_at(at.0, at.1, at.2, identity)
             .ok_or("missing ground inventory")?;
-        let view = record.view(id, species, animal::Location::Ground, age, false);
+        let view = record.view_at(id, species, animal::Location::Ground, age, false, self.start);
         let data = record.butchery_data(species, self.world_age);
         let appearance = animal::corpse_appearance(
             &view,
@@ -1125,7 +1125,7 @@ impl Game {
         let baseline = carcass.baseline();
         record.place = Place::Dead;
         record.position[2] = at.2 as f32;
-        let view = record.view(id, species, animal::Location::Ground, death_age, false);
+        let view = record.view_at(id, species, animal::Location::Ground, death_age, false, self.start);
         let data = record.butchery_data(species, self.world_age);
         let appearance = animal::corpse_appearance(
             &view,

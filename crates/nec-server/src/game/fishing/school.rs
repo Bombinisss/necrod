@@ -15,7 +15,7 @@ pub(super) struct School {
     x: i32,
     y: i32,
     count: i32,
-    last_catch: i32,
+    pub(super) last_catch: i32,
 }
 
 impl School {

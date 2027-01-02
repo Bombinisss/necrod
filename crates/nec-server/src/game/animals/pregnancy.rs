@@ -205,6 +205,7 @@ mod tests {
             domesticated: false,
             age_bonus: None,
             unloaded_hour: None,
+            pen_left_hour: None,
             shelter_unloaded_at: None,
             promoted: false,
             body_size: None,

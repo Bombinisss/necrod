@@ -161,10 +161,10 @@ impl<'a> Batch<'a> {
                 break;
             };
             let (x, y) = sites.swap_remove(rng.below(sites.len() as u32) as usize);
-            let mut zombie = self.game.live_population.zombie_at(
+            let mut zombie = self.game.live_population.zombie_at_level(
                 &self.game.sandbox,
                 id,
-                (x, y),
+                (x, y, i32::from(room.level)),
                 Some(&room.name),
                 rng,
             );

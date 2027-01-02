@@ -328,12 +328,14 @@ pub struct Sandbox {
     /// `ZombieLore.ChanceOfAttachedWeapon`, the fallback after outfit-specific rolls.
     pub chance_of_attached_weapon: u8,
     pub clothing_degradation: u8,
+    pub no_black_clothes: bool,
     pub blood_splat_lifespan_days: u16,
     pub blood_level: u8,
     pub loot_environment: crate::loot::rates::Environment,
     pub rolls_multiplier: f64,
     pub loot_rates: crate::loot::rates::Rates,
     pub remove_story_loot: bool,
+    pub remove_zombie_loot: bool,
     pub loot_respawn: LootRespawn,
     pub loot_item_removal_list: String,
     pub world_item_removal_list: String,
@@ -343,11 +345,18 @@ pub struct Sandbox {
     pub zone_story_chance: u8,
     pub survivor_house_chance: u8,
     pub generator_spawning: u8,
+    pub start_year: u8,
     pub start_month: u8,
+    pub start_day: u8,
+    pub start_time: u8,
     pub day_length: u8,
     pub minutes_per_page: f64,
+    pub literature_cooldown: u16,
     pub temperature: u8,
     pub rain: u8,
+    pub day_night_cycle: u8,
+    pub climate_cycle: u8,
+    pub fog_cycle: u8,
     pub maximum_fire_fuel_hours: u8,
     pub time_since_apocalypse: u8,
     pub construction_bonus_points: u8,
@@ -444,12 +453,14 @@ impl Default for Sandbox {
             zombie_hearing: 5,
             chance_of_attached_weapon: 6,
             clothing_degradation: 3,
+            no_black_clothes: true,
             blood_splat_lifespan_days: 0,
             blood_level: 3,
             loot_environment: Default::default(),
             rolls_multiplier: 1.0,
             loot_rates: Default::default(),
             remove_story_loot: false,
+            remove_zombie_loot: false,
             loot_respawn: LootRespawn::default(),
             loot_item_removal_list: String::new(),
             world_item_removal_list: "Base.Hat,Base.Glasses,Base.Dung_Turkey,Base.Dung_Chicken,Base.Dung_Cow,Base.Dung_Deer,Base.Dung_Mouse,Base.Dung_Pig,Base.Dung_Rabbit,Base.Dung_Rat,Base.Dung_Sheep".into(),
@@ -459,11 +470,18 @@ impl Default for Sandbox {
             zone_story_chance: 3,
             survivor_house_chance: 3,
             generator_spawning: 5,
+            start_year: 1,
             start_month: 7,
+            start_day: 9,
+            start_time: 2,
             day_length: 4,
             minutes_per_page: 2.0,
+            literature_cooldown: 90,
             temperature: 3,
             rain: 3,
+            day_night_cycle: 1,
+            climate_cycle: 1,
+            fog_cycle: 1,
             maximum_fire_fuel_hours: 8,
             time_since_apocalypse: 1,
             erosion_speed: 3,
@@ -775,6 +793,11 @@ impl Sandbox {
                         sandbox.population_timing.voronoi_noise = enabled;
                     }
                 }
+                (false, "NoBlackClothes", _) => {
+                    if let Ok(enabled) = value.parse() {
+                        sandbox.no_black_clothes = enabled;
+                    }
+                }
                 (false, "ClothingDegradation", Some(n @ 1..=4)) => {
                     sandbox.clothing_degradation = n as u8
                 }
@@ -808,6 +831,11 @@ impl Sandbox {
                 (false, "ConstructionPreventsLootRespawn", _) => {
                     if let Ok(enabled) = value.parse() {
                         sandbox.loot_respawn.construction_prevents = enabled;
+                    }
+                }
+                (false, "RemoveZombieLoot", _) => {
+                    if let Ok(enabled) = value.parse() {
+                        sandbox.remove_zombie_loot = enabled;
                     }
                 }
                 (false, "RemoveStoryLoot", _) => {
@@ -900,6 +928,10 @@ impl Sandbox {
                 (false, "AnimalMilkIncModifier", Some(n @ 1..=6)) => sandbox.animal_milk_inc = n as u8,
                 (false, "GeneratorSpawning", Some(n @ 1..=7)) => sandbox.generator_spawning = n as u8,
                 (false, "StartMonth", Some(n @ 1..=12)) => sandbox.start_month = n as u8,
+                (false, "StartYear", Some(n @ 1..=100)) => sandbox.start_year = n as u8,
+                (false, "StartDay", Some(n @ 1..=31)) => sandbox.start_day = n as u8,
+                (false, "StartTime", Some(n @ 1..=9)) => sandbox.start_time = n as u8,
+                (false, "LiteratureCooldown", Some(n @ 1..=365)) => sandbox.literature_cooldown = n as u16,
                 (false, "MinutesPerPage", _) => {
                     if let Ok(minutes) = value.parse::<f64>() {
                         if (0.0..=60.0).contains(&minutes) {
@@ -913,6 +945,9 @@ impl Sandbox {
                 (false, "LockedHouses", Some(n @ 1..=6)) => sandbox.locked_houses = n as u8,
                 (false, "Temperature", Some(n @ 1..=5)) => sandbox.temperature = n as u8,
                 (false, "Rain", Some(n @ 1..=5)) => sandbox.rain = n as u8,
+                (false, "DayNightCycle", Some(n @ 1..=3)) => sandbox.day_night_cycle = n as u8,
+                (false, "ClimateCycle", Some(n @ 1..=6)) => sandbox.climate_cycle = n as u8,
+                (false, "FogCycle", Some(n @ 1..=3)) => sandbox.fog_cycle = n as u8,
                 (false, "MaximumFireFuelHours", Some(n @ 1..=168)) => {
                     sandbox.maximum_fire_fuel_hours = n as u8;
                 }
@@ -1126,12 +1161,13 @@ pub struct OutfitEntry {
     pub room: Option<String>,
 }
 
-/// `media/lua/shared/NPCs/ZombiesZoneDefinition.lua`, indexed by the **room** an entry
-/// names. (The file is keyed by zone, not by room: `Wedding`, `TrailerPark`, ... are zone
-/// names from the map editor, which the cell header does not carry. Only the entries that
-/// name a `room` can be matched to a square's room.)
+mod stations;
+
+/// Station entries are scoped to their authored map zones. Other room
+/// selectors and the default pool remain available separately.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Outfits {
+    station_entries: HashMap<String, Vec<OutfitEntry>>,
     by_room: HashMap<String, Vec<OutfitEntry>>,
     generic: Vec<OutfitEntry>,
     zones: usize,
@@ -1157,7 +1193,7 @@ impl Outfits {
                             .or_default()
                             .insert(name.to_owned());
                     }
-                    outfits.add_entry(&entry, true);
+                    outfits.add_entry(&entry, "Default");
                 }
                 continue;
             }
@@ -1198,7 +1234,7 @@ impl Outfits {
             }));
             for (_, value) in &table.fields {
                 let Value::Table(entry) = value else { continue };
-                outfits.add_entry(entry, zone == "Default");
+                outfits.add_entry(entry, zone);
             }
         }
         // Stock registers aliases under their own zone names and compares the
@@ -1229,7 +1265,7 @@ impl Outfits {
         outfits
     }
 
-    fn add_entry(&mut self, table: &Table, generic: bool) {
+    fn add_entry(&mut self, table: &Table, zone: &str) {
         let Some(name) = table.string("name") else {
             return;
         };
@@ -1242,9 +1278,13 @@ impl Outfits {
             room: table.string("room").map(str::to_owned),
         };
         self.entries += 1;
+        if matches!(zone, "Police" | "FireDept" | "PoliceState") {
+            self.station_entries.entry(zone.into()).or_default().push(entry);
+            return;
+        }
         if let Some(room) = entry.room.clone() {
             self.by_room.entry(room).or_default().push(entry);
-        } else if generic && !entry.mandatory {
+        } else if zone == "Default" && !entry.mandatory {
             self.generic.push(entry);
         }
     }
@@ -1352,6 +1392,7 @@ fn spawn_health(sandbox: &Sandbox, rng: &mut Rng) -> i16 {
 /// Everything spawning reads from the install.
 #[derive(Debug, Clone, Default)]
 pub struct Population {
+    pub stations: std::sync::Arc<[stations::Station]>,
     pub sandbox: Sandbox,
     pub outfits: Outfits,
     /// The persistent-outfit list an `outfitId` indexes (`M5-ZOMBIES.md` 6c).
@@ -1369,6 +1410,7 @@ impl Population {
             sandbox: Sandbox::load(media, DEFAULT_PRESET),
             outfits,
             table,
+            stations: Default::default(),
             spawn_origins: Default::default(),
         }
     }
@@ -1376,12 +1418,16 @@ impl Population {
     pub(crate) fn load_spawn_origins(&mut self, media: &Path, game_map: &str) {
         let directories: Vec<_> = game_map.split(';').map(str::trim).collect();
         let mut origins = Vec::new();
+        let mut stations = Vec::new();
         for file in ["objects.lua", "spawnOrigins.lua"] {
             for directory in directories.iter().rev() {
                 let path = media.join("maps").join(directory).join(file);
                 let Ok(source) = std::fs::read_to_string(&path) else {
                     continue;
                 };
+                if file == "objects.lua" {
+                    stations::extend(&mut stations, &source);
+                }
                 if !source.contains("SpawnOrigin") {
                     continue;
                 }
@@ -1391,6 +1437,7 @@ impl Population {
                 }
             }
         }
+        self.stations = stations.into();
         self.spawn_origins = origins.into();
     }
 
@@ -1517,7 +1564,24 @@ impl Population {
         room: Option<&str>,
         rng: &mut Rng,
     ) -> ZombiePacket {
-        let outfit = self.outfits.pick(room, rng);
+        self.zombie_at_level(sandbox, id, (x, y, 0), room, rng)
+    }
+
+    pub fn zombie_at_level(
+        &self,
+        sandbox: &Sandbox,
+        id: i16,
+        (x, y, z): (i32, i32, i32),
+        room: Option<&str>,
+        rng: &mut Rng,
+    ) -> ZombiePacket {
+        let station = self.station_at(x, y, z);
+        let station_female = station.map(|_| rng.below(2) == 1);
+        let outfit = match station {
+            Some(name) => self.outfits.station_pick(name, room, station_female.unwrap(), rng)
+                .or_else(|| self.outfits.pick(None, rng)),
+            None => self.outfits.pick(room, rng),
+        };
         let mut zombie = ZombiePacket::new(id, x as f32 + 0.5, y as f32 + 0.5);
         let variant = crate::outfit_table::pick_variant(rng);
         zombie.outfit_id = outfit
@@ -1529,7 +1593,7 @@ impl Population {
                     (false, true, _) => true,
                     (true, false, _) => false,
                     (_, _, Some(gender)) => gender == "female",
-                    (_, _, None) => rng.below(2) == 1,
+                    (_, _, None) => station_female.unwrap_or_else(|| rng.below(2) == 1),
                 };
                 self.table.id(&entry.name, is_female, variant)
             })
@@ -1790,6 +1854,19 @@ SandboxVars = {
     }
 
     #[test]
+    fn literature_cooldown_uses_whole_days_with_stock_bounds() {
+        assert_eq!(Sandbox::parse("").literature_cooldown, 90);
+        for days in [1, 45, 90, 365] {
+            let config = Sandbox::parse(&format!("LiteratureCooldown = {days},"));
+            assert_eq!(config.literature_cooldown, days);
+            for bad in ["0", "366", "1.5", "-1"] {
+                let edit = format!("LiteratureCooldown = {bad},");
+                assert_eq!(config.clone().overridden_by(&edit).literature_cooldown, days);
+            }
+        }
+    }
+
+    #[test]
     fn sandbox_minutes_per_page_uses_stock_bounds() {
         let sandbox = Sandbox::parse("SandboxVars = { VERSION = 6, MinutesPerPage = 0.05, }");
         assert_eq!(sandbox.minutes_per_page, 0.05);
@@ -1996,6 +2073,7 @@ ZombiesZoneDefinition.TrailerPark = {
             },
             outfits: Outfits::parse(ZONES),
             table: Default::default(),
+            stations: Default::default(),
             spawn_origins: Default::default(),
         };
         assert_eq!(population.count(1, (0, 0), 0), 0);
@@ -2077,6 +2155,7 @@ ZombiesZoneDefinition.TrailerPark = {
                  <m_FemaleOutfits><m_Name>Classy</m_Name></m_FemaleOutfits>
                  <m_FemaleOutfits><m_Name>Waiter_Classy</m_Name></m_FemaleOutfits>",
             ),
+            stations: Default::default(),
             spawn_origins: Default::default(),
         };
         let indoors = make_chunk(30, vec![square(0, 0, 0, Some("church"))]);

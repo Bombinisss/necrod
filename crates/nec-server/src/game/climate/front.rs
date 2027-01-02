@@ -265,7 +265,7 @@ impl Period {
 }
 
 impl Climate {
-    fn front_noise(&self, hour: f64) -> f32 {
+    pub(super) fn front_noise(&self, hour: f64) -> f32 {
         lighting::air_mass_noise(
             (self.lighting_seed % 8000) as f64,
             hour / self.air_mass_frequency(),
@@ -356,6 +356,33 @@ impl Climate {
             staged_storm: false,
             pattern: Some(pattern),
         })
+    }
+}
+
+#[test]
+fn all_sandbox_rain_and_temperature_profiles_affect_new_weather() {
+    let mut climate = Climate::seed(6654 * 8000 + 6593, 0.0);
+    let reference = climate.generated(0., GameClock::START, true, 0.9).unwrap();
+    let base = reference.pattern.unwrap().stages;
+    for (setting, bounds, frequency, duration) in [
+        (1, (-10., 15.), 300., 0.50),
+        (2, (-5., 20.), 240., 0.75),
+        (3, (0., 25.), 166., 1.00),
+        (4, (7., 29.), 145., 1.25),
+        (5, (15., 33.), 120., 1.50),
+    ] {
+        climate.configure(0., Some(3), setting);
+        assert_eq!(climate.air_mass_frequency(), frequency);
+        let fresh = climate.generated(0., GameClock::START, true, 0.9).unwrap();
+        let stages = fresh.pattern.unwrap().stages;
+        assert_eq!(stages.len(), base.len());
+        for (stage, expected) in stages.iter().zip(&base) {
+            assert_eq!(stage.kind, expected.kind);
+            assert!((stage.hours - expected.hours * duration).abs() < 1e-6);
+        }
+        climate.configure(0., Some(setting), 3);
+        climate.configure(0., None, 1);
+        assert_eq!(climate.seasonal_bounds(), bounds);
     }
 }
 

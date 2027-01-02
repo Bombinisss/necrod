@@ -16,6 +16,8 @@ pub(super) struct Schedule {
     hour: Option<i32>,
     checked: HashSet<(i32, i32)>,
     observers: HashMap<i16, super::topology::At>,
+    // Only immutable map candidates. Never cache sight through doors or walls.
+    rooms: HashMap<(i32, i32), HashMap<String, Vec<super::topology::At>>>,
 }
 
 fn zone_key(zone: &BiomeZone) -> String {
@@ -58,6 +60,51 @@ mod tests {
         assert_eq!(sample(10772.031, 9424.531, 0., 4), [4, 0, 0]);
         assert_eq!(sample(10770.367, 9424.633, PI, 5), [4, 5, 0]);
         assert_eq!(sample(10765.505, 9427.756, FRAC_PI_2, 6), [4, 6, 0]);
+    }
+
+    #[test]
+    fn visits_before_enabling_respawn_protect_looted_shelves_until_window_expires() {
+        let assets = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets");
+        let data = nec_game::GameData::load(&assets, "Muldraugh, KY").unwrap();
+        let mut game = Game::new(data.inventory(Box::new(nec_persist::MemoryStore::new()), 19));
+        game.load_foraging(Some(&assets), &data.game_map, "", 19).unwrap();
+        game.set_world(data.world.clone());
+        game.prepare_character(1, "visitor", 0, &[], &[], &[]).unwrap();
+        game.positions.insert(1, (10779.5, 9423.5, 0.));
+        let shelf = ContainerId::ObjectContainer {
+            x: 10779, y: 9423, z: 0, index: 2, container_index: 0,
+        };
+        let original = game.inventory.open_container(&shelf).unwrap();
+        assert!(!original.is_empty());
+        game.inventory.apply(&[nec_game::inventory::Move {
+            item_id: original[0].id(), source: shelf.clone(),
+            destination: ContainerId::PlayerInventory { player: 1 }, offset: None,
+        }], &[], true).unwrap();
+        let before = game.inventory.open_container(&shelf).unwrap();
+        assert_eq!(before.len() + 1, original.len());
+        game.world_age = 2.1;
+        assert_eq!(game.sandbox.loot_respawn.interval, 0);
+        game.tick_replenishment();
+        game.positions.remove(&1);
+        assert_eq!(game.inventory.loot_respawn_hour(1347, 1177).unwrap(), -1);
+        game.sandbox.loot_respawn.interval = 1;
+        game.sandbox.loot_respawn.seen_hours = 2;
+        game.sandbox.loot_respawn.max_items = 50;
+        game.loaded_server_cells.insert((168, 147));
+        for age in [3.1, 4.] {
+            game.world_age = age;
+            game.tick_replenishment();
+            assert_eq!(game.inventory.open_container(&shelf).unwrap().len(), before.len(), "{age}");
+        }
+        // Exactly two hours still excludes. Reload the chunk after the next
+        // boundary and verify that the old items survive the first refill.
+        game.loaded_server_cells.clear();
+        game.world_age = 5.1;
+        game.tick_replenishment();
+        assert_eq!(game.prepare_loot_hour(1347, 1177).unwrap(), 12);
+        let after = game.inventory.open_container(&shelf).unwrap();
+        assert!(after.len() > before.len());
+        assert_eq!(&after[..before.len()], &before);
     }
 
     #[test]
@@ -381,50 +428,65 @@ impl Game {
         let (px, py, _) = at;
         // Only ground-floor rooms can mark ground-floor loot zones. ServerLOS
         // does not submit open pavement to Meta, even under the player.
-        let mut rooms = world.room_tiles_in([px - 48, py - 48, px + 48, py + 48], 0);
         let direction = facing.map(f32::sin_cos);
-        rooms.retain(|&(tx, ty)| {
-            if (tx, ty, 0) == at {
-                return min_dot <= 1.0;
-            }
-            let (dx, dy) = (tx as f32 + 0.5 - x, ty as f32 + 0.5 - y);
-            min_dot <= -1.0
-                || direction.is_some_and(|(sin, cos)| {
-                    dx * cos + dy * sin >= min_dot * (dx * dx + dy * dy).sqrt()
-                })
-        });
-        // Preferred biome raster regions are aligned to eight-tile chunks.
-        // Look up each chunk once, then stop after the first visible room
-        // square in each zone. Use live door and window topology for the ray.
-        let mut chunks = HashMap::<_, Vec<_>>::new();
-        for (tx, ty) in rooms {
-            chunks
-                .entry((tx.div_euclid(8), ty.div_euclid(8)))
-                .or_default()
-                .push((tx, ty, 0));
+        let mut zones = HashMap::<&str, Vec<_>>::new();
+        // Keep a bounded, shared index of authored rooms. ServerLOS visits
+        // new squares even when the sandbox has loot respawn turned off.
+        let cache = &mut self.replenishment.rooms;
+        if cache.len() > 512 {
+            cache.clear();
         }
-        let mut zones = HashMap::<String, Vec<_>>::new();
-        for tiles in chunks.into_values() {
-            let (tx, ty, _) = tiles[0];
-            if let Some(zone) = map.ground_zone(tx, ty)? {
-                if matches!(zone.name.as_ref(), "TownZone" | "TownZones" | "TrailerPark") {
-                    zones
-                        .entry(format!("{}:seen", zone_key(zone)))
-                        .or_default()
-                        .extend(tiles);
+        for cy in (py - 48).div_euclid(64)..=(py + 47).div_euclid(64) {
+            for cx in (px - 48).div_euclid(64)..=(px + 47).div_euclid(64) {
+                if cache.contains_key(&(cx, cy)) {
+                    continue;
+                }
+                let mut groups = HashMap::<String, Vec<_>>::new();
+                let mut chunks = HashMap::<_, Vec<_>>::new();
+                for (tx, ty) in world.room_tiles_in([cx * 64, cy * 64, cx * 64 + 64, cy * 64 + 64], 0) {
+                    chunks.entry((tx.div_euclid(8), ty.div_euclid(8)))
+                        .or_default().push((tx, ty, 0));
+                }
+                for tiles in chunks.into_values() {
+                    let (tx, ty, _) = tiles[0];
+                    if let Some(zone) = map.ground_zone(tx, ty)? {
+                        if matches!(zone.name.as_ref(), "TownZone" | "TownZones" | "TrailerPark") {
+                            groups.entry(format!("{}:seen", zone_key(zone))).or_default().extend(tiles);
+                        }
+                    }
+                }
+                cache.insert((cx, cy), groups);
+            }
+        }
+        let cache = &self.replenishment.rooms;
+        for cy in (py - 48).div_euclid(64)..=(py + 47).div_euclid(64) {
+            for cx in (px - 48).div_euclid(64)..=(px + 47).div_euclid(64) {
+                for (name, tiles) in &cache[&(cx, cy)] {
+                    if self.inventory.store().try_meta(name)?.as_deref() == Some(&hour.to_be_bytes()[..]) {
+                        continue;
+                    }
+                    zones.entry(name).or_default().extend(tiles.iter().copied().filter(|&(tx, ty, _)| {
+                        if !(px - 48..px + 48).contains(&tx) || !(py - 48..py + 48).contains(&ty) {
+                            return false;
+                        }
+                        if (tx, ty, 0) == at {
+                            return min_dot <= 1.0;
+                        }
+                        let (dx, dy) = (tx as f32 + 0.5 - x, ty as f32 + 0.5 - y);
+                        min_dot <= -1.0 || direction.is_some_and(|(sin, cos)| {
+                            dx * cos + dy * sin >= min_dot * (dx * dx + dy * dy).sqrt()
+                        })
+                    }));
                 }
             }
         }
         let mut writes = Vec::new();
         let mut clear = self.zombie_sight_checker(at);
         for (name, mut tiles) in zones {
-            if self.inventory.store().try_meta(&name)?.as_deref() == Some(&hour.to_be_bytes()[..]) {
-                continue;
-            }
             tiles.sort_unstable_by_key(|&(tx, ty, _)| (tx - px).pow(2) + (ty - py).pow(2));
             if tiles.into_iter().any(&mut clear) {
                 writes.push(nec_persist::StoreWrite::put(
-                    nec_persist::Key::Meta(name),
+                    nec_persist::Key::Meta(name.to_owned()),
                     hour.to_be_bytes().to_vec(),
                 ));
             }
@@ -464,11 +526,9 @@ impl Game {
     }
     pub(super) fn tick_replenishment(&mut self) {
         let rules = self.sandbox.loot_respawn;
-        if rules.interval > 0 && rules.seen_hours > 0 {
-            if let Err(e) = self.observe_loot_zones() {
-                eprintln!("observing loot zones: {e}");
-                return;
-            }
+        if let Err(e) = self.observe_loot_zones() {
+            eprintln!("observing loot zones: {e}");
+            return;
         }
         let hour = rules.marker(self.world_age);
         if self.replenishment.hour != hour {

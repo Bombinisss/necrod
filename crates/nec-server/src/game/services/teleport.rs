@@ -75,7 +75,7 @@ impl Game {
             format!("teleported {name} to {target}")
         } else {
             self.append_server_log("admin.log", &format!("{actor} teleport to {target}"));
-            format!("teleported to {target} please wait two seconds to show the map around you.")
+            format!("teleported to {target}")
         })
     }
 }

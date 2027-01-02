@@ -200,7 +200,7 @@ impl Game {
         actor: i16,
         job: EditJob,
     ) -> Result<(), &'static str> {
-        let (local, container, mut tool) = self.sledgehammer_target(actor, &job)?;
+        let (local, container, tool) = self.sledgehammer_target(actor, &job)?;
         let mut rows = self.objects_on_site(job.at);
         let row = rows.remove(local);
         let drops = self.topology_contents(&row)?;
@@ -218,19 +218,17 @@ impl Game {
                 .catalog()
                 .info(tool.registry_id())
                 .ok_or("sledgehammer script is unavailable")?;
-            let chance = info.script.condition_lower_chance.saturating_mul(2);
-            if rng.below(chance) == 0 {
-                if let Some(condition) = tool.condition() {
-                    let condition = condition.saturating_sub(1);
-                    tool.set_condition(condition)
-                        .ok_or("could not update sledgehammer condition")?;
-                    broken = condition == 0;
-                    edits.push(ItemEdit {
-                        container,
-                        remove: Some(tool.id()),
-                        insert: Some(tool),
-                    });
-                }
+            // ISDestroyStuffAction.damageCheck(0, 2, false) also rolls
+            // head wear, even when full condition has no serialized field.
+            let worn = super::wear_tool(&tool, &info.script, (Some(2), false), false, 0, &mut rng)
+                .map_err(|_| "could not update sledgehammer condition")?;
+            if worn != tool {
+                broken = worn.condition() == Some(0);
+                edits.push(ItemEdit {
+                    container,
+                    remove: Some(tool.id()),
+                    insert: Some(worn),
+                });
             }
         }
         if self

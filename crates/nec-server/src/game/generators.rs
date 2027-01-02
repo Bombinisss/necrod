@@ -245,7 +245,7 @@ impl Game {
         }
         self.publish_generator_range();
         for reserve in reserves {
-            self.publish_pump(reserve.object, reserve.amount);
+            self.publish_new_pump(reserve);
         }
         self.check_mains_devices();
     }

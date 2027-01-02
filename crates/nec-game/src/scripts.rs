@@ -163,6 +163,8 @@ pub struct ItemScript {
     /// subset of those callbacks.
     pub on_create: bool,
     pub subject_book: bool,
+    pub magazine_callback: Option<String>,
+    pub magazine_subjects: Vec<String>,
     pub book_subjects: Vec<String>,
     pub fabric_roll_color: bool,
     /// `OnCreate = ItemCodeOnCreate.onCreateGasMask`.
@@ -562,6 +564,8 @@ impl Default for ItemScript {
             device: DeviceScript::default(),
             on_create: false,
             subject_book: false,
+            magazine_callback: None,
+            magazine_subjects: Vec::new(),
             book_subjects: Vec::new(),
             sharpness: None,
             head_condition: None,
@@ -1003,11 +1007,17 @@ fn apply_item_property(script: &mut ItemScript, line: &str) {
         "LearnedRecipes" => script.learned_recipes = value.split(';').map(str::trim)
             .filter(|recipe| !recipe.is_empty()).map(str::to_owned).collect(),
         "CanBeWrite" => script.can_be_write = value.eq_ignore_ascii_case("true"),
+        "magazine_subject" => {
+            script.magazine_subjects.extend(value.split(';').map(|s| s.trim().to_ascii_lowercase()));
+        }
         "book_subject" => {
             script.book_subjects = value.split(';').map(str::trim).map(str::to_owned).collect();
         }
         "OnCreate" => {
             script.on_create = true;
+            if matches!(value, "ItemCodeOnCreate.onCreateRecipeMagazine" | "ItemCodeOnCreate.onCreateSubjectMagazine" | "ItemCodeOnCreate.onCreateTVMagazine") {
+                script.magazine_callback = Some(value.to_owned());
+            }
             script.subject_book = value == "ItemCodeOnCreate.onCreateSubjectBook";
             script.fabric_roll_color = value == "ItemCodeOnCreate.onCreateFabricRoll";
             script.gas_mask_create = value == "ItemCodeOnCreate.onCreateGasMask";

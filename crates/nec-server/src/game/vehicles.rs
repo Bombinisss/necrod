@@ -45,7 +45,9 @@ const COLLIDE_LEASE_MS: i64 = 1_500;
 const DRIVER_COLLIDE_RANGE: f32 = 16.0;
 const PASSENGER_REFRESH_MS: i64 = 1_000;
 const STARTER_FAILURE_MS: i64 = 1_500;
+mod starter;
 const ENGINE_STARTING: u8 = 1;
+const ENGINE_RETRY: u8 = 2;
 const ENGINE_STARTING_SUCCESS: u8 = 3;
 const ENGINE_STARTING_FAILED: u8 = 4;
 const ENGINE_SHUTTING_DOWN: u8 = 7;
@@ -179,6 +181,10 @@ struct Saved {
     condition: [i32; 2],
     #[serde(default = "parked_quality")]
     engine_quality: u8,
+    // A live edit does not rerun BaseVehicle.updatePartStats. Rebuilding
+    // physics on load always uses the current rules, so do not persist this.
+    #[serde(skip)]
+    previous_attraction: Option<f64>,
     key_id: i32,
     ignition: Option<Vec<u8>>,
     #[serde(default)]
@@ -203,6 +209,8 @@ struct Saved {
     active_headlights: BTreeSet<String>,
     lightbar: u8,
     siren: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    siren_started: Option<f64>,
     parts: BTreeMap<String, PartState>,
     #[serde(default, skip_serializing_if = "thermal::Cabin::is_default")]
     cabin: thermal::Cabin,
@@ -295,6 +303,8 @@ struct Live {
     crash: crash::CrashPair,
     engine: bool,
     starter_failure_until: Option<i64>,
+    starter: Option<starter::Pending>,
+    failure_reason: u8,
     shutdown_until: Option<i64>,
     driver_control: bool,
     ignition_ring: Option<i32>,
@@ -351,6 +361,8 @@ impl Live {
             crash: crash::CrashPair::default(),
             engine: false,
             starter_failure_until: None,
+            starter: None,
+            failure_reason: ENGINE_NO_POWER,
             shutdown_until: None,
             driver_control: false,
             ignition_ring: None,
@@ -537,6 +549,9 @@ pub struct VehicleRules {
     general_condition: u8,
     gas: u8,
     chance_has_gas: u8,
+    consumption: f64,
+    siren_hours: f64,
+    siren_attracts: bool,
     easy: bool,
 }
 
@@ -554,6 +569,9 @@ impl Default for VehicleRules {
             general_condition: 3,
             gas: 3,
             chance_has_gas: 2,
+            consumption: 1.0,
+            siren_hours: 0.0,
+            siren_attracts: true,
             easy: false,
         }
     }
@@ -576,6 +594,15 @@ impl VehicleRules {
                 "EnableVehicles" => self.enabled = value == "true",
                 "TrafficJam" => self.traffic_jam = value == "true",
                 "VehicleEasyUse" => self.easy = value == "true",
+                "SirenEffectsZombies" => self.siren_attracts = value == "true",
+                "CarGasConsumption" | "SirenShutoffHours" => {
+                    let Some(n) = value.parse::<f64>().ok().filter(|n| n.is_finite()) else { continue };
+                    if key == "CarGasConsumption" {
+                        self.consumption = n.clamp(0.0, 100.0);
+                    } else {
+                        self.siren_hours = n.clamp(0.0, 168.0);
+                    }
+                }
                 "LockedCar" => self.locked_car = value.parse().unwrap_or(self.locked_car).clamp(1, 6),
                 "RecentlySurvivorVehicles" => {
                     self.recent_survivors = value.parse().unwrap_or(self.recent_survivors).clamp(1, 4)
@@ -629,6 +656,9 @@ pub(super) struct Vehicles {
     ids: HashMap<i32, i16>,
     spawns: HashSet<String>,
     road_water: HashMap<(i32, i32), (usize, bool)>,
+    // Authored pumps streamed before a finite, powered draw was possible.
+    // Key by map object, not by player, to share one draw across clients.
+    pending_pumps: HashMap<ObjectRef, i32>,
     seeded_chunks: HashSet<(i32, i32)>,
     generated_parking: HashSet<(i32, i32)>,
     loaded: HashMap<i16, HashSet<(i32, i32)>>,
@@ -642,6 +672,7 @@ pub(super) struct Vehicles {
     sound_known: HashMap<(i16, i16), Vec<u8>>,
     sound_tick: u64,
     engine_noise_due: u64,
+    siren_noise_due: u64,
     alarm_noise_due: u64,
 }
 
@@ -978,6 +1009,7 @@ fn sample(
         skin: id % script.skins.max(1) as i32,
         condition: script.durability,
         engine_quality: parked_quality(),
+        previous_attraction: None,
         key_id: -1_000_000 - id,
         ignition: None,
         door_key: None,
@@ -993,6 +1025,7 @@ fn sample(
         active_headlights: BTreeSet::new(),
         lightbar: 0,
         siren: 0,
+        siren_started: None,
         parts: BTreeMap::new(),
         cabin: thermal::Cabin::default(),
         cabin_updated_at: None,
@@ -1106,13 +1139,23 @@ impl Game {
         self.vehicles.live.values().map(|vehicle| vehicle.position())
     }
     // Existing vehicles and visited chunks retain their generated state.
+    pub(super) fn edit_vehicle_options(&mut self, values: &BTreeMap<String, String>) {
+        let before = self.vehicles.rules.attraction;
+        self.apply_vehicle_options(values);
+        if self.vehicles.rules.attraction != before {
+            for car in self.vehicles.live.values_mut() {
+                car.saved.previous_attraction.get_or_insert(before);
+            }
+        }
+    }
+
     pub(super) fn apply_vehicle_options(&mut self, values: &BTreeMap<String, String>) {
         self.vehicles.rules = self.vehicles.rules.with_options(
             values.iter().map(|(key, value)| (key.as_str(), value.as_str())),
         );
     }
 
-    pub(crate) fn vehicle_sandbox_options(&self) -> [(&'static str, String); 12] {
+    pub(crate) fn vehicle_sandbox_options(&self) -> [(&'static str, String); 15] {
         let rules = self.vehicles.rules;
         [
             ("EnableVehicles", rules.enabled.to_string()),
@@ -1127,6 +1170,9 @@ impl Game {
             ("RecentlySurvivorVehicles", rules.recent_survivors.to_string()),
             ("TrafficJam", rules.traffic_jam.to_string()),
             ("ZombieAttractionMultiplier", rules.attraction.to_string()),
+            ("CarGasConsumption", rules.consumption.to_string()),
+            ("SirenShutoffHours", rules.siren_hours.to_string()),
+            ("SirenEffectsZombies", rules.siren_attracts.to_string()),
         ]
     }
 
@@ -1375,6 +1421,7 @@ impl Game {
             self.tick_vehicle_trails(self.now_ms());
         }
         let now = crate::server_nanos() / 1_000_000;
+        self.advance_starters(now);
         let mut idle = Vec::new();
         let scripts = &self.vehicles.content.scripts;
         let expired: Vec<_> = self
@@ -1548,6 +1595,7 @@ impl Game {
             reversing: car.backup_beep,
             lightbar: saved.lightbar,
             siren: saved.siren,
+            siren_started: saved.siren_started.unwrap_or_default(),
             color: saved.color(),
             engine_power: saved.engine_power(script),
             mechanical_id: saved.durable,
@@ -1630,7 +1678,8 @@ impl Game {
         if !saved.parts.contains_key("Engine") {
             return 0;
         }
-        let base = (script.engine_loudness as f64 * self.vehicles.rules.attraction / 2.) as f32;
+        let multiplier = saved.previous_attraction.unwrap_or(self.vehicles.rules.attraction);
+        let base = (script.engine_loudness as f64 * multiplier / 2.) as f32;
         let Some((rating, condition)) = saved.parts.get("Muffler").and_then(|part| {
             let item = installed_item(part)?;
             let info = self.inventory.catalog().info(item.registry_id())?;
@@ -1692,7 +1741,9 @@ impl Game {
             physics.interpolation(&mut sections);
         }
         if mask & vehicle::ENGINE != 0 {
-            let state = if car.starter_failure_until.is_some() {
+            let state = if let Some(pending) = car.starter {
+                pending.state
+            } else if car.starter_failure_until.is_some() {
                 ENGINE_STARTING_FAILED
             } else if car.shutdown_until.is_some() {
                 ENGINE_SHUTTING_DOWN
@@ -1702,6 +1753,9 @@ impl Game {
                 0
             };
             self.engine_fields(&mut sections, script, state, saved);
+            if state == ENGINE_STARTING_FAILED {
+                *sections.last_mut().unwrap() = car.failure_reason;
+            }
         }
         if mask & vehicle::PROPERTIES != 0 {
             sections.extend_from_slice(&[saved.hotwired.into(), saved.hotwire_broken.into()]);
@@ -1980,20 +2034,6 @@ impl Game {
             }
         });
         saved.moved |= distance > 0.01;
-        let engine_on = car.engine;
-        let mut empty = false;
-        let mut fuel_changed = false;
-        if engine_on && car.driver() == Some(actor) {
-            if let Some(tank) = saved.parts.get_mut("GasTank") {
-                let before = tank.fuel.unwrap_or(0.0);
-                let after =
-                    (before - distance * (0.0001 + frame.throttle.abs() * 0.00008) - dt * 0.0002)
-                        .max(0.0);
-                tank.set_fuel(after);
-                empty = after <= 0.0;
-                fuel_changed = before.floor() != after.floor();
-            }
-        }
         let Ok(write) = saved.write() else { return };
         if self.inventory.store_mut().commit(&[write]).is_err() {
             return;
@@ -2012,9 +2052,6 @@ impl Game {
                 .note_motion(actor, &car.physics, &frame, distance, now);
         }
         car.physics = frame;
-        if empty {
-            car.engine = false;
-        }
         self.inventory.move_vehicle(id, car.tile());
         for player in car.seats.iter().copied().filter(|player| *player >= 0) {
             self.positions.insert(player, (x, y, room_z));
@@ -2025,18 +2062,6 @@ impl Game {
             }
         }
         self.vehicle_broadcast(id, Some(actor), kind, bytes);
-        if fuel_changed || empty {
-            let part = self.vehicles.content.scripts[&self.vehicles.live[&id].saved.script]
-                .parts
-                .iter()
-                .position(|part| part.name == "GasTank");
-            self.broadcast_vehicle_delta(
-                id,
-                vehicle::PART_DATA | if empty { vehicle::ENGINE } else { 0 },
-                now,
-                part,
-            );
-        }
         self.try_vehicle_crash(actor, id, now);
     }
     fn vehicle_seat(&mut self, actor: i16, kind: PacketType, bytes: &[u8], now: i64) {
@@ -2406,6 +2431,8 @@ impl Game {
             if let Some(id) = id("vehicle") {
                 self.vehicle_door_key(actor, id, command, now);
             }
+        } else if matches!(command.verb.as_str(), "setLightbarLightsMode" | "setLightbarSirenMode") {
+            self.vehicle_lightbar_command(actor, command, now);
         } else if command.verb == "toggleHeater" {
             self.vehicle_heater_command(actor, command, now);
         } else if command.verb == "setHeadlightsOn" {
@@ -2431,15 +2458,14 @@ impl Game {
     // A seated owner sends player.onVehicleSleep instead of on-foot motion.
     // The outer command slot is local, but args.id is the online player ID.
     pub(super) fn on_vehicle_sleep(&mut self, actor: i16, command: &Command) {
-        if !self.health_rules.sleep_allowed
-            || command.integer("id") != Some(i32::from(actor))
+        if command.integer("id") != Some(i32::from(actor))
             || self.pending_player_deaths.contains_key(&actor)
             || self.seated_position(actor).is_none()
         {
             return;
         }
         match Value::get(&command.args, "isAsleep") {
-            Some(Value::Bool(true)) => {
+            Some(Value::Bool(true)) if self.health_rules.sleep_allowed => {
                 if let Some(body) = self.bodies.get_mut(&actor) {
                     body.condition.asleep = true;
                 }
@@ -2959,6 +2985,9 @@ mod tests {
                 ("RecentlySurvivorVehicles", "2".into()),
                 ("TrafficJam", "false".into()),
                 ("ZombieAttractionMultiplier", "1".into()),
+                ("CarGasConsumption", "1".into()),
+                ("SirenShutoffHours", "0".into()),
+                ("SirenEffectsZombies", "true".into()),
             ]
         );
     }
@@ -3090,6 +3119,10 @@ local distributionTable = { CarNormal = { Normal = VehicleDistributions.Test } }
     }
 
     pub(super) fn stock_vehicle_game_with_store(store: Box<dyn nec_persist::Store>) -> Game {
+        installed_vehicle("Base.CarNormal", store)
+    }
+
+    pub(super) fn installed_vehicle(name: &str, store: Box<dyn nec_persist::Store>) -> Game {
         let media = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets");
         let scripts = nec_game::scripts::scan(&media.join("scripts")).unwrap();
         let inventory = Inventory::new(
@@ -3109,7 +3142,7 @@ local distributionTable = { CarNormal = { Normal = VehicleDistributions.Test } }
             (1, 1),
             vec![Spawn {
                 key: "stock-mechanics-test-stall".into(),
-                script: "Base.CarNormal".into(),
+                script: name.into(),
                 position: [11.5, 10.5, 0.0],
                 facing_east: false,
             }],
@@ -4623,6 +4656,8 @@ local distributionTable = { CarNormal = { Normal = VehicleDistributions.Test } }
             },
             103,
         );
+        assert!(game.vehicles.live[&1].starter.is_some());
+        resolve_starter(&mut game);
         assert_eq!(game.vehicles.auth(1, 103), (3, 2));
         let mut frame = game.vehicles.live[&1].physics.clone();
         frame.position[1] += 0.45;
@@ -4925,8 +4960,29 @@ local distributionTable = { CarNormal = { Normal = VehicleDistributions.Test } }
         }
     }
 
+    fn resolve_starter(game: &mut Game) {
+        for _ in 0..20 {
+            let Some(s) = game.vehicles.live[&1].starter else { return };
+            game.advance_starters(s.until);
+            let car = &game.vehicles.live[&1];
+            assert!(!car.engine && !car.driver_control);
+            assert_eq!(car.starter.unwrap().state, s.state);
+            game.advance_starters(s.until + 1);
+            if let Some(next) = game.vehicles.live[&1].starter {
+                let delay = match next.state {
+                    ENGINE_RETRY => 2000,
+                    ENGINE_STARTING_SUCCESS => 1500,
+                    ENGINE_STARTING => 100,
+                    _ => unreachable!(),
+                };
+                assert_eq!(next.until - s.until - 1, delay);
+            }
+        }
+        panic!("engine stuck starting");
+    }
+
     #[test]
-    fn starter_debits_below_threshold_and_uses_charge_before_the_attempt() {
+    fn starter_debits_once_and_checks_charge_again_after_cranking() {
         let mut game = stock_vehicle_game();
         game.on_vehicle_packet(
             1,
@@ -4944,7 +5000,7 @@ local distributionTable = { CarNormal = { Normal = VehicleDistributions.Test } }
         for (before, remaining, runs) in [
             (0, 0, false), (1, 0, false), (2_499, 0, false), (2_500, 0, false),
             (2_501, 1, false), (9_999, 7_499, false), (10_000, 7_500, false),
-            (10_001, 7_501, true),
+            (10_001, 7_501, false), (12_499, 9_999, false), (12_501, 10_001, true),
         ] {
             let battery = game.vehicles.live.get_mut(&1).unwrap()
                 .saved.parts.get_mut("Battery").unwrap();
@@ -4953,14 +5009,31 @@ local distributionTable = { CarNormal = { Normal = VehicleDistributions.Test } }
             battery.item = Some(item.into_bytes());
             game.vehicles.known.entry(1).or_default().insert(1);
             game.outbox.clear();
+            if runs {
+                game.vehicles.live.get_mut(&1).unwrap().saved.engine_quality = 1;
+                game.vehicles.rules.easy = true;
+            }
             game.finish_vehicle_action(1, start.clone()).unwrap();
+            if before > 10_000 {
+                assert!(game.finish_vehicle_action(1, start.clone()).is_err());
+                if runs {
+                    let until = game.vehicles.live[&1].starter.unwrap().until;
+                    game.advance_starters(until + 1);
+                    let retry = game.vehicles.live[&1].starter.unwrap();
+                    assert_eq!((retry.state, retry.until), (ENGINE_RETRY, until + 2001));
+                    game.vehicles.live.get_mut(&1).unwrap().saved.engine_quality = 100;
+                }
+                resolve_starter(&mut game);
+            }
             let states: Vec<_> = game.outbox.iter()
                 .filter(|m| m.kind == PacketType::VehicleUpdate)
                 .filter(|m| Reader::new(&m.payload[14..]).i16().unwrap() & vehicle::ENGINE != 0)
                 .map(|m| m.payload[18])
                 .collect();
             if runs {
-                assert_eq!(states, [1, 3, 5]);
+                assert!(states.starts_with(&[1, 2, 1]) && states.ends_with(&[3, 5]));
+            } else if before > 10_000 {
+                assert_eq!(states, [1, ENGINE_STARTING_FAILED]);
             } else {
                 assert_eq!(states, [ENGINE_STARTING_FAILED]);
             }
@@ -4986,7 +5059,7 @@ local distributionTable = { CarNormal = { Normal = VehicleDistributions.Test } }
     }
 
     #[test]
-    fn installed_car_uses_its_battery_and_tank_and_consumes_fuel_on_owner_motion() {
+    fn installed_car_uses_its_battery_and_tank_and_consumes_fuel_on_part_updates() {
         let mut game = stock_vehicle_game();
         let car_script = &game.vehicles.content.scripts["Base.CarNormal"];
         assert_eq!(car_script.parts.iter().filter(|part| part.light).count(), 4);
@@ -5072,6 +5145,8 @@ local distributionTable = { CarNormal = { Normal = VehicleDistributions.Test } }
             },
             100,
         );
+        assert!(game.vehicles.live[&1].starter.is_some());
+        resolve_starter(&mut game);
         assert!(game.vehicles.live[&1].engine);
         assert_eq!(game.vehicles.auth(1, 100), (3, 1));
         assert!(game.outbox.iter().any(|message| {
@@ -5130,6 +5205,9 @@ local distributionTable = { CarNormal = { Normal = VehicleDistributions.Test } }
         let mut motion = game.vehicles.live[&1].physics.clone();
         motion.time = 120;
         motion.position[0] += 1.0;
+        motion.engine_speed = 2_500.0;
+        motion.transmission = 2;
+        motion.speed_kmh = 20.0;
         let settled_height = 0.3015289;
         let settled_suspension = [0.33533224, 0.33533224, 0.3304191, 0.3304191];
         motion.position[2] = settled_height;
@@ -5142,7 +5220,17 @@ local distributionTable = { CarNormal = { Normal = VehicleDistributions.Test } }
             &motion.encode(),
             120,
         );
+        assert_eq!(game.vehicles.live[&1].saved.parts["GasTank"].fuel, Some(fuel_before));
+        game.world_age += 1.01 / 60.0;
+        game.advance_vehicle_cabins();
         assert!(game.vehicles.live[&1].saved.parts["GasTank"].fuel.unwrap() < fuel_before);
+        // Park before switching off and repairing the hood.
+        motion.time = 240;
+        motion.speed_kmh = 0.0;
+        motion.transmission = 1;
+        motion.engine_speed = 750.0;
+        game.on_vehicle_packet(1, PacketType::VehiclePhysicsUnreliable, &motion.encode(), 240);
+        assert!(game.vehicles.live[&1].still());
         let durable: Saved = serde_json::from_slice(
             &game
                 .inventory
@@ -5322,7 +5410,7 @@ local distributionTable = { CarNormal = { Normal = VehicleDistributions.Test } }
 
     #[test]
     fn vehicle_audio_follows_stock_xy_ranges_and_forgets_inactive_sources() {
-        let mut game = stock_vehicle_game();
+        let mut game = installed_vehicle("Base.CarLightsPolice", Box::new(MemoryStore::new()));
         assert!(vehicle_has_battery_charge(&game.vehicles.live[&1].saved));
         let [x, y, _] = game.vehicles.live[&1].position();
         let mut now = 0;
@@ -5693,8 +5781,11 @@ local distributionTable = { CarNormal = { Normal = VehicleDistributions.Test } }
         game.advance_condition(24_000);
         assert!(!game.bodies[&2].condition.asleep && fatigue(&game) > after);
         game.on_client_command(2, &sleep);
+        assert!(game.bodies[&2].condition.asleep);
+        game.health_rules.sleep_allowed = false;
         game.on_client_command(2, &command(0, 2.0, Value::Bool(false)));
         assert!(!game.bodies[&2].condition.asleep);
+        game.health_rules.sleep_allowed = true;
         game.on_vehicle_packet(2, PacketType::VehicleExit, &vehicle::seat_change(1, 0, 1, None),
             crate::server_nanos() / 1_000_000);
         assert!(game.seated_position(2).is_none());
@@ -6439,6 +6530,66 @@ local distributionTable = { CarNormal = { Normal = VehicleDistributions.Test } }
             game.outbox.clear();
             game.vehicle_crash(1, 1, &command, now + 2);
             assert!(game.outbox.is_empty());
+        }
+    }
+
+    #[test]
+    fn sandbox_edits_control_vehicle_occupant_and_pedestrian_damage_independently() {
+        // Stock BaseVehicle.crash(85, true), truncated after division.
+        for (level, loss) in [(1, 44), (2, 53), (3, 65), (4, 77), (5, 94)] {
+            let mut game = crash_fixture(Box::new(MemoryStore::new()));
+            game.setup_m7_options("", None, None).unwrap();
+            game.load_services().unwrap();
+            game.login_account(3, std::net::Ipv4Addr::LOCALHOST.into(), &nec_proto::Login {
+                username: "bystander".into(),
+                password: crate::game::services::FIXTURE_VERIFIER.into(),
+                client_version: "42.23.0".into(),
+                auth_type: 1,
+            }).unwrap();
+            game.mark_services_joined(3);
+            let injuries = level % 2 == 0;
+            let mut packet = vec![];
+            let value = level.to_string();
+            nec_proto::connection::write_sandbox_options(&mut packet, &[
+                ("CarDamageOnImpact", value.as_str()),
+                ("PlayerDamageFromCrash", if injuries { "true" } else { "false" }),
+                ("DamageToPlayerFromHitByACar", value.as_str()),
+            ], "Apocalypse");
+            assert!(game.on_sandbox_options(3, &packet).is_none());
+            game.console_command("setrole bystander admin");
+            game.on_sandbox_options(3, &packet).unwrap();
+            game.console_command("setrole bystander user");
+            assert!(game.on_sandbox_options(3, &packet).is_none());
+            assert_eq!(game.sandbox.pedestrian_damage, level);
+            let now = 1236;
+            let (mut before, mut after) = crash_motion(&mut game, now, true);
+            before.speed_kmh = 85.0;
+            before.velocity = [85.0 / 3.6, 0.0, 0.0];
+            after.speed_kmh = 0.0;
+            after.velocity = [0.0; 3];
+            let car = game.vehicles.live.get_mut(&1).unwrap();
+            car.crash.note_motion(1, &before, &before, 0.0, now - 69);
+            car.crash.note_motion(1, &before, &after, 0.34, now);
+            game.vehicle_crash(1, 1, &Command {
+                slot: u8::MAX,
+                module: "vehicle".into(),
+                verb: "crash".into(),
+                args: vec![
+                    (Value::Text("vehicle".into()), Value::Number(1.0)),
+                    (Value::Text("amount".into()), Value::Number(85.0)),
+                    (Value::Text("front".into()), Value::Bool(true)),
+                ],
+            }, now + 1);
+            assert_eq!(game.vehicles.live[&1].saved.condition, [150 - loss, 150]);
+            let injured = |g: &Game, id| {
+                g.bodies[&id].condition.body.parts.iter().any(|p| p.health < 100.0)
+            };
+            for id in [1, 2] {
+                assert_eq!(injured(&game, id), injuries, "level {level}, occupant {id}");
+            }
+            assert!(!injured(&game, 3));
+            assert!(game.pedestrian_hit(3, 1, 30.0, 9.0, 1000));
+            assert_eq!(injured(&game, 3), level != 1, "level {level}");
         }
     }
 
@@ -8283,7 +8434,7 @@ impl Game {
         let car = self.vehicles.live.get(&id).ok_or("unknown vehicle")?;
         let driver = car.driver() == Some(actor);
         let mut engine = car.engine;
-        let starter_busy = car.starter_failure_until.is_some();
+        let starter_busy = car.starter_failure_until.is_some() || car.starter.is_some() || car.shutdown_until.is_some();
         let mut starter_failure = false;
         let mut saved = car.saved.clone();
         if let Operation::Pump(pump) = &job.operation {
@@ -8306,18 +8457,13 @@ impl Game {
         let mask = match &job.operation {
             Operation::Start if driver => {
                 if starter_busy {
-                    return Err("starter is still in its failed state");
+                    return Err("starter is busy");
                 }
                 if !engine {
                     let running_engine = saved
                         .parts
                         .get("Engine")
                         .is_some_and(|part| part.condition > 0);
-                    let has_fuel = saved.parts.get("GasTank").is_some_and(|tank| {
-                        tank.condition > 0
-                            && tank.item.is_some()
-                            && tank.fuel.is_some_and(|fuel| fuel > 0.0)
-                    });
                     let battery = saved
                         .parts
                         .get_mut("Battery")
@@ -8334,7 +8480,7 @@ impl Game {
                         .info(item.registry_id())
                         .and_then(|info| info.script.use_delta)
                         .unwrap_or(0.00001);
-                    if !running_engine {
+                    if !running_engine || saved.engine_quality == 0 {
                         return Err("engine cannot start this vehicle");
                     }
                     // Stock debits the attempt before checking the pre-attempt
@@ -8347,7 +8493,11 @@ impl Game {
                         .with_item_uses(&item, remaining_uses)
                         .ok_or("could not update battery charge")?;
                     battery.item = Some(item.into_bytes());
-                    engine = !starter_failure && has_fuel && (has_key || easy || saved.hotwired);
+                    engine = !starter_failure && (has_key || easy || saved.hotwired);
+                    if engine {
+                        // Do not bill hours spent parked with part updates asleep.
+                        saved.thermal_part_updates.insert("GasTank".into(), self.world_age);
+                    }
                     sync_part = self.vehicles.content.scripts[&saved.script]
                         .parts.iter().position(|part| part.name == "Battery");
                     vehicle::ENGINE | vehicle::PART_ITEM
@@ -8713,6 +8863,9 @@ impl Game {
             }
         }
         saved.entered |= first_open;
+        if matches!(job.operation, Operation::Install(..) | Operation::Uninstall | Operation::Fix(..)) {
+            saved.previous_attraction = None;
+        }
         Ok(VehicleActionResult {
             fix: fix_attempt,
             sync_part,
@@ -8852,10 +9005,8 @@ impl Game {
             .expect("validated vehicle");
         car.saved = saved;
         let started = engine && !car.engine && matches!(job.operation, Operation::Start);
-        let grant = engine && !car.engine && car.driver().is_some() && !car.driver_control;
-        if grant {
-            car.driver_control = true;
-            car.lease = None;
+        if started {
+            car.starter = Some(starter::Pending::begin(crate::server_nanos() / 1_000_000));
         }
         // BaseVehicle's ShuttingDown transition lets the driver apply the
         // local leave-key preference and send removeKeyFromIgnition.
@@ -8864,8 +9015,12 @@ impl Game {
         } else if engine || starter_failure {
             car.shutdown_until = None;
         }
-        car.engine = engine;
+        car.engine = engine && !started;
+        if matches!(job.operation, Operation::Stop) {
+            car.starter = None;
+        }
         if starter_failure {
+            car.failure_reason = ENGINE_NO_POWER;
             car.starter_failure_until = Some(crate::server_nanos() / 1_000_000 + STARTER_FAILURE_MS);
         }
         if let Some((kind, payload)) = fuel_update {
@@ -8903,17 +9058,8 @@ impl Game {
         if fix_failed {
             self.emit_character_audio(actor, "FixingItemFailed");
         }
-        // The local driver moves a carried key into the ignition on startup transitions.
-        if started {
-            for state in [ENGINE_STARTING, ENGINE_STARTING_SUCCESS] {
-                let car = &self.vehicles.live[&job.id];
-                let mut fields = Vec::new();
-                self.engine_fields(&mut fields, &self.vehicles.content.scripts[&car.saved.script], state, &car.saved);
-                let body = vehicle::delta(job.id, car.physics.position, vehicle::ENGINE, &fields);
-                self.vehicle_broadcast(job.id, None, PacketType::VehicleUpdate, &body);
-            }
-        }
-        let mask = mask | if grant { vehicle::AUTHORIZATION } else { 0 };
+        // A single Starting update moves the carried key into the ignition.
+        // The vehicle tick publishes the result and later grants driving authority.
         if mask != 0 {
             self.broadcast_vehicle_delta(job.id, mask, crate::server_nanos() / 1_000_000, sync_part);
         }
@@ -8933,6 +9079,11 @@ impl Game {
     }
 
     pub(super) fn publish_pump(&mut self, object: ObjectRef, amount: f32) {
+        // Infinite is a client-side override. Never overwrite the finite
+        // reserve in a loaded square with the virtual 1,000 units.
+        if self.sandbox.pump.infinite {
+            return;
+        }
         let at = (object.x, object.y, i32::from(object.z));
         let mut out = vec![1];
         put_i16(&mut out, object.index);
@@ -9155,6 +9306,36 @@ impl Game {
         }
     }
 
+    fn siren_sounding(&self, car: &Live) -> bool {
+        car.saved.siren > 0
+            && self.vehicles.content.scripts[&car.saved.script].lightbar
+            && !car
+                .saved
+                .parts
+                .get("lightbar")
+                .is_some_and(|p| p.condition <= 0)
+            && vehicle_has_battery_charge(&car.saved)
+    }
+
+    fn tick_siren_noise(&mut self, now: u64) {
+        if !self.vehicles.rules.siren_attracts || now < self.vehicles.siren_noise_due {
+            return;
+        }
+        self.vehicles.siren_noise_due = now + 1_000;
+        let sources: Vec<_> = self
+            .vehicles
+            .live
+            .values()
+            .filter(|car| self.siren_sounding(car))
+            .filter_map(|car| super::topology::position_square(car.position()))
+            .collect();
+        for at in sources {
+            // BaseVehicle.updateWorldSounds sends a repeating world sound.
+            // FMOD sound delivery is independent of this sandbox switch.
+            self.engine_noise(at, 100, 60, true);
+        }
+    }
+
     fn tick_engine_noise(&mut self, now: u64) {
         if now < self.vehicles.engine_noise_due {
             return;
@@ -9193,6 +9374,7 @@ impl Game {
 
     pub(super) fn tick_vehicle_audio(&mut self, now: u64) {
         self.tick_engine_noise(now);
+        self.tick_siren_noise(now);
         if now < self.vehicles.sound_tick {
             return;
         }
@@ -9204,9 +9386,10 @@ impl Game {
         for (&id, car) in &self.vehicles.live {
             // vehicleNetworkSound.Manager takes the largest active radius.
             // A door alarm requires a running engine, which already reaches farther.
-            let radius = if car.horn || car.saved.siren != 0 || car.saved.alarm_started.is_some() {
+            let siren = self.siren_sounding(car);
+            let radius = if car.horn || siren || car.saved.alarm_started.is_some() {
                 500.0
-            } else if car.engine || car.starter_failure_until.is_some() {
+            } else if car.engine || car.starter.is_some() || car.starter_failure_until.is_some() {
                 200.0
             } else if car.backup_beep {
                 150.0
@@ -9223,7 +9406,9 @@ impl Game {
                 id,
                 script: &car.saved.script,
                 position: [x, y, z],
-                engine_state: if car.starter_failure_until.is_some() {
+                engine_state: if let Some(pending) = car.starter {
+                    pending.state
+                } else if car.starter_failure_until.is_some() {
                     ENGINE_STARTING_FAILED
                 } else if car.engine {
                     5
@@ -9235,7 +9420,7 @@ impl Game {
                     | (i16::from(vehicle_has_battery_charge(&car.saved)) << 2)
                     | (i16::from(door_alarm) << 3)
                     | (i16::from(car.horn) << 4)
-                    | (i16::from(car.saved.siren > 0) << 5)
+                    | (i16::from(siren) << 5)
                     | (i16::from(car.physics.throttle > 0.0) << 7)
                     | (i16::from(car.saved.alarm_started.is_some()) << 9),
                 siren: car.saved.siren,

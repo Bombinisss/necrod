@@ -428,6 +428,26 @@ fn set_lua_number(table: &mut LuaTable, key: &str, value: f64) {
 }
 
 impl Game {
+    // Month-only worlds used July for fishing. Rebase absolute minutes once,
+    // in the same transaction that installs the full world calendar.
+    pub(super) fn rebase_fishing_clock(&self, start: super::health::WorldStart) -> io::Result<Option<StoreWrite>> {
+        let Some(bytes) = self.inventory.store().try_meta(STATE)? else { return Ok(None) };
+        let mut state: State = serde_json::from_slice(&bytes)?;
+        let origin = if state.stock_calendar {
+            Self::world_calendar_ms(self.world_age) / 60_000
+        } else {
+            12_370_020 + (self.world_age * 60.).floor() as i64
+        };
+        let shift = (Self::calendar_ms_from(self.world_age, start) / 60_000 - origin) as i32;
+        for stamp in state.chum.values_mut().chain(state.chum_full_at.values_mut())
+            .chain(state.schools.iter_mut().map(|school| &mut school.last_catch))
+        {
+            *stamp = stamp.saturating_add(shift);
+        }
+        state.stock_calendar = true;
+        state_write(&state).map(Some).map_err(io::Error::other)
+    }
+
     pub fn load_fishing(&mut self, media: Option<&Path>, seed: u64) -> io::Result<()> {
         let mut next: State = if let Some(bytes) = self.inventory.store().meta(STATE) {
             serde_json::from_slice(&bytes)?
@@ -581,7 +601,7 @@ impl Game {
                 let at = (x, y, i32::from(z as i8));
                 if self.near_site(actor, at, 16.0) {
                     if let Some(net) = self.fishing.nets.get(&at) {
-                        self.push(Target::Player(actor), kind, net_mod_data(at, net));
+                        self.push(Target::Player(actor), kind, net_mod_data(at, net, self.start));
                     }
                 }
             }
@@ -639,14 +659,14 @@ impl Game {
             .filter(|((_, y, _), _)| (min_y..min_y + 8).contains(y))
             .map(|(&(x, y, z), net)| {
                 let mut body = Vec::new();
-                table::write_save(&net_fields(net), &mut body);
+                table::write_save(&net_fields(net, self.start), &mut body);
                 (((x - min_x) as u8, (y - min_y) as u8, z), body)
             })
             .collect()
     }
 
     fn fishing_minutes(&self) -> i32 {
-        (Self::world_calendar_ms(self.world_age) / 60_000) as i32
+        (self.calendar_ms(self.world_age) / 60_000) as i32
     }
 
     fn fishing_action(&mut self, actor: i16, bytes: &[u8], ping: Option<i32>) {
@@ -1770,7 +1790,7 @@ impl Game {
                 sprite: net.sprite,
                 health: 1,
                 max_health: 1,
-                form: object_body("FishingNet", &net_fields(&net)),
+                form: object_body("FishingNet", &net_fields(&net, self.start)),
             };
             let offset = offset.unwrap_or(rows.len());
             if previous.is_none() {
@@ -1784,7 +1804,7 @@ impl Game {
             if previous.is_none() {
                 self.tell_topology_added(at, base + offset, &row);
             }
-            self.announce_m8_square(at, PacketType::ReceiveModData, net_mod_data(at, &net));
+            self.announce_m8_square(at, PacketType::ReceiveModData, net_mod_data(at, &net, self.start));
             self.fishing.nets.insert(at, net);
         } else {
             let offset = offset.ok_or("net object is missing")?;
@@ -1817,8 +1837,8 @@ impl Game {
     }
 }
 
-fn net_fields(net: &Net) -> Table {
-    let timestamp = Game::world_calendar_ms(net.updated) as f64;
+fn net_fields(net: &Net, start: super::health::WorldStart) -> Table {
+    let timestamp = Game::calendar_ms_from(net.updated, start) as f64;
     let mut fields = vec![field("fishingNetTS", Value::Number(timestamp))];
     if net.bait > 0.0 {
         fields.push(field("fishingNetBait", Value::Number(f64::from(net.bait))));
@@ -1826,12 +1846,12 @@ fn net_fields(net: &Net) -> Table {
     fields
 }
 
-fn net_mod_data(at: At, net: &Net) -> Vec<u8> {
+fn net_mod_data(at: At, net: &Net, start: super::health::WorldStart) -> Vec<u8> {
     let mut body = Vec::new();
     put_i32(&mut body, at.0);
     put_i32(&mut body, at.1);
     body.push(at.2 as i8 as u8);
-    table::write_save(&net_fields(net), &mut body);
+    table::write_save(&net_fields(net, start), &mut body);
     body
 }
 
@@ -2272,6 +2292,7 @@ mod tests {
         let data = nec_game::GameData::load(&media, "Muldraugh, KY").unwrap();
         let mut game = Game::new(data.inventory(Box::new(MemoryStore::new()), 29));
         game.set_world(data.world.clone());
+        game.start.month = 12;
         game.load_fishing(Some(&media), 29).unwrap();
         let crappie = "Base.BlackCrappie";
         for (length, model) in [
@@ -2385,6 +2406,7 @@ mod tests {
         let mut game = Game::new(data.inventory(Box::new(MemoryStore::new()), 29));
         game.set_world(data.world.clone());
         game.load_topology(Some(&media)).unwrap();
+        game.start.month = 12;
         game.load_fishing(Some(&media), 29).unwrap();
         game.prepare_character(1, "angler", 0, &[], &[], &[]).unwrap();
         game.positions.insert(1, (10723.5, 9250.5, 0.));
@@ -2446,6 +2468,7 @@ mod tests {
         let mut game = Game::new(data.inventory(Box::new(MemoryStore::new()), 29));
         game.set_world(data.world.clone());
         game.load_topology(Some(&media)).unwrap();
+        game.start.month = 12;
         game.load_fishing(Some(&media), 29).unwrap();
         assert_eq!(game.fishing.net_rewards.len(), 6);
         assert_eq!(game.fishing.baited_net_rewards.len(), 6);
@@ -2507,6 +2530,10 @@ mod tests {
         game.skew_ms = 4_000;
         game.tick();
         let net = game.fishing.nets[&at].clone();
+        assert_ne!(game.calendar_ms(net.updated), Game::world_calendar_ms(net.updated));
+        assert_eq!(net_fields(&net, game.start)[0], field(
+            "fishingNetTS", Value::Number(game.calendar_ms(net.updated) as f64)
+        ));
         assert!(game.own_inventory_item(1, &bag, net_id).is_none());
         let index = game.site(at).unwrap().sprites.len() as i16;
         let object = |index| {
@@ -2520,7 +2547,7 @@ mod tests {
         assert!(game.outbox.iter().any(|out| {
             out.target == Target::Player(2)
                 && out.kind == PacketType::ReceiveModData
-                && out.payload == net_mod_data(at, &net)
+                && out.payload == net_mod_data(at, &net, game.start)
         }));
         let (wx, wy) = (at.0.div_euclid(8), at.1.div_euclid(8));
         let square_data = game.fishing_net_square_data(wx, wy);
@@ -2528,7 +2555,7 @@ mod tests {
             square_data[0].0,
             (at.0.rem_euclid(8) as u8, at.1.rem_euclid(8) as u8, at.2)
         );
-        assert_eq!(&square_data[0].1, &net_mod_data(at, &net)[9..]);
+        assert_eq!(&square_data[0].1, &net_mod_data(at, &net, game.start)[9..]);
         let terrain = data.world.lookup_chunk(wx, wy);
         let nec_world::ChunkLookup::Chunk(ref chunk) = terrain else {
             panic!("net chunk missing")
@@ -2575,10 +2602,10 @@ mod tests {
         let rows = game.fishing.nets[&at].clone();
         assert!(rows.updated > net.updated);
         assert_eq!(
-            net_fields(&rows)[0],
+            net_fields(&rows, game.start)[0],
             field(
                 "fishingNetTS",
-                Value::Number(Game::world_calendar_ms(rows.updated) as f64)
+                Value::Number(game.calendar_ms(rows.updated) as f64)
             )
         );
         game.on_net_timed_action(
@@ -2782,6 +2809,32 @@ mod tests {
         game.outbox.clear();
         game.tick_fishing();
         assert!(game.outbox.is_empty());
+    }
+
+    #[test]
+    fn month_only_calendar_rebases_fishing_timers_once() {
+        let mut game = Game::new(Inventory::new(
+            Box::new(nec_game::fixtures::FakeMap), Box::new(MemoryStore::new()),
+            nec_game::fixtures::catalog(), LootTables::default(), 1,
+        ));
+        let now = game.fishing_minutes();
+        let mut state = State::default();
+        state.chum.insert(1, now + 160);
+        state.chum_full_at.insert(1, now + 60);
+        Schools::catch(&mut state, (15, 16, 0), now - 20);
+        game.inventory.store_mut().commit(&[
+            StoreWrite::put(Key::Meta("clock:start_month".into()), vec![12]),
+            state_write(&state).unwrap(),
+        ]).unwrap();
+        for _ in 0..2 {
+            game.load_world_start(&Default::default()).unwrap();
+            game.load_fishing(None, 0).unwrap();
+            let minute = game.fishing_minutes();
+            assert_ne!(minute, now);
+            assert_eq!(game.fishing.state.chum[&1], minute + 160);
+            assert_eq!(game.fishing.state.chum_full_at[&1], minute + 60);
+            assert_eq!(game.fishing.state.schools[0].last_catch, minute - 20);
+        }
     }
 
     #[test]

@@ -794,6 +794,100 @@ fn zone_camp_storage_survives_open_and_restore() {
 }
 
 #[test]
+fn story_floor_removal_resolves_synthetic_empty_only_after_literal_lookup() {
+    let media = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets");
+    let data = nec_game::GameData::load(&media, "Muldraugh, KY").unwrap();
+    let mut game = Game::new(data.inventory(Box::new(nec_persist::MemoryStore::new()), 52693652));
+    let catalog = game.inventory.catalog();
+    assert!(catalog.lookup("Base.WhiskeyEmpty").is_none());
+    assert!(catalog.lookup("Base.Whiskey").is_some());
+    assert!(catalog.lookup("Base.BeerCanEmpty").is_some());
+    for (enabled, list, expected) in [
+        (true, "Base.WhiskeyEmpty, BeerCanEmpty", vec!["Base.Whiskey"]),
+        (true, "Whiskey, Base.BeerCan", vec!["Base.BeerCanEmpty"]),
+        (true, "Base.Whiskey, Base.BeerCanEmpty", vec![]),
+        (false, "Whiskey, BeerCanEmpty", vec!["Base.Whiskey", "Base.BeerCanEmpty"]),
+    ] {
+        let mut sandbox = data.population.sandbox.clone();
+        sandbox.remove_story_loot = enabled;
+        sandbox.loot_item_removal_list = list.into();
+        game.set_sandbox(sandbox);
+        let mut out = Outdoor::default();
+        for name in ["Base.WhiskeyEmpty", "Base.BeerCanEmpty"] {
+            out.item(&mut game, [3556.5, 6702.5], name);
+        }
+        let actual: Vec<_> = out.edits.iter().map(|edit| {
+            let item = edit.insert.as_ref().unwrap();
+            game.inventory.catalog().info(item.registry_id()).unwrap().full_type.as_str()
+        }).collect();
+        assert_eq!(actual, expected, "{enabled} {list}");
+    }
+}
+
+#[test]
+fn story_bags_filter_placement_but_keep_explicit_contents() {
+    let media = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets");
+    let data = nec_game::GameData::load(&media, "Muldraugh, KY").unwrap();
+    let mut game = Game::new(data.inventory(Box::new(nec_persist::MemoryStore::new()), 523));
+    game.set_world(data.world.clone());
+    game.clutter = crate::game::story_clutter::Clutter::load(&media).unwrap();
+    let ring = "Base.Ring_Left_RingFinger_GoldDiamond";
+    let mut sandbox = data.population.sandbox.clone();
+    sandbox.remove_story_loot = true;
+    sandbox.loot_item_removal_list = format!("{ring},{}", pools::VAN_CAMP_BRIEFCASE.join(","));
+    let site = Site {
+        key: "story:zone:test:list".into(), name: "Forest".into(),
+        x: 13000, y: 1552, w: 20, h: 20,
+    };
+    data.world.with_square_reads(|| {
+        for (kind, outer) in [(VanCamp, "Base.Briefcase"), (TragicPicnic, "Base.Bag_PicnicBasket")] {
+            let reg = game.inventory.catalog().lookup(outer).unwrap();
+            for blocked in [false, true] {
+                let mut options = sandbox.clone();
+                if blocked {
+                    options.loot_item_removal_list.push_str(&format!(",{outer}"));
+                }
+                game.set_sandbox(options);
+                let mut plan = Plan {
+                    site: &site, rule: RULES.into_iter().find(|r| r.kind == kind).unwrap(),
+                    origin: (13010, 1565, 0), out: Outdoor::default(), car: None,
+                    shelters: 0, rng: Rng::new(73),
+                };
+                if kind == VanCamp {
+                    plan.bag(&mut game, outer, pools::VAN_CAMP_BRIEFCASE, 3, 4);
+                } else {
+                    plan.populate(&mut game).unwrap();
+                }
+                let out = &mut plan.out;
+                let placed = out.edits.iter().filter_map(|e| e.insert.as_ref())
+                    .position(|i| i.registry_id() == reg);
+                assert_eq!(placed.is_none(), blocked, "{kind:?}");
+                if blocked {
+                    assert!(out.bag_fills.is_empty());
+                    continue;
+                }
+                let item = out.edits[placed.unwrap()].insert.as_ref().unwrap();
+                let explicit = item.bag().unwrap().contents.items;
+                if kind == VanCamp {
+                    assert_eq!(explicit.len(), 3);
+                } else {
+                    assert!(matches!(out.bag_fills[&item.id()], nec_game::inventory::SceneBag::DoubleThenAppend(_)));
+                    assert_eq!(explicit.len(), 1);
+                    assert_eq!(Some(explicit[0].registry_id()), game.inventory.catalog().lookup(ring));
+                }
+                game.stage_scene_bags(&mut out.edits, &out.bag_fills, &mut vec![]).unwrap();
+                let items = out.edits[placed.unwrap()].insert.as_ref().unwrap().bag().unwrap().contents.items;
+                if kind == VanCamp {
+                    assert!(items.starts_with(&explicit));
+                } else {
+                    assert!(items.ends_with(&explicit));
+                }
+            }
+        }
+    });
+}
+
+#[test]
 fn sad_camp_floor_bags_use_their_own_stock_distributions() {
     let media = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets");
     let data = nec_game::GameData::load(&media, "Muldraugh, KY").unwrap();

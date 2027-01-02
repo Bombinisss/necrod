@@ -58,6 +58,10 @@ impl Foraging {
         Ok(preferred.or(last))
     }
 
+    pub(super) fn animal_path_allowed(&mut self, x: i32, y: i32) -> io::Result<bool> {
+        self.biomes.animal_path_allowed(x, y)
+    }
+
     pub(super) fn biome_names_at(&mut self, x: i32, y: i32) -> io::Result<Vec<String>> {
         Ok(self.biomes.at(x, y)?.map(|zone| zone.name.to_string()).collect())
     }
@@ -860,6 +864,7 @@ impl Game {
             definitions.zones.len()
         );
         let affinities = self.forage_affinities(&definitions);
+        self.replenishment = Default::default();
         self.foraging = Some(Foraging {
             biomes: BiomeZones::load(media, maps)?,
             definitions,

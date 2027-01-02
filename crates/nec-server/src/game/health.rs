@@ -808,7 +808,6 @@ impl Game {
         character.preferences = self.saved_player_preferences(online_id).unwrap_or_default();
         self.set_visual(online_id, character.visual.clone());
         character.condition = saved.condition;
-        character.condition.asleep &= self.health_rules.sleep_allowed;
         nec_game::thermal::initialize(&mut character.condition);
         character.on_fire = saved.on_fire;
         character.extra_info_flags = self.restore_admin_overrides(online_id, saved.admin_overrides);
@@ -1501,6 +1500,37 @@ pub(super) fn record_zombie_wound(
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct WorldStart {
+    year: u8,
+    pub(super) month: u8,
+    day: u8,
+    time: u8,
+    legacy_dawn: bool,
+}
+
+impl WorldStart {
+    pub(super) const DEFAULT: Self = Self { year: 1, month: 7, day: 9, time: 2, legacy_dawn: false };
+
+    fn hour(self) -> u8 {
+        [7, 9, 12, 14, 17, 21, 0, 2, 5][usize::from(self.time - 1)]
+    }
+
+    fn uses_previous_dawn(self) -> bool {
+        self.hour() <= 7 && !self.legacy_dawn
+    }
+
+    pub(super) fn initial_age(self) -> f64 {
+        // Stock increments nights on the first update from exactly 07:00.
+        if self.hour() == 7 && !self.legacy_dawn {
+            return 24.0;
+        }
+        // GameTime.getWorldAgeHours counts from 07:00, even on a
+        // new world created before dawn with zero nights survived.
+        f64::from((self.hour() + 17) % 24)
+    }
+}
+
 fn saved_world_age(inventory: &Inventory) -> Option<f64> {
     inventory
         .store()
@@ -1544,37 +1574,67 @@ impl Game {
     }
 
     pub(crate) fn set_health_rules(&mut self, rules: nec_game::condition::Rules) {
-        if self.health_rules.sleep_allowed && !rules.sleep_allowed {
-            let players: Vec<_> = self.bodies.keys().copied().collect();
-            for player in players {
-                self.wake_player(player, Target::Near);
-            }
-        }
+        // GameServer gates fast-forward on SleepAllowed. A reload does not send
+        // WakeUpPlayer to an existing sleeper or invalidate their pending wake.
         self.health_rules = rules;
     }
 
-    // A changed sandbox must not shift the calendar on a saved world.
-    // Worlds saved before this key existed always started in July.
-    pub(crate) fn load_start_month(&mut self, configured: u8) -> std::io::Result<()> {
-        const KEY: &str = "clock:start_month";
-        self.start_month = match self.inventory.store().try_meta(KEY)?.as_deref() {
-            Some([m @ 1..=12]) => *m,
-            Some(_) => return Err(std::io::Error::other("invalid saved start month")),
+    pub(crate) fn load_world_start(&mut self, configured: &nec_game::population::Sandbox) -> std::io::Result<()> {
+        const KEY: &str = "clock:start_v2";
+        let saved = self.inventory.store().try_meta(WORLD_AGE_KEY)?.is_some();
+        let start = match self.inventory.store().try_meta(KEY)?.as_deref() {
+            Some(&[year @ 1..=100, month @ 1..=12, day @ 1..=31, time @ 1..=9]) =>
+                WorldStart { year, month, day, time, legacy_dawn: time == 1 },
+            Some(&[year @ 1..=100, month @ 1..=12, day @ 1..=31, 1, 1]) =>
+                WorldStart { year, month, day, time: 1, legacy_dawn: false },
+            Some(_) => return Err(std::io::Error::other("invalid saved calendar start")),
             None => {
-                let month = if self.inventory.store().try_meta(WORLD_AGE_KEY)?.is_some() {
-                    7
-                } else {
-                    configured.clamp(1, 12)
+                let origin = match self.inventory.store().try_meta("clock:start_month")?.as_deref() {
+                    Some(&[month @ 1..=12]) => WorldStart { month, ..WorldStart::DEFAULT },
+                    Some(_) => return Err(std::io::Error::other("invalid saved start month")),
+                    None if saved => WorldStart::DEFAULT,
+                    None => WorldStart {
+                        year: configured.start_year.clamp(1, 100),
+                        month: configured.start_month.clamp(1, 12),
+                        day: configured.start_day.clamp(1, 31),
+                        time: configured.start_time.clamp(1, 9),
+                        legacy_dawn: false,
+                    },
                 };
-                self.inventory.store_mut().set_meta(KEY, &[month])?;
-                month
+                let mut record = vec![origin.year, origin.month, origin.day, origin.time];
+                // Existing four-byte 07:00 saves started at age zero. Preserve
+                // their date and every relative timer without shifting age.
+                if origin.time == 1 {
+                    record.push(1);
+                }
+                let mut writes = vec![StoreWrite::put(nec_persist::Key::Meta(KEY.into()), record)];
+                if origin != WorldStart::DEFAULT {
+                    writes.extend(self.rebase_fishing_clock(origin)?);
+                }
+                self.inventory.store_mut().commit(&writes)?;
+                origin
             }
         };
+        self.start = start;
+        if !saved {
+            self.world_age = start.initial_age();
+        }
         Ok(())
     }
 
     pub(crate) fn clock(&self) -> nec_proto::join::GameClock {
         self.clock_at(self.world_age)
+    }
+
+    pub(crate) fn network_clock(&self) -> nec_proto::join::GameClock {
+        let mut clock = self.clock();
+        // GameTime.update also runs on clients. An exact 07:00 snapshot
+        // would count the already credited night again on their next tick.
+        if clock.time_of_day == 7.0 {
+            clock.time_of_day = 7.0_f32.next_up();
+            clock.last_time_of_day = clock.time_of_day;
+        }
+        clock
     }
 
     pub(crate) fn clock_at(&self, age: f64) -> nec_proto::join::GameClock {
@@ -1585,10 +1645,12 @@ impl Game {
             time_of_day: hour,
             last_time_of_day: hour,
             nights_survived: nights,
-            month: i32::from(self.start_month) - 1,
+            year: 1992 + i32::from(self.start.year),
+            month: i32::from(self.start.month) - 1,
+            day: i32::from(self.start.day) - 1,
             ..GameClock::START
         };
-        let mut days = nights + i32::from(hour < 7.0);
+        let mut days = nights + i32::from(hour < 7.0) - i32::from(self.start.uses_previous_dawn());
         while days > 0 {
             let month_days = match clock.month {
                 1 if clock.year % 4 == 0 && (clock.year % 100 != 0 || clock.year % 400 == 0) => 29,
@@ -1596,7 +1658,7 @@ impl Game {
                 3 | 5 | 8 | 10 => 30,
                 _ => 31,
             };
-            let remainder = month_days - clock.day;
+            let remainder = (month_days - clock.day).max(1);
             if days < remainder {
                 clock.day += days;
                 break;
@@ -1612,16 +1674,21 @@ impl Game {
         clock
     }
 
-    pub(super) fn world_calendar_ms(age: f64) -> i64 {
-        Self::calendar_ms_for_month(age, 7)
+    pub(super) fn calendar_ms(&self, age: f64) -> i64 {
+        Self::calendar_ms_from(age, self.start)
     }
 
-    pub(super) fn calendar_ms_for_month(age: f64, month: u8) -> i64 {
+    pub(super) fn world_calendar_ms(age: f64) -> i64 {
+        Self::calendar_ms_from(age, WorldStart::DEFAULT)
+    }
+
+    pub(super) fn calendar_ms_from(age: f64, start: WorldStart) -> i64 {
         use chrono::{Local, NaiveDate, TimeDelta, TimeZone};
         // GameTime passes its zero-based `day` directly into GregorianCalendar's date.
-        let initial = NaiveDate::from_ymd_opt(1993, u32::from(month.clamp(1, 12)), 8)
+        let initial = NaiveDate::from_ymd_opt(1992 + i32::from(start.year), u32::from(start.month), 1)
             .and_then(|date| date.and_hms_opt(7, 0, 0))
-            .expect("valid stock calendar start");
+            .expect("valid stock calendar start")
+            + TimeDelta::days(i64::from(start.day) - 2 - i64::from(start.uses_previous_dawn()));
         let elapsed = TimeDelta::minutes((age * 60.0).floor() as i64);
         let local = initial.checked_add_signed(elapsed).unwrap_or(initial);
         Local
@@ -1688,7 +1755,7 @@ impl Game {
             map.set_growth_tick(self.erosion_time()[2]);
         }
         let fitness_clock = ((previous_world_age * 6.0).floor() != (self.world_age * 6.0).floor())
-            .then(|| Self::world_calendar_ms(self.world_age));
+            .then(|| self.calendar_ms(self.world_age));
         self.advance_vehicle_cabins();
         self.sample_carried_food_clock();
         // Stock tests the severe load roll once per body update. Never let packet
@@ -1923,7 +1990,7 @@ impl Game {
             || now / sync_interval != (now - elapsed) / sync_interval
         {
             self.clock_fast_forward = fast_forward;
-            let clock = self.clock();
+            let clock = self.network_clock();
             let payload = nec_proto::join::encode_sync_clock(
                 fast_forward,
                 clock.time_of_day,
@@ -1989,9 +2056,7 @@ impl Game {
         use nec_proto::zombie::PlayerPosition;
         let flags = self.player_motion_flags(player);
         let in_vehicle = self.seated_position(player).is_some();
-        let activity = if self.health_rules.sleep_allowed
-            && self.bodies.get(&player).is_some_and(|body| body.condition.asleep)
-        {
+        let activity = if self.bodies.get(&player).is_some_and(|body| body.condition.asleep) {
             Activity::Asleep
         } else if self.player_seating.contains_key(&player) || in_vehicle {
             Activity::Seated
@@ -2024,6 +2089,7 @@ impl Game {
             god_mode: self.player_god_mode(player),
             unlimited_endurance: self.player_unlimited_endurance(player),
             body_updates: 0,
+            single_update_multiplier: REFERENCE_UPDATE_MULTIPLIER * self.time_speed as f32,
             in_vehicle,
             clothing_discomfort,
             dragging_corpse: self.corpse_drags.contains_key(&player),
@@ -3936,18 +4002,68 @@ mod tests {
     }
 
     #[test]
+    fn sandbox_calendar_start_preserves_civil_date_across_dawn_and_restart() {
+        use nec_game::population::Sandbox;
+        let new_game = || Game::new(inventory(Box::new(MemoryStore::new()), fixtures::catalog()));
+        for (index, hour) in [7, 9, 12, 14, 17, 21, 0, 2, 5].into_iter().enumerate() {
+            let config = Sandbox::parse(&format!(
+                "StartYear = 4,\nStartMonth = 2,\nStartDay = 29,\nStartTime = {},", index + 1
+            ));
+            let mut game = new_game();
+            game.load_world_start(&config).unwrap();
+            let clock = game.clock();
+            assert_eq!((clock.year, clock.month, clock.day), (1996, 1, 28));
+            let initial_nights = i32::from(hour == 7);
+            let wire = game.network_clock();
+            assert_eq!(wire.nights_survived, initial_nights);
+            if hour == 7 {
+                assert!(wire.time_of_day > 7.0 && wire.time_of_day < 7.00001);
+                assert_eq!(wire.last_time_of_day, wire.time_of_day);
+            } else {
+                assert_eq!(wire.time_of_day, clock.time_of_day);
+            }
+            assert_eq!((clock.time_of_day, clock.nights_survived), (hour as f32, initial_nights));
+            let midnight = game.world_age + f64::from(24 - hour);
+            let march = game.clock_at(midnight);
+            assert_eq!((march.month, march.day, march.time_of_day), (2, 0, 0.0));
+            game.world_age += 24.0;
+            game.save_world_age();
+            game.load_world_start(&Sandbox::default()).unwrap();
+            let next = game.clock();
+            assert_eq!((next.year, next.month, next.day, next.nights_survived), (1996, 2, 0, 1 + initial_nights));
+            assert_eq!(next.time_of_day, hour as f32);
+        }
+        let mut game = new_game();
+        game.load_world_start(&Sandbox::parse("StartYear=4, StartMonth=2, StartDay=29, StartTime=9,")).unwrap();
+        let dawn = game.clock_at(24.1);
+        assert_eq!((dawn.day, dawn.nights_survived), (28, 1));
+        let mut legacy = new_game();
+        legacy.inventory.store_mut().set_meta("clock:start_month", &[12]).unwrap();
+        legacy.load_world_start(&Sandbox::default()).unwrap();
+        assert_eq!((legacy.clock().year, legacy.clock().month, legacy.clock().day), (1993, 11, 8));
+        legacy.inventory.store_mut().set_meta("clock:start_v2", &[4, 2, 29, 1]).unwrap();
+        legacy.world_age = 24.25;
+        legacy.save_world_age();
+        legacy.load_world_start(&Sandbox::default()).unwrap();
+        let old = legacy.clock();
+        assert_eq!((old.month, old.day, old.nights_survived, old.time_of_day), (2, 0, 1, 7.25));
+        legacy.inventory.store_mut().set_meta("clock:start_v2", &[1, 7, 9, 0]).unwrap();
+        assert!(legacy.load_world_start(&Sandbox::default()).is_err());
+    }
+
+    #[test]
     fn start_month_drives_calendar_and_survives_sandbox_changes() {
         let sandbox = nec_game::population::Sandbox::parse("StartMonth = 1,");
         let new_game = || Game::new(inventory(Box::new(MemoryStore::new()), fixtures::catalog()));
         let mut game = new_game();
-        game.load_start_month(sandbox.start_month).unwrap();
+        game.load_world_start(&sandbox).unwrap();
         assert_eq!(game.clock().month, 0);
-        game.load_start_month(7).unwrap();
+        game.load_world_start(&Default::default()).unwrap();
         game.world_age += 31.0 * 24.0;
         assert_eq!((game.clock().month, game.clock().day), (1, 8));
         let mut legacy = new_game();
         legacy.inventory.store_mut().set_meta(WORLD_AGE_KEY, &2f64.to_be_bytes()).unwrap();
-        legacy.load_start_month(1).unwrap();
+        legacy.load_world_start(&sandbox).unwrap();
         assert_eq!(legacy.clock().month, 6);
     }
 
@@ -4701,7 +4817,9 @@ mod tests {
             0
         );
         game.advance_condition(1_000);
-        assert_eq!(fatigue(&game), 0.0);
+        let one_update = 0.0000345 * 0.3 * REFERENCE_UPDATE_MULTIPLIER
+            * (30.0 / game.sandbox.minutes_per_day()) as f32;
+        assert!((fatigue(&game) - one_update).abs() < 1e-6);
         game.setup_m7_options("SleepAllowed=true\nSleepNeeded=false", None, None)
             .unwrap();
         send_sleep(&mut game);
@@ -4785,12 +4903,20 @@ mod tests {
         let mut disabled = enabled.clone();
         disabled.sleep_allowed = false;
         game.set_health_rules(disabled);
-        assert_eq!(game.outbox.len(), 1);
-        assert_eq!(game.outbox[0].target, Target::Near);
-        assert_eq!(game.outbox[0].kind, PacketType::WakeUpPlayer);
-        assert_eq!(game.outbox[0].payload, 10i16.to_be_bytes());
-        game.set_health_rules(enabled);
+        assert!(game.outbox.is_empty());
+        assert!(is_asleep(&game));
+        send_sleep(&mut game);
+        assert!(is_asleep(&game));
+        assert_eq!(
+            PlayerPosition::movement_flags(&game.latest_player_motion[&10]).unwrap(),
+            PlayerPosition::ASLEEP
+        );
+        assert!(!game.outbox.iter().any(|p| p.kind == PacketType::WakeUpPlayer));
+        game.on_wake_up_player(10, &0i16.to_be_bytes());
         assert!(!is_asleep(&game));
+        send_sleep(&mut game);
+        assert!(!is_asleep(&game));
+        game.set_health_rules(enabled);
 
         send_sleep(&mut game);
         game.outbox.clear();
@@ -4804,8 +4930,10 @@ mod tests {
         send_sleep(&mut game);
         game.session_gone(10);
         assert!(!game.latest_player_motion.contains_key(&10));
+        game.health_rules.sleep_allowed = false;
         let saved = game.resume_profile(30, "sleeper", 0).unwrap().condition;
         assert!(saved.asleep);
+        game.health_rules.sleep_allowed = true;
         game.advance_condition(92_000);
         let resumed = game.resume_profile(30, "sleeper", 0).unwrap();
         assert!(resumed.condition.asleep);
@@ -4888,6 +5016,17 @@ mod tests {
         sync(&game, false);
 
         game.dead.insert(20);
+        assert!(game.all_living_players_asleep());
+        let enabled = game.health_rules.clone();
+        let mut disabled = enabled.clone();
+        disabled.sleep_allowed = false;
+        game.set_health_rules(disabled);
+        assert!(!game.all_living_players_asleep());
+        let before = game.world_age;
+        game.advance_condition(4_000);
+        assert!((game.world_age - before - ordinary_hour_step).abs() < 1e-9);
+        assert!(game.bodies[&10].condition.asleep);
+        game.set_health_rules(enabled);
         assert!(game.all_living_players_asleep());
         game.session_gone(10);
         assert!(!game.all_living_players_asleep());

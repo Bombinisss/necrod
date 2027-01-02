@@ -39,13 +39,13 @@ impl Force {
 pub(super) type Zones = HashMap<String, Vec<Shape>>;
 
 #[derive(Debug, Clone)]
-pub(super) enum Shape {
+pub(crate) enum Shape {
     Rect(i32, i32, i32, i32),
     Polygon(Vec<Point64>),
 }
 
 impl Shape {
-    fn parse(zone: &Table) -> Option<Self> {
+    pub(crate) fn parse(zone: &Table) -> Option<Self> {
         match zone.string("geometry") {
             Some("polygon") => {
                 let coordinates = &zone.table("points")?.array;
@@ -68,7 +68,7 @@ impl Shape {
         }
     }
 
-    fn contains(&self, x: i32, y: i32) -> bool {
+    pub(crate) fn contains(&self, x: i32, y: i32) -> bool {
         match self {
             Self::Rect(l, t, w, h) => x >= *l && x < l + w && y >= *t && y < t + h,
             Self::Polygon(points) => {

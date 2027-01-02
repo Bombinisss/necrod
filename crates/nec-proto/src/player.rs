@@ -84,6 +84,8 @@ pub struct PlayerCharacter {
     known_recipes: Vec<String>,
     pub craft_history: std::collections::BTreeMap<String, (i32, f64)>,
     read_book_ids: Vec<i16>,
+    /// IsoGameCharacter stores the night each title was read, independent of skill pages.
+    pub read_literature: std::collections::BTreeMap<String, i32>,
     pub condition: Condition,
     pub on_fire: bool,
     pub self_cheats: crate::join::PlayerCheats,
@@ -104,6 +106,7 @@ impl PlayerCharacter {
             known_recipes: Vec::new(),
             craft_history: Default::default(),
             read_book_ids: Vec::new(),
+            read_literature: Default::default(),
             condition: Condition::default(),
             on_fire: false,
             self_cheats: Default::default(),
@@ -255,8 +258,12 @@ impl PlayerCharacter {
         out.extend([5, 6, 9, 10, 12, 7, 8, 14, 11, 13, 2, 3, 4]
             .map(|ordinal| u8::from(self.self_cheats.0[ordinal])));
         out.extend_from_slice(&[0, 0]);
-        // 59 (60,61 repeated)  readLiterature — none
-        put_i32(&mut out, 0);
+        // 59 (60,61 repeated)  readLiterature
+        put_i32(&mut out, self.read_literature.len() as i32);
+        for (title, day) in &self.read_literature {
+            write_utf(&mut out, title);
+            put_i32(&mut out, *day);
+        }
         // 62 (63 repeated)  readPrintMedia — none
         put_i32(&mut out, 0);
         // 64  lastAnimalPet
@@ -702,6 +709,25 @@ mod tests {
             with_items.encode().len(),
             plain.encode().len() + 4 + 4 + crate::item::ItemRecord::plain(5, 77).as_bytes().len()
         );
+    }
+
+    #[test]
+    fn read_literature_writes_title_and_day_ahead_of_print_media() {
+        let mut reader = PlayerCharacter::new((0., 0., 0.), "reader", default_survivor_desc("A", "B"));
+        let empty = reader.encode();
+        reader.read_literature.insert("Novel".to_owned(), 3);
+        reader.read_literature.insert("Łódź".to_owned(), 365);
+        let full = reader.encode();
+        let mut expected = Vec::from(2i32.to_be_bytes());
+        for (title, day) in [("Novel", 3i32), ("Łódź", 365)] {
+            expected.extend((title.len() as i16).to_be_bytes());
+            expected.extend(title.as_bytes());
+            expected.extend(day.to_be_bytes());
+        }
+        let start = full.windows(expected.len()).position(|w| w == expected).unwrap();
+        assert_eq!(&full[..start], &empty[..start]);
+        assert_eq!(&empty[start..start + 4], &[0; 4]);
+        assert_eq!(&full[start + expected.len()..], &empty[start + 4..]);
     }
 
     #[test]

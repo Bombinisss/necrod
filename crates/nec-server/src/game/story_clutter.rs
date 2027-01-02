@@ -754,9 +754,11 @@ fn restaurant_story_items_use_stock_helpers_and_age_before_streaming() {
     game.inventory.configure_loot(&game.sandbox, true);
     game.sandbox.remove_story_loot = true;
     game.sandbox.loot_item_removal_list = "Pizza".into();
+    game.inventory.configure_loot(&game.sandbox, false);
     assert!(!game.inventory.story_item_allowed(&game.sandbox, "Base.Pizza"));
     assert!(game.inventory.story_item_allowed(&game.sandbox, "Base.PlasticFork"));
     game.sandbox.loot_item_removal_list = "Base.PlasticFork".into();
+    game.inventory.configure_loot(&game.sandbox, false);
     assert!(!game.inventory.story_item_allowed(&game.sandbox, "Base.PlasticFork"));
 }
 

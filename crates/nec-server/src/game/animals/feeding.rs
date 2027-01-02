@@ -164,6 +164,10 @@ impl Game {
                 self.hourly_needs(record, species, false, speed, hour, false);
                 if record.health <= 0. { break }
                 self.eat_trailer_food(record, species, &mut cargo, true);
+                if self.predator_strikes(record, species, hour, 1) {
+                    record.health = 0.;
+                    break;
+                }
             }
             record.updated = updated;
             record.shelter_unloaded_at = None;

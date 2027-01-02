@@ -282,25 +282,43 @@ fn parse_outfits(text: &str, tag: &str) -> HashMap<String, Outfit> {
     outfits
 }
 
-struct OutfitRng(u64, u64, u64);
+struct OutfitRng {
+    state: [u64; 2],
+    seed: u64,
+    min_brightness: f32,
+}
 
 impl OutfitRng {
     fn new(mut seed: u64) -> Self {
         use crate::outfit_table::splitmix64;
-        Self(splitmix64(&mut seed), splitmix64(&mut seed), seed)
+        Self {
+            state: [splitmix64(&mut seed), splitmix64(&mut seed)],
+            seed,
+            min_brightness: 0.2,
+        }
+    }
+
+    fn for_clothing(seed: u64, catalog: &ItemCatalog) -> Self {
+        Self {
+            min_brightness: if catalog.allow_dark_tints { 0.1 } else { 0.2 },
+            ..Self::new(seed)
+        }
     }
 
     fn resume_after_item_creation(&mut self) {
         // Item creation restores OutfitRNG.getSeed(), the SplitMix cursor,
         // through setSeed. The resulting xoroshiro state starts a new stream.
-        *self = Self::new(self.2);
+        *self = Self {
+            min_brightness: self.min_brightness,
+            ..Self::new(self.seed)
+        };
     }
 
     fn next(&mut self) -> u32 {
-        let result = self.0.wrapping_add(self.1) as u32;
-        let mixed = self.1 ^ self.0;
-        self.0 = self.0.rotate_left(55) ^ mixed ^ (mixed << 14);
-        self.1 = mixed.rotate_left(36);
+        let result = self.state[0].wrapping_add(self.state[1]) as u32;
+        let mixed = self.state[1] ^ self.state[0];
+        self.state[0] = self.state[0].rotate_left(55) ^ mixed ^ (mixed << 14);
+        self.state[1] = mixed.rotate_left(36);
         result
     }
 
@@ -323,8 +341,8 @@ impl OutfitRng {
     fn tint(&mut self) -> [u8; 3] {
         let hue = self.unit() * 6.0;
         let saturation = self.unit() * 0.6;
-        // The stock client's NoBlackClothes option defaults to true.
-        let value = 0.2 + self.unit() * (0.9 - 0.2);
+        // OutfitRNG.randomImmutableColor changes only the lower brightness bound.
+        let value = self.min_brightness + self.unit() * (0.9 - self.min_brightness);
         let fraction = hue.fract();
         let low = value * (1.0 - saturation);
         let falling = value * (1.0 - saturation * fraction);
@@ -720,10 +738,15 @@ impl OutfitItems {
     }
 
     /// Initialize a fresh item's visual from its installed clothing asset.
-    pub(crate) fn item_visual(&self, info: &crate::inventory::ItemInfo, seed: u64) -> Option<ItemVisual> {
+    pub(crate) fn item_visual(
+        &self,
+        info: &crate::inventory::ItemInfo,
+        seed: u64,
+        catalog: &ItemCatalog,
+    ) -> Option<ItemVisual> {
         let stem = info.script.clothing_item.as_deref()?;
         let asset = self.assets.get(stem)?;
-        let mut visual = self.roll_visual(stem, asset, &mut OutfitRng::new(seed));
+        let mut visual = self.roll_visual(stem, asset, &mut OutfitRng::for_clothing(seed, catalog));
         visual.full_type.clone_from(&info.full_type);
         Some(visual)
     }
@@ -927,25 +950,32 @@ impl OutfitItems {
         catalog: &ItemCatalog,
         attachment_chance: u8,
     ) -> OutfitAppearance {
-        self.roll_appearance(outfit, female, seed, no_hat, catalog, attachment_chance)
+        self.roll_appearance(outfit, female, seed, no_hat, catalog, attachments::Rules {
+            chance: attachment_chance, age_days: 0., filter: None,
+        })
             .map_or_else(OutfitAppearance::default, |(appearance, _)| appearance)
     }
 
     pub fn live_appearance(
         &self,
         (outfit, female, seed): (&str, bool, u64),
-        catalog: &ItemCatalog,
+        inventory: &crate::inventory::Inventory,
         sandbox: &crate::population::Sandbox,
         age_days: f32,
         general_rng: &mut crate::loot::Rng,
     ) -> OutfitAppearance {
+        let catalog = inventory.catalog();
         let Some((mut appearance, mut rng)) = self.roll_appearance(
             outfit,
             female,
             seed,
             false,
             catalog,
-            sandbox.chance_of_attached_weapon,
+            attachments::Rules {
+                chance: sandbox.chance_of_attached_weapon,
+                age_days,
+                filter: sandbox.remove_zombie_loot.then_some(inventory),
+            },
         ) else {
             return OutfitAppearance::default();
         };
@@ -989,14 +1019,14 @@ impl OutfitItems {
         seed: u64,
         no_hat: bool,
         catalog: &ItemCatalog,
-        attachment_chance: u8,
+        rules: attachments::Rules<'_>,
     ) -> Option<(OutfitAppearance, OutfitRng)> {
         let (mut appearance, mut rng) = self.dress(outfit, female, seed, no_hat, catalog)?;
         rng.below(100); // The client chooses the rot stage before selecting its skin texture.
         rng.below(4);
         self.roll_attachments(
             outfit,
-            attachment_chance,
+            rules,
             catalog,
             &mut appearance,
             &mut rng,
@@ -1038,7 +1068,7 @@ impl OutfitItems {
         zombie: bool,
     ) -> Option<(OutfitAppearance, OutfitRng)> {
         let definition = self.outfit(outfit, female)?;
-        let mut rng = OutfitRng::new(seed);
+        let mut rng = OutfitRng::for_clothing(seed, catalog);
         let mut garments = if zombie {
             self.roll_underwear(female, catalog, &mut rng)
         } else {
@@ -1133,6 +1163,64 @@ mod tests {
         );
         assert_eq!(outfits.worn_stems("Agent", false, 1), ["Male"]);
         assert!(outfits.worn_stems("Nobody", true, 1).is_empty());
+    }
+
+    #[test]
+    fn no_black_clothes_changes_only_new_random_tints_in_the_configured_world() {
+        use crate::population::Sandbox;
+
+        let media = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets");
+        let data = crate::GameData::load(&media, "Muldraugh, KY").unwrap();
+        let mut inventory = data.inventory(Box::new(nec_persist::MemoryStore::new()), 19);
+        let shirt = data.items.lookup("Base.Tshirt_WhiteTINT").unwrap();
+        let tint = |catalog: &ItemCatalog, seed: u64| {
+            catalog
+                .build(shirt, 11, seed)
+                .unwrap()
+                .visual()
+                .unwrap()
+                .tint
+                .unwrap()
+        };
+        let brightness = |tint: [u8; 3]| *tint.iter().max().unwrap();
+        let default = Sandbox::default();
+        assert!(default.no_black_clothes);
+        inventory.configure_loot(&default, true);
+        let original = inventory.catalog().build(shirt, 11, 12).unwrap();
+        let saved = original.visual().unwrap().tint.unwrap();
+        let file = Sandbox::parse("NoBlackClothes = false,");
+        let changed = default
+            .clone()
+            .with_options(&[("NoBlackClothes".into(), "false".into())].into());
+        assert!(!file.no_black_clothes && !changed.no_black_clothes);
+        assert!(
+            !file
+                .overridden_by("NoBlackClothes = bogus,")
+                .no_black_clothes
+        );
+        inventory.configure_loot(&changed, false);
+        assert_eq!(original.visual().unwrap().tint, Some(saved));
+        let mut dark = 0;
+        for seed in 0..1024 {
+            let normal = brightness(tint(&data.items, seed));
+            let allowed = brightness(tint(inventory.catalog(), seed));
+            assert!((51..=230).contains(&normal));
+            assert!((26..=normal).contains(&allowed));
+            dark += usize::from(allowed < 51);
+
+            let mut rng = OutfitRng::for_clothing(seed, inventory.catalog());
+            let mut control = OutfitRng::new(seed);
+            rng.resume_after_item_creation();
+            control.resume_after_item_creation();
+            control.unit(); // Hue
+            control.unit(); // Saturation
+            let value = 0.1 + (0.9 - 0.1) * control.unit();
+            assert_eq!(brightness(rng.tint()), (255.0 * value).round() as u8);
+            assert_eq!(rng.next(), control.next());
+        }
+        assert!((80..=180).contains(&dark), "{dark}");
+        inventory.configure_loot(&default, false);
+        assert_eq!(tint(inventory.catalog(), 12), saved);
     }
 
     #[test]

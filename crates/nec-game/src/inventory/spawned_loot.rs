@@ -21,6 +21,8 @@ impl CargoKeys {
 pub enum SceneBag {
     Ground([f32; 3]),
     Double([f32; 3]),
+    /// Explicit story items are inserted after both capacity-limited rolls.
+    DoubleThenAppend([f32; 3]),
 }
 
 struct SpawnRoll<'a, 'b> {
@@ -138,7 +140,7 @@ impl Inventory {
         writes: &mut Vec<StoreWrite>,
         pick: &mut CarPicker<'_>,
     ) -> Result<ItemRecord, Reject> {
-        let (SceneBag::Ground(position) | SceneBag::Double(position)) = fill;
+        let (SceneBag::Ground(position) | SceneBag::Double(position) | SceneBag::DoubleThenAppend(position)) = fill;
         let mut roll = SpawnRoll {
             inventory: self,
             bag_path: Vec::new(),
@@ -152,7 +154,7 @@ impl Inventory {
         };
         let filled = match fill {
             SceneBag::Ground(_) => roll.fill_bag(item, f32::INFINITY, true, false, None)?,
-            SceneBag::Double(_) => {
+            SceneBag::Double(_) | SceneBag::DoubleThenAppend(_) => {
                 let info = self
                     .catalog
                     .info(item.registry_id())
@@ -162,11 +164,16 @@ impl Inventory {
                     return Ok(item);
                 };
                 let mut bag = item.bag().ok_or(Reject::Unsupported("road contents"))?;
+                let after = matches!(fill, SceneBag::DoubleThenAppend(_))
+                    .then(|| std::mem::take(&mut bag.contents.items));
                 let mut rng = Rng::new(self.seed ^ (item.id() as u64).rotate_left(27));
                 let cap = bag.contents.capacity as f32;
                 roll.bag_path.push(item.registry_id());
                 for _ in 0..2 {
                     roll.fill(dist, &mut rng, &mut bag.contents, Draw::NamedBag, cap)?;
+                }
+                if let Some(items) = after {
+                    bag.contents.items.extend(items);
                 }
                 item.with_bag(&bag)
                     .ok_or(Reject::Unsupported("road bag encoding"))?
@@ -527,6 +534,7 @@ impl SpawnRoll<'_, '_> {
                     return Spawn::Added;
                 }
             }
+            item = catalog.loot_quality(item, inv.seed, list, vehicle && list.is_shop, !vehicle);
             item = info.prepare_loot_food(item, list, inv.seed);
             weight += catalog.weight(&item);
             data.items.push(item);

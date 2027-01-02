@@ -231,6 +231,7 @@ pub fn content() -> ItemContent {
         reading_feedback: Default::default(),
         skill_labels: Default::default(),
         subject_books: Default::default(),
+        magazine_labels: Default::default(),
     }
 }
 

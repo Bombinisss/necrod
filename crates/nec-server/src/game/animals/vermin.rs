@@ -1,5 +1,7 @@
 //! IsoChunk.AddCorpses vermin on the ground floor. getSquareRegion()
 //! falls back to "General", so an unnamed region is still eligible.
+mod trash;
+
 use super::{key_number, At, ContainerId, Game, ItemEdit, PacketType, Rng};
 
 #[derive(Debug, PartialEq, Clone, Copy)]
@@ -7,6 +9,8 @@ enum Tag {
     Poor,
     Rich,
     University,
+    Gas2Go,
+    Fossoil,
     Trailer,
     RichLoot,
     OtherZombie,
@@ -27,6 +31,8 @@ impl Zone {
             ("ZombiesType", "StreetPoor") => Tag::Poor,
             ("ZombiesType", "Rich") => Tag::Rich,
             ("ZombiesType", "University") => Tag::University,
+            ("ZombiesType", "Fossoil") => Tag::Fossoil,
+            ("ZombiesType", "Gas2Go") => Tag::Gas2Go,
             ("ZombiesType", _) => Tag::OtherZombie,
             ("LootZone", "Rich") => Tag::RichLoot,
             ("LootZone", _) => Tag::OtherLoot,
@@ -272,6 +278,14 @@ impl Game {
         self.zombie_zone_at(x, y) == Some(Tag::Rich)
     }
 
+    pub(in crate::game) fn station_brand_at(&self, x: i32, y: i32) -> Option<&'static str> {
+        match self.zombie_zone_at(x, y)? {
+            Tag::Gas2Go => Some("Gas2Go"),
+            Tag::Fossoil => Some("Fossoil"),
+            _ => None,
+        }
+    }
+
     fn zombie_zone_at(&self, x: i32, y: i32) -> Option<Tag> {
         self.animals
             .vermin
@@ -279,7 +293,7 @@ impl Game {
             .find(|zone| {
                 matches!(
                     zone.tag,
-                    Tag::Rich | Tag::Poor | Tag::University | Tag::OtherZombie
+                    Tag::Rich | Tag::Poor | Tag::University | Tag::Gas2Go | Tag::Fossoil | Tag::OtherZombie
                 ) && zone.contains(x, y)
             })
             .map(|zone| zone.tag)
@@ -593,11 +607,7 @@ impl Game {
                 .any(|(z, floor)| on(z.x, z.y, f32::from(floor)))
     }
 
-    pub(in crate::game) fn corpse_vermin(&mut self, at: At, rng: &mut Rng) {
-        let index = self.sandbox.current_rat_index(self.world_age);
-        if index == 0 || self.vehicle_intersects_square(at) || self.water_tile(at) {
-            return;
-        }
+    fn vermin_neighborhood(&self, at: At) -> (bool, bool, bool) {
         let mut zombie = None;
         let mut loot = None;
         let mut trailer = false;
@@ -615,18 +625,17 @@ impl Game {
                 }
             }
         }
-        let (chance, max) = odds(
-            index,
+        (
             trailer || zombie == Some(Tag::Poor),
             zombie == Some(Tag::Rich) || loot == Some(Tag::RichLoot),
-        );
-        if rng.below(chance) >= index {
-            return;
-        }
-        let count = 1 + rng.below(max - 1);
-        let lab = self.map.as_ref().is_some_and(|map| {
+            zombie == Some(Tag::University),
+        )
+    }
+
+    fn vermin_lab(&self, at: At, university: bool) -> bool {
+        self.map.as_ref().is_some_and(|map| {
             map.building_id_at(at.0, at.1, at.2).is_some_and(|id| {
-                zombie == Some(Tag::University)
+                university
                     || map.building_rooms(id).iter().any(|(_, room)| {
                         matches!(
                             room.name.as_str(),
@@ -634,7 +643,21 @@ impl Game {
                         )
                     })
             })
-        });
+        })
+    }
+
+    pub(in crate::game) fn corpse_vermin(&mut self, at: At, rng: &mut Rng) {
+        let index = self.sandbox.current_rat_index(self.world_age);
+        if index == 0 || self.vehicle_intersects_square(at) || self.water_tile(at) {
+            return;
+        }
+        let (poor, rich, university) = self.vermin_neighborhood(at);
+        let (chance, max) = odds(index, poor, rich);
+        if rng.below(chance) >= index {
+            return;
+        }
+        let count = 1 + rng.below(max - 1);
+        let lab = self.vermin_lab(at, university);
         let breed = if lab && rng.below(3) != 0 {
             "white"
         } else {

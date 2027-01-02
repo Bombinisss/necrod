@@ -203,6 +203,9 @@ impl Game {
             }
             _ => return None,
         }
+        if matches!(command.verb.as_str(), "repair" | "repairPart") {
+            saved.previous_attraction = None;
+        }
         // Commit all parts in one record. Per-part deltas keep large cars
         // bounded and refresh the corresponding storage capacity.
         let write = saved.write().ok()?;
@@ -318,6 +321,52 @@ mod tests {
                 .map(|(k, v)| (Value::Text((*k).into()), v.clone())),
         );
         command
+    }
+
+    #[test]
+    fn attraction_edit_waits_for_part_stats_while_engine_modifier_is_live() {
+        let (store, fail) = store_with_failure_injection(Box::new(MemoryStore::new()));
+        let mut game =
+            super::super::tests::installed_vehicle("Base.ModernCarLightsMeadeSheriff", store);
+        game.setup_m7_options("", None, None).unwrap();
+        game.load_services().unwrap();
+        game.login_account(
+            1,
+            std::net::Ipv4Addr::LOCALHOST.into(),
+            &nec_proto::Login {
+                username: "driver".into(),
+                password: crate::game::services::FIXTURE_VERIFIER.into(),
+                client_version: "42.23.0".into(),
+                auth_type: 1,
+            },
+        )
+        .unwrap();
+        game.mark_services_joined(1);
+        let level = |game: &Game, saved: &Saved| {
+            game.engine_loudness(&game.vehicles.content.scripts[&saved.script], saved)
+        };
+        let initial = level(&game, &game.vehicles.live[&1].saved);
+        assert!(initial > 0);
+        for rate in ["2", "5"] {
+            game.edit_vehicle_options(
+                &[("ZombieAttractionMultiplier".to_string(), rate.into())].into(),
+            );
+            assert_eq!(level(&game, &game.vehicles.live[&1].saved), initial);
+        }
+        let car = &game.vehicles.live[&1].saved;
+        let reload: Saved = serde_json::from_slice(&serde_json::to_vec(car).unwrap()).unwrap();
+        assert!(reload.previous_attraction.is_none());
+        assert!(level(&game, &reload) >= initial * 5);
+        let repair = request("repair", &[]);
+        game.on_vehicle_command(1, &repair, 1);
+        assert_eq!(level(&game, &game.vehicles.live[&1].saved), initial);
+        game.console_command("setrole driver admin");
+        fail();
+        game.on_vehicle_command(1, &repair, 2);
+        assert_eq!(level(&game, &game.vehicles.live[&1].saved), initial);
+        game.on_vehicle_command(1, &repair, 3);
+        assert!(game.vehicles.live[&1].saved.previous_attraction.is_none());
+        assert!(level(&game, &game.vehicles.live[&1].saved) >= initial * 5);
     }
 
     #[test]

@@ -1911,6 +1911,11 @@ impl Game {
                     ));
                 }
             }
+        }
+        // An empty pump can add a sign on an earlier square. Resolve all
+        // authored fixtures before taking the snapshot of placed objects.
+        for square in &terrain.squares {
+            let at = (wx * 8 + i32::from(square.x), wy * 8 + i32::from(square.y), square.z);
             for (local, row) in self.objects_on_site(at).iter().enumerate() {
                 let snapshot = self.chunk_brush_fire(at, row);
                 let row = snapshot.as_ref().unwrap_or(row);
@@ -2255,7 +2260,7 @@ impl Game {
             self.set_laundry_state(machine, Default::default());
         }
         for reserve in pump_reserves {
-            self.publish_pump(reserve.object, reserve.amount);
+            self.publish_new_pump(reserve);
         }
         if publish_regions {
             self.publish_region_changes(&region_changes);

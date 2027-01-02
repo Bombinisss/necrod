@@ -6,7 +6,11 @@ use nec_proto::{PacketType, Reader};
 use serde::{Deserialize, Serialize};
 
 mod lighting;
+mod cycles;
 mod front;
+mod erosion_clock;
+mod snow;
+pub(super) use erosion_clock::ErosionClock;
 mod thunder;
 use lighting::{LightInput, Palette, Solar};
 use nec_proto::connection::ErosionSeason;
@@ -208,8 +212,8 @@ pub(super) struct Climate {
     wet: f32,
     puddles: f32,
     mud: f32,
-    snow: f32,
-    last_snow: f32,
+    #[serde(flatten)]
+    snowpack: snow::Snowpack,
     previous_rain: bool,
     #[serde(default = "normal_climate_setting")]
     temperature_setting: u8,
@@ -222,7 +226,7 @@ pub(super) struct Climate {
     #[serde(skip)]
     palette: Palette,
     #[serde(skip)]
-    no_fog: bool,
+    cycles: cycles::Cycles,
     #[serde(skip)]
     next_puddles: u64,
     #[serde(skip)]
@@ -239,15 +243,14 @@ impl Default for Climate {
             wet: 0.0,
             puddles: 0.0,
             mud: 0.0,
-            snow: 0.0,
-            last_snow: 0.0,
+            snowpack: snow::Snowpack::default(),
             previous_rain: false,
             temperature_setting: normal_climate_setting(),
             rain_setting: normal_climate_setting(),
             thunder: thunder::Thunder::default(),
             lighting_seed: 0,
             palette: Palette::default(),
-            no_fog: false,
+            cycles: cycles::Cycles::default(),
             next_puddles: 0,
             wait_since: None,
         }
@@ -288,7 +291,6 @@ impl Climate {
             return false;
         }
         let elapsed = ((step - self.known_tick) as f32 / 6.0).min(72.0);
-        let day_changed = step.div_euclid(144) != self.known_tick.div_euclid(144);
         let previous_age = self.known_tick as f64 * MINUTES_PER_TICK / 60.0;
         self.known_tick = step;
         let mut transition = self
@@ -310,30 +312,27 @@ impl Climate {
             transition = true;
         }
         let hour = age.floor();
-        if self.period.is_none() && hour > previous_age.floor() {
+        if self.cycles.weather == 1 && self.period.is_none() && hour > previous_age.floor() {
             let time = (clock.time_of_day - age.fract() as f32).round().rem_euclid(24.0);
             if let Some((cooling, strength)) = self.front_at(hour, time) {
                 self.period = self.generated(age, clock, cooling, strength);
                 transition = true;
             }
         }
-        let rain = self.floats(age, clock)[3];
+        if self.period.is_some() && self.cycles.weather < 3 {
+            self.cycles.snow_override = None;
+        }
+        let values = self.floats(age, clock);
+        let rain = values[3];
         self.wet = (self.wet + (rain * 0.65 - 0.13) * elapsed).clamp(0.0, 1.0);
         self.puddles = (self.puddles + (self.wet * rain * 0.19 - 0.06) * elapsed).clamp(0.0, 1.0);
         self.mud = self.wet * self.puddles;
-        if day_changed {
-            self.last_snow = self.snow;
-        }
-        if self.is_snow(age, clock) {
-            self.snow = (self.snow + rain * 0.1 * elapsed).min(1.0);
-        } else {
-            self.snow = (self.snow - elapsed * 0.08).max(0.0);
-        }
+        self.sample_snow(age, clock, Some(values));
         transition
     }
 
     fn air_temperature(&self, age: f64, clock: GameClock) -> f32 {
-        self.temperature_for_solar(age, &Solar::configured(clock, self.season))
+        self.temperature_for_solar(age, &self.sky(clock))
     }
 
     fn air_mass_frequency(&self) -> f64 {
@@ -394,6 +393,9 @@ impl Climate {
         if self.overrides.snow.0 {
             return self.overrides.snow.1;
         }
+        if let Some(snow) = self.cycles.snow_override {
+            return snow;
+        }
         let temp = self.overrides.values[4];
         let temp = if temp.0 {
             temp.1
@@ -405,7 +407,7 @@ impl Climate {
     }
 
     fn floats(&self, age: f64, clock: GameClock) -> [f32; 13] {
-        self.conditions(age, clock, &Solar::configured(clock, self.season)).0
+        self.conditions(age, clock, &self.sky(clock)).0
     }
 
     fn conditions(
@@ -464,7 +466,7 @@ impl Climate {
             sky.night(),
             rain,
             temperature - cooling,
-            if self.no_fog { 0.0 } else { wet_fog },
+            wet_fog,
             wind,
             (age as f32 / 12.0).sin(),
             (0.09 + rain).min(1.0),
@@ -473,6 +475,7 @@ impl Climate {
             daylight,
             self.outdoor_humidity(age, temperature),
         ];
+        self.cycles.apply(age, self.lighting_seed, &mut values);
         for (value, (enabled, forced)) in values.iter_mut().zip(self.overrides.values) {
             if enabled {
                 *value = forced;
@@ -486,7 +489,7 @@ impl Climate {
     }
 
     fn packet(&self, age: f64, clock: GameClock) -> Vec<u8> {
-        let (climate, color, fog_strength) = self.conditions(age, clock, &Solar::configured(clock, self.season));
+        let (climate, color, fog_strength) = self.conditions(age, clock, &self.sky(clock));
         let mut out = vec![0];
         for value in climate {
             put_f32(&mut out, value);
@@ -503,13 +506,16 @@ impl Climate {
         }
         out.push(self.is_snow(age, clock).into());
         for value in [
-            climate[8], climate[8], climate[4], self.snow, climate[3], climate[6],
+            // ClimateManager transmits both noise samples unscaled. The
+            // dedicated server leaves the legacy airMassDaily field at zero.
+            self.front_noise(age), 0.0, self.front_noise(age - 48.0),
+            self.snow_fraction(), self.snowpack.strength(), climate[6],
         ] {
             put_f32(&mut out, value);
         }
         out.push((fog_strength > 0.0 || climate[5] > 0.0).into());
         put_f32(&mut out, fog_strength.max(climate[5]));
-        out.push((self.snow > 0.01).into());
+        out.push(self.snowpack.winter_sprites.into());
         self.write_period(age, &mut out);
         out
     }
@@ -536,7 +542,8 @@ impl Climate {
         put_i32(&mut out, growth);
         put_i32(&mut out, ticks);
         put_i32(&mut out, epoch);
-        out.extend_from_slice(&[(self.snow * 100.0) as u8, (self.last_snow * 100.0) as u8]);
+        // ErosionMain's two legacy snow counters are unused in 42.23.
+        out.extend_from_slice(&[0, 0]);
         put_f32(&mut out, clock.time_of_day);
         out
     }
@@ -589,12 +596,7 @@ impl Game {
         }) {
             self.climate.palette = Palette::from_lua(&lua);
         }
-        self.climate.no_fog = sandbox.lines().any(|line| {
-            let line = line.split("--").next().unwrap_or("");
-            line.split_once('=').is_some_and(|(name, value)| {
-                name.trim() == "FogCycle" && value.trim().trim_end_matches(',').trim() == "2"
-            })
-        });
+        self.climate.configure_cycles(self.world_age, &nec_game::population::Sandbox::parse(sandbox));
         Ok(())
     }
 
@@ -609,16 +611,16 @@ impl Game {
     }
 
     pub(super) fn plant_progress(&self) -> (u8, f32) {
-        Solar::configured(self.clock(), self.climate.season).plant_progress(self.climate.seasonal_bounds())
+        self.climate.sky(self.clock()).plant_progress(self.climate.seasonal_bounds())
     }
 
     pub(super) fn plant_season(&self) -> u8 {
-        Solar::configured(self.clock(), self.climate.season).weather_season(self.climate.seasonal_bounds())
+        self.climate.sky(self.clock()).weather_season(self.climate.seasonal_bounds())
     }
 
     pub(super) fn queue_weather(&self) -> ([f32; 6], u8, u8) {
         let clock = self.clock();
-        let sky = Solar::configured(clock, self.climate.season);
+        let sky = self.climate.sky(clock);
         let (values, _, _) = self.climate.conditions(self.world_age, clock, &sky);
         let angle = values[7];
         let degrees = if angle > 0.0 {
@@ -631,42 +633,6 @@ impl Game {
         let rain = if self.climate.is_snow(self.world_age, clock) { 0.0 } else { values[3] };
         ([self.air_temperature(), values[12], rain, values[6] * 120.0, degrees, values[5]],
             sky.weather_season(self.climate.seasonal_bounds()), sky.moon_phase())
-    }
-
-    /// ErosionMain counts ten-minute updates from the 09:00 world start.
-    /// Epoch counts calendar midnights, independently of growth speed.
-    pub fn erosion_time(&self) -> [i32; 4] {
-        self.erosion_at(Climate::ten_minute(self.world_age))
-    }
-
-    fn erosion_at(&self, step: i64) -> [i32; 4] {
-        let epoch = ((step + 42) / 144) as i32;
-        // GameTime.minutesMod starts at -1, so 09:00 already counts once.
-        let elapsed = (step - 11).max(0).min(i64::from(i32::MAX)) as i32;
-        let days = self.sandbox.erosion_days;
-        let unit = match self.sandbox.erosion_speed {
-            _ if days > 0 => 144,
-            1 => 144 / 5,
-            2 => 72,
-            4 => 288,
-            5 => 720,
-            _ => 144,
-        };
-        let prior = f32::from(self.sandbox.time_since_apocalypse.saturating_sub(1)) * 30.0;
-        let (ticks, growth) = if days < 0 {
-            (0, 0)
-        } else if days > 0 {
-            let initial = ((prior / days as f32).min(1.0) * 100.0) as i32;
-            let growth = if elapsed == 0 { initial } else {
-                (elapsed as f32 / 144.0 / days as f32 * 100.0) as i32
-            };
-            (elapsed, growth)
-        } else {
-            let duration = (unit * 100) as f32 / 144.0;
-            let initial = ((prior / duration).min(1.0) * 100.0) as i32;
-            (elapsed % unit, initial + elapsed / unit)
-        };
-        [unit, ticks, growth, epoch]
     }
 
     pub fn erosion_season(&self) -> &ErosionSeason {
@@ -704,7 +670,7 @@ impl Game {
             month: (self.clock().month + 1) as u8,
             rain: f64::from(self.precipitation()),
             puddles: f64::from(self.climate.puddles),
-            snow: f64::from(self.climate.snow),
+            snow: f64::from(self.climate.snowpack.strength()),
         }
     }
 
@@ -733,7 +699,7 @@ impl Game {
 
     pub(super) fn thermal_weather(&self) -> nec_game::thermal::Weather {
         let clock = self.clock();
-        let sky = Solar::configured(clock, self.climate.season);
+        let sky = self.climate.sky(clock);
         let (climate, _, _) = self.climate.conditions(self.world_age, clock, &sky);
         nec_game::thermal::Weather {
             air: climate[4],
@@ -747,7 +713,7 @@ impl Game {
 
     pub(super) fn after_dawn(&self) -> bool {
         let clock = self.clock();
-        let dawn = Solar::configured(clock, self.climate.season).dawn;
+        let dawn = self.climate.sky(clock).dawn;
         clock.time_of_day > dawn && clock.time_of_day < dawn + 2.0
     }
 
@@ -796,7 +762,7 @@ impl Game {
     }
 
     pub(super) fn air_temperature(&self) -> f32 {
-        self.climate.air_temperature(self.world_age, self.clock())
+        self.climate.floats(self.world_age, self.clock())[4]
     }
 
     /// The ten-minute step and its consumers must use the same weather.
@@ -816,6 +782,9 @@ impl Game {
             }
         } else {
             self.climate.wait_since = None;
+            if self.climate.snowpack.due(self.world_age) {
+                self.climate.sample_snow(self.world_age, self.clock(), None);
+            }
         }
         self.tick_thunder(now);
         true
@@ -1860,10 +1829,8 @@ mod tests {
         let seed = (0..256)
             .find(|&seed| sky.dawn_fog(seed, mean).1 == 1.0)
             .unwrap();
-        let mut climate = Climate {
-            no_fog: true,
-            ..Climate::seed(seed, 2.0)
-        };
+        let mut climate = Climate::seed(seed, 2.0);
+        climate.configure_cycles(2.0, &nec_game::population::Sandbox::parse("FogCycle = 2,"));
         let (values, color, strength) = climate.conditions(2.0, clock, &sky);
         assert!(strength >= 0.2);
         assert_eq!(values[1], 0.8);

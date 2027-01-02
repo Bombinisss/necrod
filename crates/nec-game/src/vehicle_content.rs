@@ -44,6 +44,7 @@ pub enum DoorCreation {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ThermalUpdate {
     Battery,
+    GasTank,
     Engine,
     Headlight,
     Heater,
@@ -123,6 +124,9 @@ pub struct Script {
     pub engine_idle_speed: f32,
     pub engine_repair_level: u8,
     pub speed: f32,
+    pub mass: f32,
+    pub gear_count: u8,
+    pub lightbar: bool,
     pub animal_capacity: f32,
     pub damage_protection: Option<f32>,
     pub lacks_lighter: bool,
@@ -492,6 +496,7 @@ fn update_part(part: &mut Part, properties: &[Node]) {
             if let Some(update) = attribute(content, "update") {
                 part.thermal_update = match update {
                     "Vehicles.Update.Battery" => Some(ThermalUpdate::Battery),
+                    "Vehicles.Update.GasTank" => Some(ThermalUpdate::GasTank),
                     "Vehicles.Update.Engine" => Some(ThermalUpdate::Engine),
                     "Vehicles.Update.Headlight" => Some(ThermalUpdate::Headlight),
                     "Vehicles.Update.Heater" => Some(ThermalUpdate::Heater),
@@ -636,7 +641,9 @@ fn compile(name: String, nodes: &[Node], templates: &BTreeMap<String, Vec<Node>>
         engine_quality: number("engineQuality", 100),
         engine_idle_speed: scalar(&resolved, "engineIdleSpeed").unwrap_or(750.0),
         engine_repair_level: number("engineRepairLevel", 0).clamp(0, 10) as u8,
-        speed: number("maxSpeed", 120) as f32,
+        speed: scalar(&resolved, "maxSpeed").unwrap_or(120.0),
+        mass: scalar(&resolved, "mass").unwrap_or(800.0),
+        gear_count: number("gearRatioCount", 4).clamp(1, 8) as u8,
         animal_capacity: attribute(&resolved, "animalTrailerSize")
             .and_then(|value| value.parse().ok())
             .unwrap_or(0.0),
@@ -669,6 +676,7 @@ fn compile(name: String, nodes: &[Node], templates: &BTreeMap<String, Vec<Node>>
             continue;
         }
         match kind.as_str() {
+            "lightbar" => script.lightbar = !properties.is_empty(),
             "sound" => {
                 if let Some(horn) = attribute(&properties, "horn") {
                     script.horn_enabled = !horn.trim().is_empty();

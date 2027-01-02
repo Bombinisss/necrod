@@ -1,6 +1,6 @@
 # Necrod
 
-**v0.2.0 · Public Alpha**
+**v0.3.0 · Public Alpha**
 
 Necrod is an independent multiplayer server for **Project Zomboid 42.23.0**,
 written in Rust. It serves the map, runs the world simulation and saves
@@ -17,37 +17,36 @@ affiliation with or endorsement from The Indie Stone. See
 [third-party notices](THIRD_PARTY_NOTICES.md) for the separate terms covering
 Project Zomboid files and dependencies.
 
-## What's new in 0.2.0
+## What's new in 0.3.0
 
-- **Administration.** Edit custom roles, permissions, player stats and
-  inventories. Selected admin powers survive a restart and are checked
-  against the player's current role. Account actions and player incidents
-  have separate audit records.
-- **World editing.** Place interactive furniture, doors and windows with
-  the brush tools. Edit fences, enclosures, vehicles and livestock.
-  Some debug controls require the updated Necrod-Sync client mod.
-- **Exploration and population.** Each account keeps its map discoveries
-  across reconnects. Newly discovered rooms can spawn zombies independently
-  of the surrounding area's population quota.
-- **Vehicles and keys.** Parked cars and road scenes use regional vehicle
-  models, paint, wear and fuel settings. Keys found in buildings, bags or
-  on zombies can unlock vehicles in loaded areas and keep that link across
-  restarts.
-- **Power and food.** Food ages in map containers and player-built storage.
-  Refrigerated displays and appliances spanning multiple tiles account for
-  changes in grid and generator power.
-- **Server settings.** Joining players receive the active sandbox preset
-  and grouped settings. Operators can configure word lists for account
-  names and chat. See [server options](#serveroptionsini) below.
-- **Gameplay.** Fixes cover automatic drinking, fishing rewards, moving
-  filled storage, garment repairs, tire pressure, radio batteries and
-  timed actions. Administration and mod compatibility are still partial.
+- **World time and weather.** New worlds remember the starting year, month,
+  day and time. Fishing nets and animal records follow the saved calendar.
+  Changes to day, weather and fog cycles reach connected players.
+- **Farming.** Rain cover, soil, seasons, nearby plants and pests affect
+  crops. An eligible player who finishes harvesting can earn farming XP
+  even if someone else planted the crop.
+- **Loot and equipment.** Rooms remember visits made before loot respawn
+  was enabled. Container loot can vary in remaining uses, condition and
+  sharpness. Weapon wear persists across sessions.
+- **Vehicles.** Engines crank before they start and can fail or retry.
+  Switching pumps to unlimited fuel and back preserves finite reserves.
+- **Survival.** Reading takes time and repeat reads respect saved cooldowns.
+  Recipe magazines teach recipes on completion. Disabling sleep leaves
+  current sleepers free to wake normally.
+- **Wildlife.** New areas can generate migration routes from the world seed.
+  Tracks and discoveries persist. Predator settings affect roosts.
 
-**Upgrading from 0.1.0?** Run `save` and `quit` on the old server. Back up
-the entire save directory before starting 0.2.0. Install the matching
-executable and assets together. This release reads earlier player profiles
-and writes version 6. To return to 0.1.0, restore the backup along with
-the old server files. The old server cannot read version 6 profiles.
+### Upgrading from 0.2.0
+
+Run `save` and `quit` on the old server and wait for it to exit. Back up
+the entire save directory, including settings. Extract the new server and
+assets together into a fresh directory. Start with a copy of the save and
+check the date and player accounts before reopening the server.
+
+The first load keeps the saved start month, fills in the earlier default
+date and time, and adjusts fishing timers to the saved calendar. To roll
+back, stop the new server and restore both the 0.2.0 files and the untouched
+backup. Changes made after the backup will be lost.
 
 ## Run a server
 

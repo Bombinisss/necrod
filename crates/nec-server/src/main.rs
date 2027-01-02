@@ -492,7 +492,7 @@ fn serve_world(
     nec_game::foraging::WildFood::load_or_create(store.as_mut(), seed)?;
     let outfit_seeds = nec_game::outfit_table::load_or_create(store.as_mut(), seed)?;
     let mut game = game::Game::new(data.inventory(store, seed));
-    game.load_start_month(data.population.sandbox.start_month)?;
+    game.load_world_start(&data.population.sandbox)?;
     game.client_mods = client_mod_ids(options);
     game.checksum_index = checksum::Index::load(options_path)?;
     game.load_attachment_locations(media);
@@ -2309,7 +2309,7 @@ fn handle_connect_coop(
                 Err(reason) => Some(reason),
                 Ok((id, position, name)) => {
                     let mut player = join::ConnectedPlayer::new(slot, id, position, &name);
-                    player.clock = game.clock();
+                    player.clock = game.network_clock();
                     game.effective_role(id).apply(&mut player);
                     game.apply_player_identity(id, &mut player);
                     player.safety = game.restore_join_safety(id);
@@ -2448,7 +2448,7 @@ fn send_join(
     player_index: u8,
     game: &mut game::Game,
 ) -> io::Result<()> {
-    let clock = game.clock();
+    let clock = game.network_clock();
     let mut player = join::ConnectedPlayer::new(
         player_index,
         session.online_id,
@@ -2565,6 +2565,7 @@ fn send_loaded_chunk(
         // origin is one of the client's later requests.
         game.prepare_adjacent_roads(session.chunks.adjacent_requests(wx, wy));
         game.prepare_story_zones(wx, wy)?;
+        game.prepare_trash_vermin(wx, wy, chunk)?;
         game.prepare_trashed_apertures(wx, wy, chunk)?;
     }
     // A worker may have read authored terrain before a pickup committed on the
@@ -2739,6 +2740,7 @@ fn send_login_bootstrap(
     let respawn_build = sandbox.loot_respawn.construction_prevents.to_string();
     let day_length = sandbox.day_length.to_string();
     let minutes_per_page = sandbox.minutes_per_page.to_string();
+    let literature_cooldown = sandbox.literature_cooldown.to_string();
     let temperature = sandbox.temperature.to_string();
     let rain = sandbox.rain.to_string();
     let maximum_fire_fuel_hours = sandbox.maximum_fire_fuel_hours.to_string();
@@ -2835,6 +2837,7 @@ fn send_login_bootstrap(
         ("LootItemRemovalList", sandbox.loot_item_removal_list.as_str()),
         ("DayLength", day_length.as_str()),
         ("MinutesPerPage", minutes_per_page.as_str()),
+        ("LiteratureCooldown", literature_cooldown.as_str()),
         ("Temperature", temperature.as_str()),
         ("Rain", rain.as_str()),
         ("MaximumFireFuelHours", maximum_fire_fuel_hours.as_str()),
@@ -2939,7 +2942,7 @@ fn send_login_bootstrap(
         &game.client_mods,
         game.erosion_season(),
         game.erosion_time(),
-        game.clock(),
+        game.network_clock(),
         game.sandbox_preset(),
     );
     send_request_data(socket, session, RequestId::ConnectionDetails, &details)?;

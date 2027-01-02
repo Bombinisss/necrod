@@ -1764,6 +1764,7 @@ fn the_installs_population_inputs_load_and_the_spawner_fills_the_starting_area()
                 ..nec_game::population::PopulationTiming::default()
             },
             locked_houses: 6,
+            literature_cooldown: 45,
             generator_spawning: 4,
             erosion_speed: 4,
             hours_for_corpse_removal: 216.0,

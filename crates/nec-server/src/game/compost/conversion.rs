@@ -131,7 +131,7 @@ mod tests {
         let data = nec_game::GameData::load(&nec_game::find_media_dir().unwrap(), "Muldraugh, KY")
             .unwrap();
         let mut game = setup(&data, Box::new(nec_persist::MemoryStore::new()));
-        game.start_month = 1;
+        game.start.month = 1;
         game.world_age = 1.;
         assert_eq!(game.plant_season(), 5);
         assert!(game.site(AT).unwrap().room.is_none());

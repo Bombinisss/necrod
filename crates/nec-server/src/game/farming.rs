@@ -7,7 +7,9 @@ use nec_game::inventory::ItemEdit;
 use nec_game::loot::Rng;
 use nec_persist::{Key, StoreWrite};
 use nec_proto::fluid::FluidContainer;
-use nec_proto::health::{perk_level, SavedProfile};
+use nec_proto::health::perk_level;
+#[cfg(test)]
+use nec_proto::health::SavedProfile;
 use nec_proto::inventory::ContainerId;
 use nec_proto::services::{put_i16, put_i32, put_utf};
 use nec_proto::table::{self, Command, Table, Value};
@@ -20,7 +22,7 @@ use std::path::Path;
 
 mod authored;
 mod moisture;
-use moisture::{decay_hours, moisture_tick, MoistureStep};
+use moisture::{moisture_tick, MoistureStep};
 
 const FARM: &str = "farming";
 const PREFIX: &str = "m8:plot:";
@@ -63,6 +65,9 @@ struct Plot {
     owner: i16,
     #[serde(default)]
     owner_profile: Option<String>,
+    // Dedicated ISSeedActionNew stores getPlayerNum(), not the online ID.
+    #[serde(default)]
+    seed_slot: Option<i16>,
     #[serde(default)]
     harvest_cycle: u32,
     #[serde(default)]
@@ -76,6 +81,11 @@ struct Plot {
 }
 
 impl Plot {
+    fn stress_multiplier(&self) -> f32 {
+        let curse = if self.cursed { 2.0 } else { 1.0 };
+        curse * if self.weeds { 2.0 } else { 1.0 }
+    }
+
     fn water_needed(&self, crop: &Crop) -> i32 {
         if self.stage > 0 {
             crop.later_water.unwrap_or(crop.water)
@@ -192,7 +202,7 @@ impl Plot {
             boolean("exterior", self.exterior),
             boolean("hasSeed", seed),
             boolean("hasVegetable", mature),
-            boolean("badCare", self.bad_care || self.health < 30.0),
+            boolean("badCare", self.bad_care),
             boolean("hasWeeds", self.weeds),
             boolean("cursed", self.cursed),
             boolean("compost", self.compost),
@@ -230,7 +240,7 @@ pub struct FarmRules {
     resilience: u8,
     growing_seasons: bool,
     speed: f64,
-    amount: u8,
+    kill_inside: bool,
     place_aboveground: bool,
 }
 
@@ -240,15 +250,19 @@ impl Default for FarmRules {
             resilience: 3,
             growing_seasons: true,
             speed: 1.0,
-            amount: 3,
+            kill_inside: true,
             place_aboveground: false,
         }
     }
 }
 
 impl FarmRules {
-    pub fn overlay(mut self, lua: &str) -> Self {
-        for (key, value) in nec_game::population::sandbox_options(lua) {
+    pub fn overlay(self, lua: &str) -> Self {
+        self.with_options(nec_game::population::sandbox_options(lua))
+    }
+
+    fn with_options<'a>(mut self, values: impl Iterator<Item = (&'a str, &'a str)>) -> Self {
+        for (key, value) in values {
             match key {
                 "PlantResilience" => {
                     self.resilience = value.parse().unwrap_or(self.resilience).clamp(1, 5)
@@ -262,9 +276,7 @@ impl FarmRules {
                         .unwrap_or(self.speed)
                         .clamp(0.1, 100.0)
                 }
-                "FarmingAmountNew" => {
-                    self.amount = value.parse().unwrap_or(self.amount).clamp(1, 5)
-                }
+                "KillInsideCrops" => self.kill_inside = value == "true",
                 "PlaceDirtAboveground" => self.place_aboveground = value == "true",
                 _ => {}
             }
@@ -308,6 +320,7 @@ enum Action {
     Fertilize(OwnedItem),
     Cure(OwnedItem, u8, usize),
     Harvest(u32),
+    TimedHarvest(u32),
     Destroy,
     Remove,
 }
@@ -390,10 +403,16 @@ pub(super) fn object_body(name: &str, fields: &Table) -> Form {
 }
 
 impl Game {
-    fn farm_plot_owner(&self, plot: &Plot) -> Option<i16> {
+    fn farm_seed_slot(&self, plot: &Plot) -> Option<i16> {
+        if let Some(slot) = plot.seed_slot {
+            return Some(slot);
+        }
+        // Old saves only identify a planter by profile. Never infer a slot
+        // from a recycled network ID or an unowned map crop.
         let profile = Key::Meta(plot.owner_profile.clone()?);
-        self.bodies.keys().copied().find(|&actor| {
-            self.inventory.loaded_player_profile_key(actor).as_ref() == Some(&profile)
+        self.slots.iter().find_map(|(&actor, &slot)| {
+            (self.inventory.loaded_player_profile_key(actor).as_ref() == Some(&profile))
+                .then_some(slot)
         })
     }
 
@@ -405,7 +424,7 @@ impl Game {
         let owner = if crop.is_none() {
             plot.owner
         } else {
-            self.farm_plot_owner(plot).unwrap_or(-1)
+            self.farm_seed_slot(plot).unwrap_or(-1)
         };
         plot.state(crop, owner)
     }
@@ -420,40 +439,6 @@ impl Game {
             .map_or(0, |body| perk_level(body.condition.farming_xp, false))
     }
 
-    fn prepare_harvest_xp(
-        &self,
-        plot: &Plot,
-        records: &mut Vec<StoreWrite>,
-    ) -> Result<Option<(i16, nec_game::body_damage::BodyHealth)>, &'static str> {
-        let Some(profile) = plot.owner_profile.as_ref() else {
-            return Ok(None);
-        };
-        let modifier = if plot.bad_care || plot.health < 30.0 {
-            -15.0
-        } else {
-            25.0
-        };
-        let gain = (plot.health / 2.0 + modifier).clamp(1.0, 100.0);
-        if let Some(actor) = self.farm_plot_owner(plot) {
-            let mut body = self.bodies[&actor].clone();
-            self.award_xp(actor, &mut body.condition, "Farming", gain);
-            records.push(
-                self.profile_write(actor, &body)
-                    .ok_or("missing plot owner profile")?,
-            );
-            return Ok(Some((actor, body)));
-        }
-        let key = Key::Meta(profile.clone());
-        if let Some(bytes) = self.inventory.store().get(&key) {
-            let mut saved =
-                SavedProfile::decode(&bytes).map_err(|_| "invalid plot owner profile")?;
-            self.experience
-                .award_for_descriptor(&mut saved.condition, &saved.descriptor, "Farming", gain);
-            records.push(StoreWrite::put(key, saved.encode()));
-        }
-        Ok(None)
-    }
-
     pub(super) fn season_recipes(&self) -> impl Iterator<Item = &str> {
         self.farming.definitions.values().filter_map(|crop| crop.season_recipe.as_deref())
     }
@@ -461,6 +446,12 @@ impl Game {
     pub(super) fn replace_crop_definitions(&mut self, crops: std::collections::HashMap<String, Crop>) {
         self.farming.definitions = crops;
         self.index_map_crops();
+    }
+
+    pub(super) fn apply_farm_options(&mut self, options: &std::collections::BTreeMap<String, String>) {
+        self.farming.rules = self.farming.rules.with_options(
+            options.iter().map(|(key, value)| (key.as_str(), value.as_str())),
+        );
     }
 
     pub fn load_farming(&mut self, media: Option<&Path>, rules: FarmRules) -> io::Result<()> {
@@ -718,7 +709,7 @@ impl Game {
                 )
             }
             "ISHarvestPlantAction" => (
-                Action::Harvest(
+                Action::TimedHarvest(
                     self.farming
                         .plots
                         .get(&at)
@@ -773,26 +764,14 @@ impl Game {
         }
         let site = self.site(at).ok_or("farmland needs a map square")?;
         if matches!(job.action, Action::Plow(_)) {
-            let dirt = self.map.as_ref().is_some_and(|map| {
-                site.sprites.first().is_some_and(|&sprite| {
-                    map.tiles().name_of(sprite).is_some_and(|(name, _)| {
-                        name.starts_with("blends_natural")
-                            || name.starts_with("floors_exterior_natural")
-                            || name.starts_with("vegetation_farming")
-                    })
-                })
-            });
             if current.is_some()
-                || site.room.is_some()
-                || (at.2 > 0 && !self.farming.rules.place_aboveground)
-                || !dirt
-                || !self.objects_on_site(at).is_empty()
+                || !self.plowable_ground(at, &site, self.farming.rules.place_aboveground)
             {
                 return Err("square cannot be plowed");
             }
         } else {
             let plot = current.ok_or("plot is missing")?;
-            if let Action::Harvest(cycle) = job.action {
+            if let Action::Harvest(cycle) | Action::TimedHarvest(cycle) = job.action {
                 if plot.harvest_cycle != cycle
                     || !plot
                         .crop
@@ -945,6 +924,7 @@ impl Game {
                 weeds,
                 owner: actor,
                 owner_profile: None,
+                seed_slot: None,
                 harvest_cycle: 0,
                 harvested: false,
                 destroyed: false,
@@ -959,7 +939,7 @@ impl Game {
         };
         // The scythe publishes its own grouped tuft and floor packets.
         let prior_edits = edits.len();
-        let mut owner_xp = None;
+        let mut harvest_body = None;
         let mut plow_health = None;
         let mut removed = false;
         match action {
@@ -1041,6 +1021,7 @@ impl Game {
                 plot.crop = Some(kind.clone());
                 plot.stage = 0;
                 plot.owner = actor;
+                plot.seed_slot = self.slots.get(&actor).copied();
                 plot.owner_profile = match self.inventory.loaded_player_profile_key(actor) {
                     Some(Key::Meta(profile)) => Some(profile),
                     _ => None,
@@ -1068,8 +1049,7 @@ impl Game {
                 plot.refresh_sprite(def);
                 plot.name = kind;
                 plot.next_grow = self.world_age.floor()
-                    + (growth_interval(def, self.farming.rules) + f64::from(rng.below(25)) - 12.0)
-                        .max(1.0);
+                    + growth_delay(growth_interval(def, self.farming.rules), rng.below(25));
                 plot.last_update = self.world_age;
                 plot.moisture_tick = Some(moisture_tick(self.world_age));
                 edits.push(ItemEdit {
@@ -1220,7 +1200,7 @@ impl Game {
                     insert,
                 });
             }
-            Action::Harvest(_) => {
+            Action::Harvest(_) | Action::TimedHarvest(_) => {
                 let seed = plot.crop.as_ref().ok_or("plot has no crop")?;
                 let def = self
                     .farming
@@ -1228,7 +1208,8 @@ impl Game {
                     .get(seed)
                     .cloned()
                     .ok_or("crop definition missing")?;
-                let count = harvest_count(&plot, &def, self.farming_level(actor));
+                let skill = self.farming_level(actor);
+                let count = harvest_count(&plot, &def, skill);
                 let mut items = vec![(def.produce.as_str(), count)];
                 if let Some(extra) = &def.extra_produce {
                     items.push((extra, count));
@@ -1256,21 +1237,52 @@ impl Game {
                         });
                     }
                 }
-                owner_xp = self.prepare_harvest_xp(&plot, &mut records)?;
+                // Only ISHarvestPlantAction calls gainXp. Two separate
+                // connections can have the same local player number.
+                let timed = matches!(action, Action::TimedHarvest(_));
+                let award = timed && self.farm_seed_slot(&plot)
+                    .is_some_and(|slot| self.slots.get(&actor) == Some(&slot));
+                let strain = timed && def.low_harvest && self.sandbox.muscle_strain_factor > 0.0;
+                if award || def.flower || strain {
+                    let mut body = self.bodies.get(&actor).ok_or("missing harvester")?.clone();
+                    if award {
+                        let modifier = if plot.bad_care { -15.0 } else { 25.0 };
+                        let gain = (plot.health / 2.0 + modifier).clamp(1.0, 100.0);
+                        self.award_xp(actor, &mut body.condition, "Farming", gain);
+                    }
+                    if def.flower {
+                        use nec_proto::health::{BOREDOM, STRESS, UNHAPPINESS};
+                        for stat in [BOREDOM, STRESS, UNHAPPINESS] {
+                            let value = &mut body.condition.stats[stat];
+                            *value = (*value - count as f32 / 2.0).max(0.0);
+                        }
+                    }
+                    if strain {
+                        let factor = (1.0 - f64::from(skill) * 0.05) as f32;
+                        let amount = (f64::from(factor * 2.5) * self.sandbox.muscle_strain_factor) as f32;
+                        for location in [Part::TorsoUpper, Part::TorsoLower] {
+                            let part = body.part_mut(location);
+                            part.stiffness = (part.stiffness + amount).min(100.0);
+                        }
+                    }
+                    records.push(self.profile_write(actor, &body).ok_or("missing harvester profile")?);
+                    harvest_body = Some(body);
+                }
                 plot.harvest_cycle = plot
                     .harvest_cycle
                     .checked_add(1)
                     .ok_or("harvest counter exhausted")?;
                 if let Some(stage) = def.grow_back {
-                    plot.stage = stage;
-                    plot.fertilizer = 0;
-                    plot.compost = false;
-                    plot.sprite = def
-                        .sprites
-                        .get(stage as usize)
-                        .ok_or("missing regrowth sprite")?
-                        .clone();
-                    plot.next_grow = self.world_age + growth_interval(&def, self.farming.rules);
+                    let seed = self.zombie_seed ^ (plot.id as u64)
+                        ^ u64::from(plot.harvest_cycle).rotate_left(32);
+                    GrowthStep {
+                        neighbors: self.farming.neighbors(at),
+                        age: self.world_age,
+                        rules: self.farming.rules,
+                        temperature: self.air_temperature(),
+                        winter: self.plant_season() == 5 && plot.exterior,
+                        seed,
+                    }.regrow(&mut plot, &def, stage);
                 } else {
                     let index =
                         (plot.stage as usize).min(def.trampled_sprites.len().saturating_sub(1));
@@ -1321,10 +1333,10 @@ impl Game {
         if !sync_water {
             self.publish_consumed_items(actor, edits.into_iter().skip(prior_edits));
         }
-        if let Some((owner, body)) = owner_xp {
-            let bytes = body.condition.player_xp(owner);
-            self.bodies.insert(owner, body);
-            self.push(Target::Player(owner), PacketType::PlayerXp, bytes);
+        if let Some(body) = harvest_body {
+            self.bodies.insert(actor, body);
+            self.sync_injury(actor);
+            self.send_condition(actor);
         }
         Ok(())
     }
@@ -1496,6 +1508,7 @@ impl Game {
         }
         let temperature = self.air_temperature();
         let winter_season = self.plant_season() == 5;
+        let month = self.clock().month + 1;
         let sunny = self.farm_weather().1;
         let rules = self.farming.rules;
         // One terrain snapshot per occupied farm chunk for this boundary.
@@ -1516,11 +1529,11 @@ impl Game {
                 let key = (at.0.div_euclid(8), at.1.div_euclid(8));
                 let chunk = chunks.entry(key).or_insert_with(|| self.map.as_ref()?.chunk(key.0, key.1));
                 let site = chunk.as_ref().and_then(|chunk| self.conditions_in_chunk(at, chunk));
-                if let Some((_, base)) = site {
+                if let Some((_, base, _)) = site {
                     bases.insert(at, base);
                 }
                 let weather_changed = self.advance_farm_moisture(
-                    site.map(|(conditions, _)| conditions), &mut next, crop.is_some(),
+                    site.map(|(conditions, _, _)| conditions), &mut next, crop,
                 );
                 let Some(crop) = crop else {
                     return weather_changed.then_some((at, next));
@@ -1528,101 +1541,24 @@ impl Game {
                 if !weather_changed {
                     return None;
                 }
-                let water_period = f64::from(decay_hours(rules.resilience));
                 let winter = winter_season && next.exterior;
-                let water = water_delay(plot.water_needed(crop) as f32, plot.moisture);
-                let max_water = if plot.stage > 0 {
-                    crop.later_water_max.or(crop.water_max)
-                } else {
-                    crop.water_max
-                };
-                let excess = max_water.map_or(0.0, |max| water_delay(plot.moisture, max as f32));
-                let bad = if plot.cursed { 2.0 } else { 1.0 } * if plot.weeds { 2.0 } else { 1.0 };
+                let (water, excess) = growth_water(plot, crop);
                 if (age / 2.0).floor() > (plot.last_update / 2.0).floor() {
-                    if winter && rules.growing_seasons && !crop.cold_hardy {
-                        next.cursed = true;
-                    }
-                    if sunny && next.exterior {
-                        next.health += 1.0 / bad;
-                    }
-                    if temperature <= 10.0 && !crop.cold_hardy {
-                        next.health -= 0.5 * bad;
-                    }
-                    if water >= 0.0 && excess >= 0.0 {
-                        next.health += 0.4 / bad;
-                    } else if water < 0.0 || next.health > 20.0 {
-                        let penalty = if water < 0.0 { water } else { excess };
-                        next.health -= if penalty == -1.0 { 0.2 } else { 0.5 } * bad;
-                    }
-                    next.health = next.health.clamp(0.0, 100.0);
-                }
-                let periods = ((age / water_period).floor()
-                    - (plot.last_update / water_period).floor())
-                .clamp(0.0, 120.0) as f32;
-                if periods > 0.0 {
-                    let dry = water < 0.0;
-                    let normal = if dry { 1.0 } else { 0.5 };
-                    for (pest, level) in next.pests.iter_mut().enumerate() {
-                        if *level > 0.0 {
-                            let modifier = match pest {
-                                0 => normal,
-                                1 if dry || winter => -2.0,
-                                1 => 1.0,
-                                _ if winter => -2.0,
-                                _ => normal,
-                            };
-                            *level = (*level + periods * modifier).clamp(0.0, 100.0);
-                        }
-                    }
+                    let greenhouse = site.is_some_and(|(_, _, greenhouse)| greenhouse);
+                    HealthStep { month, winter, sunny, greenhouse, temperature }.apply(
+                        &mut next, crop, rules, water, excess,
+                    );
                 }
                 // SFarmingSystem checks growth against the previous water level,
                 // before applying this ten-minute interval's rain.
                 if age.floor() >= next.next_grow && next.health > 0.0 {
                     let seed = self.zombie_seed ^ (plot.id as u64) ^ (tick as u64).rotate_left(32);
-                    let mut schedule = Rng::new(seed ^ 0x6772_6f77);
-                    next.fertilizer = next.fertilizer.saturating_sub(1);
-                    next.compost = false;
-                    let mildew = plot.pests[0];
-                    let disease = if mildew >= 60.0 {
-                        -2.0
-                    } else if mildew >= 30.0 {
-                        -1.0
-                    } else if mildew >= 10.0 {
-                        mildew
-                    } else {
-                        0.0
-                    };
-                    let delay = if next.stage >= crop.full_grown || disease == -2.0 {
-                        next.health = 0.0;
-                        0.0
-                    } else if water < 0.0 || excess < 0.0 || disease < 0.0 {
-                        next.bad_care |= water < 0.0 || excess < 0.0;
-                        if [water, excess, disease].contains(&-1.0) {
-                            30.0
-                        } else {
-                            next.health -= 4.0 * bad;
-                            50.0
-                        }
-                    } else {
-                        next.stage += 1;
-                        if next.stage == crop.full_grown {
-                            (crop.grow_hours / 2.0).floor()
-                        } else {
-                            crop.grow_hours + f64::from(water + excess + disease)
-                        }
-                    };
-                    if next.health > 0.0 {
-                        next.next_grow = age.floor()
-                            + (delay / rules.speed + f64::from(schedule.below(25)) - 12.0).max(1.0);
-                        infest(
-                            &mut next,
-                            crop,
-                            rules,
-                            temperature,
-                            winter,
-                            &mut Rng::new(seed),
-                        );
-                    }
+                    GrowthStep {
+                        age, rules, temperature, winter, seed,
+                        neighbors: self.farming.neighbors(at),
+                    }.apply(
+                        &mut next, crop, water, excess, plot.pests[0],
+                    );
                 }
                 if next.health <= 0.0 || (next.stage > 0 && next.moisture <= 0.0) {
                     next.die(crop);
@@ -1779,7 +1715,85 @@ fn harvest_count(plot: &Plot, def: &Crop, skill: u8) -> u32 {
     if rng.below(10) < u32::from(skill) {
         produce += i32::from(skill);
     }
+    // 42.23 farming_vegetableconf writes the scaled value to numberOfVeg
+    // but returns the original nbOfVegetable after enforcing a minimum.
     produce.max(1) as u32
+}
+
+/// SFarmingSystem.changeHealth uses the current month, room and weed state
+/// before applying the same boundary's light, water and temperature changes.
+struct HealthStep {
+    month: i32,
+    winter: bool,
+    sunny: bool,
+    greenhouse: bool,
+    temperature: f32,
+}
+
+impl HealthStep {
+    fn apply(&self, plant: &mut Plot, crop: &Crop, rules: FarmRules, water: f32, excess: f32) {
+        let bad_month = rules.growing_seasons && crop.bad_months.contains(&self.month);
+        let vulnerable = plant.exterior && bad_month
+            && crop.bad_month_hardy_level.is_none_or(|level| plant.stage + 1 < level);
+        let winter = rules.growing_seasons && plant.exterior && self.winter;
+        plant.cursed |= vulnerable || (winter && !crop.cold_hardy);
+        let bad = plant.stress_multiplier();
+        let hostile_inside = rules.kill_inside && !crop.houseplant && !self.greenhouse;
+        if self.sunny {
+            if plant.exterior && !bad_month {
+                plant.health += 1.0 / bad;
+            } else if !plant.exterior && !hostile_inside {
+                plant.health += 0.25 / bad;
+            }
+        }
+        if self.temperature <= 10.0 && !crop.cold_hardy {
+            plant.health -= 0.5 * bad;
+        }
+        if water >= 0.0 && excess >= 0.0 {
+            plant.health += 0.4 / bad;
+        } else if water < 0.0 || plant.health > 20.0 {
+            let penalty = if water < 0.0 { water } else { excess };
+            plant.health -= if penalty == -1.0 { 0.2 } else { 0.5 } * bad;
+        }
+        if !plant.exterior && hostile_inside {
+            plant.health -= bad;
+        }
+        if winter && crop.houseplant {
+            plant.health -= 1.5 * bad;
+        }
+        if vulnerable {
+            plant.health -= 3.0 * bad;
+        }
+        plant.health = plant.health.clamp(0.0, 100.0);
+    }
+}
+
+// GlobalObjectLookup visits the same-level 3x3 in row-major order.
+// Keep the pre-tick neighborhood stable across a transaction and its retries.
+#[derive(Clone, Copy, Default)]
+struct Neighbors {
+    protection: [bool; 4],
+    sources: [([bool; 4], bool); 9],
+}
+
+impl Farming {
+    fn neighbors(&self, (x, y, z): At) -> Neighbors {
+        let mut result = Neighbors::default();
+        for (i, source) in result.sources.iter_mut().enumerate() {
+            let at = (x + (i % 3) as i32 - 1, y + (i / 3) as i32 - 1, z);
+            let Some(plot) = self.plots.get(&at) else { continue };
+            *source = (plot.pests.map(|level| level > 0.0), plot.weeds);
+            // Stock nbOfGrow is one-based. Proof protects only this crop.
+            if plot.stage >= 2 {
+                if let Some(def) = plot.crop.as_ref().and_then(|name| self.definitions.get(name)) {
+                    for (flag, bane) in result.protection.iter_mut().zip(def.companion) {
+                        *flag |= bane;
+                    }
+                }
+            }
+        }
+        result
+    }
 }
 
 fn infest(
@@ -1789,17 +1803,124 @@ fn infest(
     temperature: f32,
     winter: bool,
     rng: &mut Rng,
+    neighbors: Neighbors,
 ) {
     let offset = [-8.0, -4.0, 0.0, 4.0, 8.0][usize::from(rules.resilience - 1)];
-    let chance = ((crop.water as f32 - plot.moisture).max(0.0) + offset).max(0.0);
-    let limit = if plot.fertilizer > 0 { 400 } else { 200 };
-    for (pest, level) in plot.pests.iter_mut().enumerate() {
-        if *level == 0.0
-            && !crop.immune[pest]
-            && (pest == 0 || (temperature > 10.0 && !winter))
-            && rng.below(limit) as f32 <= chance
-        {
+    let chance = ((plot.water_needed(crop) as f32 - plot.moisture).max(0.0) + offset).max(0.0);
+    let mut limit = if plot.bonus_yield { 400 } else { 200 };
+    if plot.weeds { limit /= 2; }
+    if plot.cursed { limit /= 2; }
+    let protected: [bool; 4] = std::array::from_fn(|i| crop.immune[i] || neighbors.protection[i]);
+    let mut attempt = |pest: usize, level: &mut f32| {
+        if rng.below(limit) as f32 <= chance && (pest == 0 || (temperature > 10.0 && !winter)) {
             *level = 1.0;
+        }
+    };
+    for (pest, level) in plot.pests.iter_mut().enumerate() {
+        if *level == 0.0 && !protected[pest] {
+            attempt(pest, level);
+        }
+    }
+    // diseaseClosePlant tries aphids before mildew. Its early exit checks
+    // the source, not the recipient. Weeds give a second exposure roll.
+    for (infected, weeds) in neighbors.sources {
+        for pest in [1, 0, 2, 3] {
+            if infected[pest] && plot.pests[pest] == 0.0 && !protected[pest] {
+                attempt(pest, &mut plot.pests[pest]);
+                if weeds {
+                    attempt(pest, &mut plot.pests[pest]);
+                }
+            }
+        }
+        if (0..4).all(|i| infected[i] || protected[i]) {
+            break;
+        }
+    }
+}
+
+fn growth_water(plot: &Plot, crop: &Crop) -> (f32, f32) {
+    let water = water_delay(plot.water_needed(crop) as f32, plot.moisture);
+    let max_water = if plot.stage > 0 {
+        crop.later_water_max.or(crop.water_max)
+    } else {
+        crop.water_max
+    };
+    let excess = max_water.map_or(0.0, |max| water_delay(plot.moisture, max as f32));
+    (water, excess)
+}
+
+// SFarmingSystem.growPlant is also called immediately by harvest. The
+// scheduled path reads water and mildew before the current weather tick.
+struct GrowthStep {
+    neighbors: Neighbors,
+    age: f64,
+    rules: FarmRules,
+    temperature: f32,
+    winter: bool,
+    seed: u64,
+}
+
+impl GrowthStep {
+    fn regrow(self, plot: &mut Plot, crop: &Crop, stage: i32) {
+        let (water, excess) = growth_water(plot, crop);
+        let mildew = plot.pests[0];
+        // Lua resets nbOfGrow before growPlant increments it. Bad care
+        // cancels that increment, leaving one stage less than normal.
+        plot.stage = stage - 1;
+        plot.fertilizer = 0;
+        self.apply(plot, crop, water, excess, mildew);
+        if plot.health <= 0.0 {
+            plot.die(crop);
+        } else {
+            plot.refresh_sprite(crop);
+        }
+    }
+
+    fn apply(self, next: &mut Plot, crop: &Crop, water: f32, excess: f32, mildew: f32) {
+        let Self { age, rules, temperature, winter, seed, neighbors } = self;
+        let mut schedule = Rng::new(seed ^ 0x6772_6f77);
+        next.fertilizer = next.fertilizer.saturating_sub(1);
+        next.compost = false;
+        let disease = if mildew >= 60.0 {
+            -2.0
+        } else if mildew >= 30.0 {
+            -1.0
+        } else if mildew >= 10.0 {
+            mildew
+        } else {
+            0.0
+        };
+        let delay = if next.stage >= crop.full_grown || disease == -2.0 {
+            next.health = 0.0;
+            0.0
+        } else if water < 0.0 || excess < 0.0 || disease < 0.0 {
+            next.bad_care |= water < 0.0 || excess < 0.0;
+            if [water, excess, disease].contains(&-1.0) {
+                30.0
+            } else {
+                next.health -= 4.0 * next.stress_multiplier();
+                50.0
+            }
+        } else {
+            next.stage += 1;
+            if next.stage == crop.full_grown {
+                crop.rot_hours.unwrap_or_else(|| (crop.grow_hours / 2.0).floor())
+            } else {
+                crop.grow_hours + f64::from(water + excess + disease)
+            }
+        };
+        if next.health > 0.0 {
+            next.next_grow = age.floor()
+                + growth_delay(delay / rules.speed, schedule.below(25));
+            infest(
+                next,
+                crop,
+                rules,
+                temperature,
+                winter,
+                &mut Rng::new(seed),
+                neighbors,
+            );
         }
     }
 }
@@ -1814,6 +1935,13 @@ fn water_delay(min: f32, level: f32) -> f32 {
     } else {
         -2.0
     }
+}
+
+// calcNextGrowing only replaces non-positive delays. At high speed a
+// positive fraction is retained in the transmitted nextGrowing field.
+fn growth_delay(hours: f64, offset: u32) -> f64 {
+    let delay = hours + f64::from(offset) - 12.0;
+    if delay <= 0.0 { 1.0 } else { delay }
 }
 
 fn growth_interval(crop: &Crop, rules: FarmRules) -> f64 {
@@ -1979,6 +2107,93 @@ mod tests {
         game.tick_farming(game.now_ms());
         assert_eq!(game.farming.plots[&at].next_grow, due);
         assert_eq!(game.farming.plots[&at].stage, 1);
+    }
+
+    #[test]
+    fn farm_options_follow_committed_admin_changes_and_restart() {
+        let media = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets");
+        let data = nec_game::GameData::load(&media, "Muldraugh, KY").unwrap();
+        let (store, fail) = nec_game::fixtures::store_with_failure_injection(Box::new(MemoryStore::new()));
+        let mut game = Game::new(data.inventory(store, 81));
+        game.load_farming(Some(&media), FarmRules::default()).unwrap();
+        game.console_command("adduser grower necrod-fixture");
+        let login = nec_proto::Login {
+            username: "grower".into(), password: crate::game::services::FIXTURE_VERIFIER.into(),
+            client_version: "42.23.0".into(), auth_type: 1,
+        };
+        game.login_account(1, "127.0.0.1".parse().unwrap(), &login).unwrap();
+        game.prepare_character(1, "grower", 0, &[], &[], &[]).unwrap();
+        game.player_ready(1, (10653.5, 10266.5, 0.));
+        game.mark_services_joined(1);
+        let wire = |pairs: &[(&str, &str)]| {
+            let mut buf = vec![];
+            nec_proto::connection::write_sandbox_options(&mut buf, pairs, "");
+            buf
+        };
+        let request = wire(&[
+            ("KillInsideCrops", "false"), ("FarmingSpeedNew", "2.5"), ("PlantResilience", "5"),
+            ("PlantGrowingSeasons", "false"), ("PlaceDirtAboveground", "true"),
+            ("FarmingAmountNew", "0.25"), ("PlantAbundance", "1"), ("Farming", "5"),
+        ]);
+        assert!(game.on_sandbox_options(1, &request).is_none());
+        game.console_command("setrole grower admin");
+        fail();
+        assert!(game.on_sandbox_options(1, &request).is_none());
+        assert_eq!(game.farming.rules.speed, 1.);
+        assert!(game.farming.rules.kill_inside);
+        game.on_sandbox_options(1, &request).unwrap();
+        let check = |game: &Game| {
+            let rules = game.farming.rules;
+            assert_eq!(growth_interval(&game.farming.definitions["Carrots"], rules), 432. / 2.5);
+            assert_eq!(moisture::decay_hours(rules.resilience), 2);
+            assert!(!rules.growing_seasons && !rules.kill_inside && rules.place_aboveground);
+            assert_eq!(game.sandbox_setting("FarmingAmountNew"), Some("0.25"));
+        };
+        check(&game);
+        for pair in [("FarmingSpeedNew", "100.1"), ("FarmingAmountNew", "0.09"),
+                     ("PlantResilience", "0"), ("KillInsideCrops", "yes")] {
+            assert!(game.on_sandbox_options(1, &wire(&[pair])).is_none());
+            check(&game);
+        }
+        let mut restored = Game::new(game.inventory);
+        restored.load_farming(Some(&media), FarmRules::default()).unwrap();
+        restored.load_services().unwrap();
+        check(&restored);
+    }
+
+    #[test]
+    fn carrot_health_checks_indoor_policy_greenhouses_and_seasonal_hardiness() {
+        let media = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets");
+        let defs = crops::load(&media);
+        let crop = &defs["Carrots"];
+        assert_eq!(growth_delay(4.25, 8), 0.25);
+        assert_eq!(growth_delay(4., 8), 1.);
+        assert_eq!(growth_delay(4., 7), 1.);
+        assert_eq!(crop.bad_months, [1, 10, 11, 12]);
+        assert_eq!(crop.bad_month_hardy_level, Some(4));
+        let base: Plot = serde_json::from_str(r#"{
+            "id":1,"crop":"Carrots","stage":2,"moisture":80,"health":50,
+            "fertilizer":0,"pests":[0,0,0,0],"last_water":0,"next_grow":436,
+            "last_update":0,"exterior":false,"owner":1,"sprite":"","name":"Carrots"
+        }"#).unwrap();
+        let run = |plant: &Plot, rules, greenhouse, winter, expected: f32, cursed| {
+            let mut next = plant.clone();
+            HealthStep { month: 10, winter, sunny: true, greenhouse, temperature: 18. }
+                .apply(&mut next, crop, rules, 0., 0.);
+            assert!((next.health - expected).abs() < 0.001, "{}", next.health);
+            assert_eq!(next.cursed, cursed);
+        };
+        let rules = FarmRules::default();
+        run(&base, rules, false, false, 49.4, false);
+        run(&base, rules, true, false, 50.65, false);
+        run(&base, rules.overlay("KillInsideCrops = false,"), false, false, 50.65, false);
+        let mut outside = base;
+        outside.exterior = true;
+        run(&outside, rules, false, false, 44.2, true);
+        run(&outside, rules.overlay("PlantGrowingSeasons = false,"), false, true, 51.4, false);
+        outside.stage = 3; // stock nbOfGrow = 4
+        run(&outside, rules, false, false, 50.4, false);
+        run(&outside, rules, false, true, 50.2, true);
     }
 
     #[test]
@@ -2309,13 +2524,17 @@ mod tests {
     }
 
     #[test]
-    fn harvest_awards_the_planter_once_and_preserves_stock_plot_outcomes() {
+    fn flower_harvest_combines_strain_and_mood_with_the_correct_profile() {
         let media = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets");
         let data = nec_game::GameData::load(&media, "Muldraugh, KY").unwrap();
-        let mut game = Game::new(data.inventory(Box::new(MemoryStore::new()), 81));
+        let (store, fail) =
+            nec_game::fixtures::store_with_failure_injection(Box::new(MemoryStore::new()));
+        let mut game = Game::new(data.inventory(store, 81));
         game.set_world(data.world.clone());
         game.load_farming(Some(&media), FarmRules::default())
             .unwrap();
+        game.world_age = 8.75;
+        game.farming.rules.speed = 2.5;
         let at = (10_760, 9_426, 0);
         for (actor, name) in [(1, "planter"), (2, "harvester")] {
             game.prepare_character(actor, name, 0, &[], &[], &[])
@@ -2326,6 +2545,87 @@ mod tests {
         let Key::Meta(owner_profile) = owner.clone() else {
             unreachable!()
         };
+        use nec_proto::health::{BOREDOM, STRESS, UNHAPPINESS};
+        game.sandbox.muscle_strain_factor = 0.7;
+        let def = game.farming.definitions["Chamomile"].clone();
+        assert!(def.low_harvest && def.flower);
+        assert!(!game.farming.definitions["Basil"].flower);
+        assert!(game.farming.definitions.values().any(|crop| !crop.low_harvest));
+        for (actor, seed_slot, expected_xp) in [(2, Some(0), 18.75), (1, None, 18.75), (2, Some(1), 18.75)] {
+            let mut plot: Plot = serde_json::from_str(r#"{
+                "id":2,"crop":"Chamomile","stage":3,"moisture":90,"health":100,
+                "fertilizer":0,"pests":[0,0,0,0],"last_water":0,"next_grow":99,
+                "last_update":8,"moisture_tick":48,"exterior":true,"owner":1,
+                "sprite":"vegetation_farming_02_140","name":"Chamomile"
+            }"#).unwrap();
+            plot.owner_profile = Some(owner_profile.clone());
+            assert_eq!(game.farm_seed_slot(&plot), Some(0)); // legacy profile
+            plot.seed_slot = seed_slot;
+            let stored: Plot = serde_json::from_slice(&serde_json::to_vec(&plot).unwrap()).unwrap();
+            assert_eq!(stored.seed_slot, seed_slot);
+            let other = 3 - actor;
+            let untouched = game.bodies[&other].condition.farming_xp;
+            plot.stage = def.harvest;
+            let count = harvest_count(&plot, &def, game.farming_level(actor));
+            game.apply_plot(at, Some(plot), &[], Vec::new()).unwrap();
+            let key = game.inventory.loaded_player_profile_key(actor).unwrap();
+            let body = game.bodies.get_mut(&actor).unwrap();
+            for part in [Part::TorsoUpper, Part::TorsoLower] {
+                body.part_mut(part).stiffness = 0.0;
+            }
+            body.condition.stats[BOREDOM] = 45.;
+            body.condition.stats[UNHAPPINESS] = 0.25;
+            body.condition.stats[STRESS] = 0.75;
+            let job = || Job {
+                at, expected_id: Some(2), action: Action::TimedHarvest(0), duration: 1000,
+            };
+            let old = game.inventory.store().get(&key);
+            game.outbox.clear();
+            fail();
+            assert!(game.finish_farm_action(actor, job()).is_err());
+            assert_eq!(game.inventory.store().get(&key), old);
+            assert_eq!(game.bodies[&actor].condition.stats[STRESS], 0.75);
+            assert!(!game.outbox.iter().any(|o| o.kind == PacketType::PlayerStats));
+            game.finish_farm_action(actor, job()).unwrap();
+            assert!(game.finish_farm_action(actor, job()).is_err());
+            let saved = SavedProfile::decode(&game.inventory.store().get(&key).unwrap()).unwrap();
+            assert_eq!(saved.condition.stats[BOREDOM], 45. - count as f32 / 2.);
+            assert_eq!(saved.condition.stats[UNHAPPINESS], 0.);
+            assert_eq!(saved.condition.stats[STRESS], 0.);
+            assert_eq!(saved.condition.farming_xp, expected_xp);
+            assert_eq!(game.bodies[&other].condition.farming_xp, untouched);
+            assert_eq!(saved.condition.stats, game.bodies[&actor].condition.stats);
+            assert!(game.outbox.iter().any(|o| o.kind == PacketType::PlayerStats));
+            for part in [Part::TorsoUpper, Part::TorsoLower] {
+                assert!((game.bodies.get_mut(&actor).unwrap().part_mut(part).stiffness - 1.75).abs() < 0.001);
+            }
+            game.apply_plot(at, None, &[], Vec::new()).unwrap();
+        }
+    }
+
+    #[test]
+    fn direct_harvest_and_scything_preserve_plot_outcomes_without_timed_xp() {
+        let media = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets");
+        let data = nec_game::GameData::load(&media, "Muldraugh, KY").unwrap();
+        let (store, fail) =
+            nec_game::fixtures::store_with_failure_injection(Box::new(MemoryStore::new()));
+        let mut game = Game::new(data.inventory(store, 81));
+        game.set_world(data.world.clone());
+        game.load_farming(Some(&media), FarmRules::default())
+            .unwrap();
+        game.world_age = 8.75;
+        game.farming.rules.speed = 2.5;
+        let at = (10_760, 9_426, 0);
+        for (actor, name) in [(1, "planter"), (2, "harvester")] {
+            game.prepare_character(actor, name, 0, &[], &[], &[])
+                .unwrap();
+            game.positions.insert(actor, (10_760.5, 9_426.5, 0.0));
+        }
+        let owner = game.inventory.loaded_player_profile_key(1).unwrap();
+        let Key::Meta(owner_profile) = owner.clone() else {
+            unreachable!()
+        };
+        let before_owner = game.inventory.store().get(&owner);
         let harvest = |id| Job {
             at,
             expected_id: Some(id),
@@ -2362,6 +2662,7 @@ mod tests {
                 weeds: false,
                 owner: 1,
                 owner_profile: Some(owner_profile.clone()),
+                seed_slot: None,
                 harvest_cycle: 0,
                 harvested: false,
                 destroyed: false,
@@ -2381,6 +2682,20 @@ mod tests {
                 assert_eq!(game.inventory.items_in(&bag).unwrap().len(), n);
             } else {
                 assert_ne!(crop, "Barley");
+                if def.grow_back.is_some() {
+                    let before = game.inventory.items_in(&bag).unwrap();
+                    let xp = game.bodies[&1].condition.farming_xp;
+                    let old_plot = game.inventory.store().get(&plot_key(at));
+                    let old_owner = game.inventory.store().get(&owner);
+                    fail();
+                    assert!(game.finish_farm_action(2, harvest(id)).is_err());
+                    assert_eq!(game.inventory.items_in(&bag).unwrap(), before);
+                    assert_eq!(game.bodies[&1].condition.farming_xp, xp);
+                    assert_eq!(game.inventory.store().get(&plot_key(at)), old_plot);
+                    assert_eq!(game.inventory.store().get(&owner), old_owner);
+                    assert_eq!(game.farming.plots[&at].harvest_cycle, 0);
+                    assert_eq!(game.farming.plots[&at].next_grow, 99.0);
+                }
                 game.finish_farm_action(2, harvest(id)).unwrap();
             }
             assert!(game.finish_farm_action(1, harvest(id)).is_err());
@@ -2392,6 +2707,28 @@ mod tests {
             if let Some(stage) = remaining {
                 assert_eq!(settled.stage, stage);
                 assert_eq!(settled.sprite, def.sprites[stage as usize]);
+                assert!((settled.next_grow - 8.0 - 484.0 / 2.5).abs() <= 12.0);
+                let mut regrown = settled.clone();
+                let step = || GrowthStep {
+                    neighbors: Neighbors::default(),
+                    age: 8.75, rules: game.farming.rules, temperature: 20.0,
+                    winter: false, seed: 94,
+                };
+                regrown.moisture = 65.0;
+                regrown.fertilizer = 1;
+                regrown.compost = true;
+                step().regrow(&mut regrown, &def, stage);
+                assert_eq!(regrown.stage, stage - 1);
+                assert!(regrown.bad_care && !regrown.compost);
+                assert_eq!(regrown.fertilizer, 0);
+                assert!((regrown.next_grow - 8.0 - 30.0 / 2.5).abs() <= 12.0);
+                regrown.moisture = 20.0;
+                step().regrow(&mut regrown, &def, stage);
+                assert_eq!(regrown.health, 96.0);
+                assert_eq!(regrown.sprite, def.dying_sprites[(stage - 1) as usize]);
+                regrown.pests[0] = 60.0;
+                step().regrow(&mut regrown, &def, stage);
+                assert_eq!((regrown.health, regrown.next_grow), (0.0, 0.0));
             } else {
                 assert!(def.trampled_sprites.contains(&settled.sprite));
             }
@@ -2401,14 +2738,15 @@ mod tests {
                 items.iter().any(|item| item.registry_id() == index),
                 with_seed
             );
-            let saved = SavedProfile::decode(&game.inventory.store().get(&owner).unwrap()).unwrap();
-            assert_eq!(saved.condition.farming_xp, 18.75 * id as f32);
+            assert_eq!(game.inventory.store().get(&owner), before_owner);
+            assert_eq!(game.bodies[&1].condition.farming_xp, 0.0);
             assert_eq!(game.bodies[&2].condition.farming_xp, 0.0);
             let reload: Plot =
                 serde_json::from_slice(&game.inventory.store().get(&plot_key(at)).unwrap())
                     .unwrap();
             assert_eq!(reload.sprite, settled.sprite);
             assert_eq!(reload.harvest_cycle, 1);
+            assert_eq!(reload.next_grow, settled.next_grow);
             game.apply_plot(at, None, &[], Vec::new()).unwrap();
 
             // A mature non-grain or immature grain is trampled, never harvested.
@@ -2466,6 +2804,7 @@ mod tests {
             weeds: false,
             owner: 1,
             owner_profile: None,
+            seed_slot: None,
             harvest_cycle: 0,
             harvested: false,
             destroyed: false,
@@ -2473,6 +2812,31 @@ mod tests {
             sprite: game.farming.definitions[crop].sprites[0].clone(),
             name: crop.into(),
         };
+        let mut source = plot.clone();
+        source.crop = Some("Garlic".into());
+        source.stage = 1;
+        source.pests[0] = 1.0;
+        source.weeds = true;
+        let neighbor = (at.0 - 1, at.1 - 1, at.2);
+        game.farming.plots.insert(neighbor, source);
+        assert_eq!(game.farming.neighbors(at).protection, [false; 4]);
+        game.farming.plots.get_mut(&neighbor).unwrap().stage = 2;
+        let nearby = game.farming.neighbors(at);
+        assert_eq!(nearby.protection, [false, true, false, false]);
+        assert_eq!(game.farming.neighbors((at.0, at.1, 1)).protection, [false; 4]);
+        assert_eq!(game.farming.neighbors((at.0 + 1, at.1, 0)).sources[0].0, [false; 4]);
+        let mut clear = nearby;
+        clear.sources[0].1 = false;
+        let expose = |neighbors, seed| {
+            let mut target = plot.clone();
+            infest(&mut target, &game.farming.definitions[crop], game.farming.rules,
+                20.0, false, &mut Rng::new(seed), neighbors);
+            target.pests
+        };
+        assert!((0..1000).any(|s| expose(clear, s)[0] == 0.0 && expose(nearby, s)[0] == 1.0));
+        assert!((0..1000).any(|s| expose(Neighbors::default(), s)[1] > 0.0));
+        assert!((0..1000).all(|s| expose(nearby, s)[1] == 0.0));
+        game.farming.plots.remove(&neighbor);
         game.apply_plot(at, Some(plot), &[], Vec::new()).unwrap();
         game.world_age = due;
         game.tick_farming(game.now_ms());

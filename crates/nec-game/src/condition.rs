@@ -186,6 +186,8 @@ pub struct Exertion {
     pub god_mode: bool,
     pub unlimited_endurance: bool,
     pub body_updates: u64,
+    /// GameTime multiplier for one dedicated update, independent of packet cadence.
+    pub single_update_multiplier: f32,
     pub in_vehicle: bool,
     pub clothing_discomfort: f32,
     pub dragging_corpse: bool,
@@ -528,6 +530,12 @@ pub fn progress(
         }
     }
     let rates = &rules.rates;
+    // IsoGameCharacter.calculateStats resets BEFORE endurance and the awake update.
+    // With sleep optional, only the last dedicated tick survives a batched step.
+    let reset_fatigue = !rules.sleep_allowed || !rules.sleep_needed;
+    if reset_fatigue {
+        condition.stats[FATIGUE] = 0.0;
+    }
     let endurance = endurance_change(condition, status_multiplier, sandbox, rates, exertion);
     let thermal = crate::thermal::needs(condition.body.thermal.as_ref());
     progress_needs(
@@ -640,7 +648,7 @@ pub fn progress(
             }
         }
     }
-    condition.stats[FATIGUE] = if !rules.sleep_allowed || !rules.sleep_needed || exertion.god_mode {
+    condition.stats[FATIGUE] = if exertion.god_mode || (asleep && reset_fatigue) {
         0.0
     } else if asleep {
         sleeping_fatigue(condition, hours)
@@ -661,13 +669,20 @@ pub fn progress(
             } else {
                 1.0
             };
-        let increase = (f64::from(rates.fatigue * status_multiplier * endurance_factor)
+        let fatigue_multiplier = if reset_fatigue {
+            exertion.single_update_multiplier
+        } else {
+            status_multiplier
+        };
+        let increase = (f64::from(rates.fatigue * fatigue_multiplier * endurance_factor)
             * sandbox.stats_decrease_multiplier()
             * (30.0 / sandbox.minutes_per_day())
             * sleep_trait_factor
             * thermal.fatigue
             / posture_divisor) as f32;
-        (condition.stats[FATIGUE] + increase).min(1.0)
+        // Tablet timers advance before calculateStats in the dedicated server.
+        let prior = if reset_fatigue { 0.0 } else { condition.stats[FATIGUE] };
+        (prior + increase).min(1.0)
     };
     let illness_damage = if exertion.god_mode {
         0.0
@@ -1615,6 +1630,61 @@ mod tests {
     }
 
     #[test]
+    fn optional_sleep_keeps_only_the_last_awake_update_after_the_dedicated_reset() {
+        let sandbox = crate::population::Sandbox::parse("DayLength = 3,\nStatsDecrease = 1,");
+        let mut rng = Rng::new(73);
+        for (sleep_allowed, sleep_needed) in [(false, false), (true, false), (false, true)] {
+            let rules = Rules {
+                sleep_allowed,
+                sleep_needed,
+                rates: StatRates::parse(
+                    "FatigueIncrease = 0.0000345,\nImobileEnduranceIncrease = 0.000031,",
+                ),
+                ..Rules::default()
+            };
+            for speed in [1.0, 3.0] {
+                let mut body = BodyHealth::default();
+                body.condition.stats[ENDURANCE] = 0.9;
+                body.condition.stats[FATIGUE] = 0.9;
+                body.condition.medication[0] = [6600.0, 1.0];
+                let tick = REFERENCE_UPDATE_MULTIPLIER * speed;
+                let expected = 0.0000345 * 2.0 * tick * 0.5 * 0.3;
+                for elapsed in [0.024, 2.4, 24.0, 240.0] {
+                    let before = body.condition.medication[0][0];
+                    progress(
+                        &mut body,
+                        0.0,
+                        elapsed * speed,
+                        &sandbox,
+                        &rules,
+                        Exertion {
+                            single_update_multiplier: tick,
+                            ..Default::default()
+                        },
+                        &mut rng,
+                    );
+                    assert!(body.condition.medication[0][0] < before);
+                    assert!((body.condition.stats[FATIGUE] - expected).abs() < 1e-8);
+                }
+                progress(
+                    &mut body,
+                    0.0,
+                    24.0,
+                    &sandbox,
+                    &rules,
+                    Exertion {
+                        activity: Activity::Asleep,
+                        single_update_multiplier: tick,
+                        ..Default::default()
+                    },
+                    &mut rng,
+                );
+                assert_eq!(body.condition.stats[FATIGUE], 0.0);
+            }
+        }
+    }
+
+    #[test]
     fn awake_fatigue_scales_with_stock_endurance_day_length_traits_and_sitting() {
         let sandbox = crate::population::Sandbox::parse("DayLength = 4,\nStatsDecrease = 2,");
         let rules = Rules {
@@ -1678,6 +1748,7 @@ mod tests {
                     god_mode: false,
                     unlimited_endurance: false,
                     body_updates: 5,
+                    single_update_multiplier: REFERENCE_UPDATE_MULTIPLIER,
                     in_vehicle: false,
                     clothing_discomfort: 0.0,
                     dragging_corpse: false,
@@ -2709,6 +2780,57 @@ mod tests {
             assert_eq!(body.condition.sleeping_pills, expected);
         }
         assert_eq!(body.condition.sleeping_pill_hours, 0.0);
+    }
+
+    #[test]
+    fn all_stats_and_endurance_presets_scale_their_own_rates() {
+        let rates = StatRates::parse(include_str!("../../../assets/lua/shared/defines.lua"));
+        let mut baseline = BodyHealth::default().condition;
+        baseline.initialize_passive_xp();
+        baseline.stats[FATIGUE] = 0.0;
+        baseline.stats[HUNGER] = 0.0;
+        baseline.stats[THIRST] = 0.0;
+        baseline.stats[ENDURANCE] = 0.9;
+        let activity = |activity| Exertion {
+            activity,
+            ..Default::default()
+        };
+        let run = |sandbox: &crate::population::Sandbox| {
+            endurance_change(&baseline, 24., sandbox, &rates, activity(Activity::Run))
+        };
+        let running = run(&Default::default());
+        assert!(running < 0.);
+        for (i, stats) in [2., 1.6, 1., 0.8, 0.65].into_iter().enumerate() {
+            for (j, regen) in [1.8, 1.3, 1., 0.7, 0.4].into_iter().enumerate() {
+                let sandbox = crate::population::Sandbox::parse(&format!(
+                    "DayLength = 2,\nStatsDecrease = {},\nEndRegen = {},",
+                    i + 1,
+                    j + 1
+                ));
+                let mut c = baseline.clone();
+                progress_needs(&mut c, 24., &sandbox, &rates, false, Activity::Rest, 1.);
+                assert!((c.stats[THIRST] - 0.000008 * 24. * stats).abs() < 1e-8);
+                let mut hunger = 0.0;
+                for _ in 0..24 {
+                    hunger += (1. - hunger) * 0.0000096 * stats;
+                }
+                assert!((c.stats[HUNGER] - hunger).abs() < 1e-8);
+                let rest = 0.000031 * 24. * 1.2 * regen;
+                for (mode, factor) in [
+                    (Activity::Rest, 1.),
+                    (Activity::Seated, 5.),
+                    (Activity::Walk, 0.25),
+                    (Activity::Asleep, 3.),
+                ] {
+                    let actual = endurance_change(&baseline, 24., &sandbox, &rates, activity(mode));
+                    assert!(
+                        (actual - rest * factor).abs() < 1e-8,
+                        "{actual} {rest} {factor}"
+                    );
+                }
+                assert_eq!(run(&sandbox), running);
+            }
+        }
     }
 
     #[test]
